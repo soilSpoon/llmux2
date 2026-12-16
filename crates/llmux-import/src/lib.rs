@@ -2686,15 +2686,24 @@ pub fn import_with_options(
         .collect();
     if !owner_oauth.is_empty() {
         if owner_client_keys.is_empty() {
-            let before = models.len();
-            models.retain(|model| {
-                !array(model, "deployments")
-                    .iter()
-                    .any(|deployment| owner_oauth.contains(string(deployment, "credential")))
-            });
-            if models.len() != before {
+            let mut stripped_codex = false;
+            for model in &mut models {
+                if let Some(deployments) =
+                    model.get_mut("deployments").and_then(Value::as_array_mut)
+                {
+                    let before = deployments.len();
+                    deployments.retain(|deployment| {
+                        !owner_oauth.contains(string(deployment, "credential"))
+                    });
+                    if deployments.len() != before {
+                        stripped_codex = true;
+                    }
+                }
+            }
+            models.retain(|model| !array(model, "deployments").is_empty());
+            if stripped_codex {
                 warnings.push(
-                    "dropped Codex OAuth models because no unrestricted owner gateway key was imported; Codex is personal-account only and cannot be exposed to restricted buyer keys".into(),
+                    "dropped Codex OAuth deployments because no unrestricted owner gateway key was imported; Codex is personal-account only and cannot be exposed to restricted buyer keys".into(),
                 );
             }
         } else {

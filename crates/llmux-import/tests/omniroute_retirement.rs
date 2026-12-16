@@ -546,3 +546,72 @@ billing = "free"
         "gemini-2.5-flash"
     );
 }
+
+#[test]
+fn mixed_model_keeps_non_codex_deployments_when_only_restricted_buyer_keys_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("llmux.toml");
+    let secrets = dir.path().join("secrets");
+
+    let root = json!({
+        "providerConnections": [
+            {
+                "id": "codex-personal",
+                "provider": "codex",
+                "authType": "oauth",
+                "refreshToken": "synthetic-codex-refresh",
+                "providerSpecificData": {
+                    "clientId": "synthetic-codex-client-id"
+                }
+            },
+            {
+                "id": "openai-billed",
+                "provider": "openai",
+                "authType": "apikey",
+                "apiKey": "synthetic-openai-key"
+            }
+        ],
+        "combos": [
+            {
+                "id": "c-mixed",
+                "name": "mixed-gpt",
+                "models": ["openai/mixed-gpt", "codex/gpt-5.6-sol"]
+            }
+        ],
+        "apiKeys": [
+            {
+                "id": "buyer",
+                "key": "synthetic-buyer-key",
+                "modelAccessMode": "restricted",
+                "allowedModels": ["mixed-gpt"]
+            }
+        ]
+    });
+
+    llmux_import::import_with_options(
+        &root.to_string(),
+        &out,
+        Some(&secrets),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+
+    let cfg = RuntimeConfig::parse(&fs::read_to_string(&out).unwrap()).unwrap();
+    let idx = *cfg
+        .model_names
+        .get("mixed-gpt")
+        .expect("mixed-gpt must keep its non-Codex deployment");
+    assert_eq!(cfg.models[idx].deployments.len(), 1);
+    let dep = &cfg.deployments[cfg.models[idx].deployments[0].0 as usize];
+    assert_eq!(dep.upstream_model.as_ref(), "mixed-gpt");
+    assert!(
+        !dep.base_url
+            .to_string()
+            .contains("chatgpt.com/backend-api/codex"),
+        "Codex leg must be stripped when only restricted buyer keys exist"
+    );
+    assert!(
+        !cfg.model_names.contains_key("gpt-5.6-sol"),
+        "Codex-only models must still be dropped"
+    );
+}
