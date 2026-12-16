@@ -41,6 +41,11 @@ fn zen_entry_free(entry: &Value) -> bool {
     // object or field is the provider omitting a zero value, as its free
     // lanes today show.
     if let Some(cache) = input.and_then(|input| input.get("cache")) {
+        // A cache value that is not an object (and not an explicit null)
+        // is malformed metadata: it can never read as absent.
+        if !cache.is_null() && !cache.is_object() {
+            return false;
+        }
         for field in ["read", "write"] {
             // A stated price must be a readable zero: a nonzero price is
             // not free, and a present value that does not parse is

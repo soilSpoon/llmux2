@@ -376,3 +376,32 @@ async fn malformed_or_nonfree_cache_prices_never_register() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_nonobject_cache_price_block_never_registers() {
+    env();
+    let dir = tempfile::tempdir().unwrap();
+    let mut scalar = zen_entry("scalar-cache", "chat", Some(0.0), Some(0.0));
+    scalar["cost"]["text"]["input"]["cache"] = json!("1");
+    let mut array = zen_entry("array-cache", "chat", Some(0.0), Some(0.0));
+    array["cost"]["text"]["input"]["cache"] = json!([]);
+    let mut nulled = zen_entry("null-cache", "chat", Some(0.0), Some(0.0));
+    nulled["cost"]["text"]["input"]["cache"] = json!(null);
+    let catalog = catalog_server(zen_catalog(vec![scalar, array, nulled])).await;
+    let server = start_app(&config("opencode_zen", &catalog.url), dir.path()).await;
+    let http = client();
+    let names = until_models(&http, &server.url(), |names| {
+        names.iter().any(|name| name == "opencode-null-cache")
+    })
+    .await;
+    assert!(
+        names.iter().any(|name| name == "opencode-null-cache"),
+        "an explicit null cache is the provider stating no cache pricing: {names:?}"
+    );
+    for rejected in ["opencode-scalar-cache", "opencode-array-cache"] {
+        assert!(
+            !names.iter().any(|name| name == rejected),
+            "{rejected} must fail closed: {names:?}"
+        );
+    }
+}
