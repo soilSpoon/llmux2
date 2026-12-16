@@ -299,6 +299,48 @@ priority = 0
 timeout_ms = 60000
 
 [[models]]
+name = "opencode-flint-v1.1-free"
+capabilities = { stream = true, max_context = 262144 }
+
+[[models.deployments]]
+id = "opencode-flint-v1.1-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "flint-v1.1-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-subq-savant-1.4-free"
+capabilities = { stream = true, max_context = 4194304 }
+
+[[models.deployments]]
+id = "opencode-subq-savant-1.4-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "subq-savant-1.4-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "opencode-muse-ember-1.1-free"
+capabilities = { stream = true, max_context = 1048576 }
+
+[[models.deployments]]
+id = "opencode-muse-ember-1.1-free"
+auth = "none"
+provider = "opencode"
+upstream_model = "muse-ember-1.1-free"
+billing = "free"
+shared_quota = "opencode-free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
 name = "nvidia-kimi-k3.1-pro"
 capabilities = { stream = true, max_context = 1048576 }
 
