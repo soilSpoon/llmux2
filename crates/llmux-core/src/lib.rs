@@ -1278,6 +1278,9 @@ impl Executor {
                 }
             }
         });
+        // The leg's own windows lead `windows`; the rest are scopes it
+        // shares, which a rebuild must not carry.
+        let local_len = local.len();
         let mut windows = local;
         windows.extend(key.iter().cloned());
         if let Some(family) = shared_group {
@@ -1292,18 +1295,17 @@ impl Executor {
             windows.extend(guard_windows.iter().cloned());
         }
         let gate = guard.map(|(_, gate)| gate.clone());
-        // `with_gate` would rebuild private local windows from `dep.quota`;
-        // pass only `concurrent` so the deduped route-local set is used.
+        // The route-local windows were built once above and deduped by
+        // route, so they are handed over as built; `local_len` records that
+        // they, and not the shared scopes after them, are the leg's own.
         let limits = Arc::new(match route {
             // Another account's leg of a route already seen: the route's
             // cooldowns, strikes and in-flight count, this account's windows.
-            Some(route) => route.on_route_of(windows, dep.quota.concurrent),
-            None => DeploymentLimits::with_gate(
-                QuotaSpec {
-                    concurrent: dep.quota.concurrent,
-                    ..Default::default()
-                },
-                &windows,
+            Some(route) => route.on_route_of(windows, local_len, dep.quota.concurrent),
+            None => DeploymentLimits::with_scoped_windows(
+                windows,
+                local_len,
+                dep.quota.concurrent,
                 gate,
             ),
         });
@@ -1771,7 +1773,26 @@ impl Executor {
     /// carry, so a written leg keeps today's behaviour; the windows themselves
     /// decide whether the cap, anchor and window index still match.
     pub fn adopt_window_usage(&self, previous: &Executor) {
-        let _ = previous;
+        let now = Instant::now();
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
+            if !self.cfg.is_discovered_leg(&dep.id) {
+                continue;
+            }
+            let Some(index) = previous
+                .cfg
+                .deployments
+                .iter()
+                .position(|other| other.id == dep.id)
+            else {
+                continue;
+            };
+            let Some(previous_binding) = previous.bindings.get(index) else {
+                continue;
+            };
+            binding
+                .limits
+                .adopt_fixed_usage(&previous_binding.limits, now);
+        }
     }
 
     /// Record a spent balance on a leg in the runtime leg state file: a

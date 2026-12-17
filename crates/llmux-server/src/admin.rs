@@ -257,6 +257,11 @@ pub(crate) async fn perform_reload(state: &Arc<AppState>) -> Result<Value, (&'st
         .map(|(field, _)| format!("server.{field} changes apply on restart only"))
         .collect();
     warnings.extend(unknown_key_warnings.iter().cloned());
+    // A discovered leg's spent daily allowance survives the rebuild: a catalog
+    // re-poll with a lane added, or an operator reload, must not hand out a
+    // fresh window while the provider still counts the same one. Written legs
+    // are untouched and rebuild fresh, as today.
+    executor.adopt_window_usage(&previous.executor);
     // Close the allowance guards before the new routing state is
     // published, so no free leg serves before the first usage read.
     crate::budget_guard::close_allowance_guards(&config, &executor);

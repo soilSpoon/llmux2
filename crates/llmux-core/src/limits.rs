@@ -418,6 +418,11 @@ pub(super) struct DeploymentLimits {
     /// subscription's credential.
     gate: Option<Arc<Gate>>,
     windows: Box<[Arc<Window>]>,
+    /// How many leading entries of `windows` are this leg's own: built from
+    /// its `quota`, before any credential, family or subscription window
+    /// another leg draws on too. A rebuild may carry those; a borrowed one
+    /// belongs to a scope several legs share.
+    local: usize,
 }
 
 struct RouteState {
@@ -508,16 +513,29 @@ impl DeploymentLimits {
     /// for a free or a billed leg.
     #[cfg(test)]
     pub fn for_leg(spec: QuotaSpec, free: bool) -> Self {
-        Self::with_windows(Window::for_leg(spec.clone(), free).into(), spec.concurrent)
+        let windows = Window::for_leg(spec.clone(), free);
+        let local = windows.len();
+        Self::with_windows(windows.into(), local, spec.concurrent)
     }
 
-    fn with_windows(windows: Box<[Arc<Window>]>, concurrent: Option<u32>) -> Self {
-        Self::with_route_state(Arc::new(RouteState::new()), windows, concurrent, None)
+    fn with_windows(
+        windows: Box<[Arc<Window>]>,
+        local: usize,
+        concurrent: Option<u32>,
+    ) -> Self {
+        Self::with_route_state(
+            Arc::new(RouteState::new()),
+            windows,
+            local,
+            concurrent,
+            None,
+        )
     }
 
     fn with_route_state(
         route: Arc<RouteState>,
         windows: Box<[Arc<Window>]>,
+        local: usize,
         concurrent: Option<u32>,
         gate: Option<Arc<Gate>>,
     ) -> Self {
@@ -528,17 +546,37 @@ impl DeploymentLimits {
             concurrent,
             gate,
             windows,
+            local,
         }
+    }
+
+    /// A limit set over windows the caller already built and scoped, such as
+    /// a route's own windows followed by the credential, family and guard
+    /// windows. `local` counts the leading entries built from the leg's
+    /// own quota; only those may carry across a rebuild.
+    pub(crate) fn with_scoped_windows(
+        windows: Vec<Arc<Window>>,
+        local: usize,
+        concurrent: Option<u32>,
+        gate: Option<Arc<Gate>>,
+    ) -> Self {
+        Self::with_windows(windows.into(), local, concurrent, gate)
     }
 
     /// The windows and the concurrency cap of this limit set on the route
     /// state of another: a sibling leg of the same route that spends as
     /// another account keeps the route's cooldowns, strikes and in-flight
     /// count and gets its own windows.
-    pub(super) fn on_route_of(&self, windows: Vec<Arc<Window>>, concurrent: Option<u32>) -> Self {
+    pub(super) fn on_route_of(
+        &self,
+        windows: Vec<Arc<Window>>,
+        local: usize,
+        concurrent: Option<u32>,
+    ) -> Self {
         Self::with_route_state(
             Arc::clone(&self.route),
             windows.into(),
+            local,
             concurrent,
             self.gate.clone(),
         )
@@ -551,7 +589,15 @@ impl DeploymentLimits {
     /// has crossed, start a fresh window. Only the windows built from this
     /// leg's own quota carry; a borrowed window is one scope for several legs.
     pub(super) fn adopt_fixed_usage(&self, previous: &DeploymentLimits, now: Instant) {
-        let _ = (previous, now);
+        // The windows are built in one fixed order from the quota spec: the
+        // sliding ones, then the fixed ones. The k-th own window therefore
+        // stands where it stood before, and a changed spec shows up as a
+        // shape mismatch — never as a neighbour's usage.
+        let own = self.local.min(self.windows.len());
+        let previously = previous.local.min(previous.windows.len());
+        for index in 0..own.min(previously) {
+            self.windows[index].adopt_fixed_usage(&previous.windows[index], now);
+        }
     }
 
     /// The limit set a sibling leg of this route shares outright: the same
@@ -571,13 +617,15 @@ impl DeploymentLimits {
     /// concurrency.
     pub fn with_gate(spec: QuotaSpec, shared: &[Arc<Window>], gate: Option<Arc<Gate>>) -> Self {
         let concurrent = spec.concurrent;
-        let windows: Box<[_]> = Window::for_quota(spec)
-            .into_iter()
-            .chain(shared.iter().cloned())
-            .collect();
-        let mut limits = Self::with_windows(windows, concurrent);
-        limits.gate = gate;
-        limits
+        let own = Window::for_quota(spec);
+        let local = own.len();
+        let windows: Box<[_]> = own.into_iter().chain(shared.iter().cloned()).collect();
+        Self::with_windows(windows, local, concurrent).gate(gate)
+    }
+
+    fn gate(mut self, gate: Option<Arc<Gate>>) -> Self {
+        self.gate = gate;
+        self
     }
 
     /// Cools down after a 429. Without a provider hint, each consecutive limit doubles the wait;
@@ -950,7 +998,7 @@ impl DeploymentLimits {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unit {
     Requests,
     Tokens,
@@ -1128,6 +1176,15 @@ impl WindowGuard<'_> {
         match self {
             Self::Sliding(_) => true,
             Self::Fixed(_) => self.index() == charged,
+        }
+    }
+
+    /// Takes the larger of what this window already spent and what its
+    /// predecessor spent: a rebuild has charged nothing yet, and a second leg
+    /// on one window must never erase the first carry.
+    fn carry_total(&mut self, carried: u64) {
+        if let Self::Fixed(used) = self {
+            used.total = used.total.max(carried);
         }
     }
 
@@ -1377,6 +1434,49 @@ impl Window {
                 WindowGuard::Fixed(used)
             }
         }
+    }
+
+    /// Whether this window and `other` describe one and the same counter:
+    /// the same unit, span, anchor, ceiling and admission rule. A cap or a
+    /// phase that changed is a different window, and its old spend says
+    /// nothing about the new allowance.
+    fn same_fixed_shape(&self, other: &Self) -> bool {
+        self.max == other.max
+            && self.park_at == other.park_at
+            && self.span == other.span
+            && self.unit == other.unit
+            && self.hard == other.hard
+            && self.free_token == other.free_token
+    }
+
+    /// Carries the spent total of the fixed window this one replaces. Only an
+    /// unchanged window in the same span index carries: a crossed boundary, a
+    /// changed cap or anchor, and a sliding window all start fresh.
+    fn adopt_fixed_usage(&self, previous: &Self, now: Instant) {
+        if std::ptr::eq(self, previous) || !self.same_fixed_shape(previous) {
+            return;
+        }
+        let (
+            WindowKind::Fixed { anchor, .. },
+            WindowKind::Fixed {
+                anchor: previous_anchor,
+                ..
+            },
+        ) = (&self.kind, &previous.kind)
+        else {
+            return;
+        };
+        if *anchor != *previous_anchor {
+            return;
+        }
+        // Read the previous window first: its own clock pair places `now` in
+        // its span, and a crossed boundary there is a different window.
+        let previous_guard = previous.lock(now);
+        let mut guard = self.lock(now);
+        if previous_guard.index() != guard.index() {
+            return;
+        }
+        guard.carry_total(previous_guard.total());
     }
 
     /// When enough usage expires for the window to admit `target` more units.
@@ -1847,7 +1947,8 @@ mod tests {
     #[test]
     fn a_quota_refusal_does_not_escalate_a_sibling_account_s_backoff() {
         let route = DeploymentLimits::new(QuotaSpec::default());
-        let sibling = route.on_route_of(Window::for_quota(QuotaSpec::default()), None);
+        let sibling =
+            route.on_route_of(Window::for_quota(QuotaSpec::default()), 0, None);
         let (default, max, quota_max) = (
             Duration::from_secs(1),
             Duration::from_secs(5),

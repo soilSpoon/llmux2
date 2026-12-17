@@ -136,6 +136,16 @@ fn orca_stated_cap(value: Option<&Value>) -> Option<Option<u32>> {
     }
 }
 
+/// The tighter of two rows' statements of one counter: 0 states no cap and
+/// never narrows a sibling, otherwise the smaller positive count is the
+/// allowance the package can actually promise.
+fn narrower(one: Option<u32>, other: Option<u32>) -> Option<u32> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.min(other)),
+        (one, other) => one.or(other),
+    }
+}
+
 /// The package's `claim_end` as the instant the offer ends, fail closed:
 /// absent, null and 0 state no end (the live answer says 0 today), a positive
 /// epoch second is that instant, and a past, negative, fractional or wrongly
@@ -188,24 +198,51 @@ fn orca_models(body: &Value, now: OffsetDateTime) -> Result<Vec<CachedFreeModel>
         return Ok(Vec::new());
     };
     let expires_at = claim_end.and_then(|end| end.format(&Rfc3339).ok());
-    let mut seen = std::collections::HashSet::new();
-    Ok(models
-        .iter()
-        .filter_map(|entry| {
-            let alias = orca_free_alias(entry)?;
-            // An unreadable cap excludes this entry only; its siblings' own
-            // stated caps are unaffected, and nothing falls back to unlimited.
-            let minute_limit = orca_stated_cap(entry.get("minute_limit"))?;
-            let daily_limit = orca_stated_cap(entry.get("daily_limit"))?;
-            seen.insert(alias.to_owned())
-                .then_some((alias, minute_limit, daily_limit))
-        })
-        .map(|(alias, minute_limit, daily_limit)| CachedFreeModel {
-            upstream_id: alias.to_owned(),
-            max_context: None,
-            expires_at: expires_at.clone(),
-            minute_limit,
-            daily_limit,
+    // A package may name one alias on more than one row. The package cannot
+    // promise more than its tightest row states, so the smallest stated
+    // positive cap wins per counter, and a row stating 0 states no cap and
+    // never narrows a sibling. A row whose cap cannot be read makes the
+    // alias ambiguous: registering it would trade a cap the parser cannot
+    // read for an unlimited lane, so nothing registers for that alias.
+    // Every answer is independent of the order the rows arrive in.
+    let mut lanes: Vec<(&str, Option<(Option<u32>, Option<u32>)>)> = Vec::new();
+    for entry in models {
+        let Some(alias) = orca_free_alias(entry) else {
+            continue;
+        };
+        let stated = match (
+            orca_stated_cap(entry.get("minute_limit")),
+            orca_stated_cap(entry.get("daily_limit")),
+        ) {
+            (Some(minute), Some(daily)) => Some((minute, daily)),
+            _ => None,
+        };
+        match lanes.iter().position(|(seen, _)| *seen == alias) {
+            Some(index) => {
+                // `None` means some row of this alias was unreadable; a
+                // readable sibling never launders it back in.
+                lanes[index].1 = match (lanes[index].1, stated) {
+                    (Some((minute, daily)), Some((row_minute, row_daily))) => Some((
+                        narrower(minute, row_minute),
+                        narrower(daily, row_daily),
+                    )),
+                    _ => None,
+                };
+            }
+            None => lanes.push((alias, stated)),
+        }
+    }
+    Ok(lanes
+        .into_iter()
+        .filter_map(|(alias, stated)| {
+            let (minute_limit, daily_limit) = stated?;
+            Some(CachedFreeModel {
+                upstream_id: alias.to_owned(),
+                max_context: None,
+                expires_at: expires_at.clone(),
+                minute_limit,
+                daily_limit,
+            })
         })
         .collect())
 }
