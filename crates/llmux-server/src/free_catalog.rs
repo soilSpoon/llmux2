@@ -567,7 +567,7 @@ mod tests {
         ]}});
         let models = parse_catalog(
             FreeCatalogKind::OrcaRouterFree,
-            serde_json::to_vec(&body).unwrap().as_bytes(),
+            &serde_json::to_vec(&body).unwrap(),
             OffsetDateTime::now_utc(),
         )
         .unwrap();
@@ -594,7 +594,7 @@ mod tests {
         ] {
             let err = parse_catalog(
                 FreeCatalogKind::OrcaRouterFree,
-                serde_json::to_vec(&body).unwrap().as_bytes(),
+                &serde_json::to_vec(&body).unwrap(),
                 OffsetDateTime::now_utc(),
             )
             .err()
@@ -610,7 +610,7 @@ mod tests {
         ]}});
         let models = parse_catalog(
             FreeCatalogKind::OrcaRouterFree,
-            serde_json::to_vec(&body).unwrap().as_bytes(),
+            &serde_json::to_vec(&body).unwrap(),
             OffsetDateTime::now_utc(),
         )
         .unwrap();
