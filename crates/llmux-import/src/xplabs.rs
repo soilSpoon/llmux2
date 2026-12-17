@@ -1,5 +1,6 @@
 use crate::{array, morph, string, upstream::ProviderIdentity, Connection};
 use serde_json::{json, Value};
+use std::path::Path;
 
 pub(super) const BASE_URL: &str = "https://api.experientiallabs.ai/v1";
 const PREFIX: &str = "experlabs";
@@ -17,6 +18,65 @@ pub(crate) const FREE: &[(&str, &str)] = &[
     ("deepseek-v4.1-flash-fast", "deepseek-v4.1-flash"),
 ];
 
+/// Free variants published after the reviewed table was written, adopted from
+/// the `xplabs-free-variants.json` sidecar beside the emitted config so a new
+/// free model never needs a Rust edit. Every entry fails closed: the combo, the
+/// upstream id and a `measured_at` stamp must be non-empty, and `cost_basis`
+/// must say `measured_zero`. An absent or unparseable file is an import error,
+/// never an empty acceptance.
+pub(super) fn sidecar_variants(output: &Path) -> Result<Vec<(String, String)>, String> {
+    let dir = output.parent().unwrap_or_else(|| Path::new("."));
+    let path = dir.join("xplabs-free-variants.json");
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err("could not read the XPLabs free-variant sidecar".into()),
+    };
+    let rows: Value = serde_json::from_str(&content)
+        .map_err(|_| "invalid XPLabs free-variant sidecar JSON".to_owned())?;
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| "the XPLabs free-variant sidecar must be a JSON array".to_owned())?;
+    let mut out: Vec<(String, String)> = Vec::new();
+    'rows: for row in rows {
+        let combo = string(row, "combo");
+        let model = string(row, "upstream_id");
+        let measured = string(row, "measured_at");
+        if combo.is_empty() || model.is_empty() || measured.is_empty() {
+            continue;
+        }
+        if string(row, "cost_basis") != "measured_zero" {
+            continue;
+        }
+        // A sidecar entry never replaces a reviewed row, and a combo or id the
+        // floor already carries adds nothing: the reviewed table keeps winning.
+        if FREE
+            .iter()
+            .any(|(known, id)| *known == combo || *id == model)
+        {
+            continue;
+        }
+        for (known, id) in &out {
+            if known == combo || id == model {
+                continue 'rows;
+            }
+        }
+        out.push((combo.to_owned(), model.to_owned()));
+    }
+    Ok(out)
+}
+
+/// The reviewed model for `combo`, then any sidecar variant.
+fn model_for<'a>(combo: &str, extra: &'a [(String, String)]) -> Option<&'a str> {
+    if let Some((_, id)) = FREE.iter().find(|(known, _)| *known == combo) {
+        return Some(id);
+    }
+    extra
+        .iter()
+        .find(|(known, _)| known == combo)
+        .map(|(_, id)| id.as_str())
+}
+
 /// The OmniRoute step for the reviewed free XPLabs model of `name`, pinned to an eligible
 /// API-key connection, or `None` when the combo is unreviewed or has no such connection.
 pub(super) fn step(
@@ -25,9 +85,10 @@ pub(super) fn step(
     deployments: &[Value],
     connections: &[Connection],
     root: &Value,
+    extra: &[(String, String)],
     warnings: &mut Vec<String>,
 ) -> Option<Value> {
-    let (_, model) = FREE.iter().find(|(combo, _)| *combo == name)?;
+    let model = model_for(name, extra)?;
     if deployments.is_empty() {
         return None;
     }
@@ -63,8 +124,9 @@ pub(super) fn step(
 /// Whether `model` on the XPLabs endpoint is verified free. Billed legs (Haiku 5.5, Qwen3.8
 /// 27B, the 1017 model) must never be generated while the account is overdrawn, so expansion
 /// drops them before limits, availability scans or ordering ever see them.
-pub(super) fn free_model(model: &str) -> bool {
+pub(super) fn free_model(model: &str, extra: &[(String, String)]) -> bool {
     FREE.iter().any(|(_, free)| *free == model)
+        || extra.iter().any(|(_, id)| id == model)
 }
 
 /// Places `free` first (after the verified Morph route in fast combos). Declared legs for the
