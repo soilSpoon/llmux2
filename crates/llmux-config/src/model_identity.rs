@@ -407,6 +407,31 @@ pub fn variant_substitution_pair(request: &str, supply: &str) -> bool {
     variant_pair_tokens(&normalized_tokens(request), &normalized_tokens(supply))
 }
 
+/// Whether `reported` names the same serving model as the one `registered`
+/// stands for, under the identity rules this config already applies. The leaf
+/// after the vendor namespace and `:tag`, ASCII case and `-`/`_`/`.`
+/// separators do not distinguish names (`normalized_tokens`); the approved
+/// eco pair is one model in either position
+/// (`eco_upstream_identity_exception`); a `-fast`-style serving variant
+/// substitutes the same model (`variant_substitution_pair`); and two names
+/// that both carry comparable identity evidence and do not conflict are the
+/// same model (`model_identity_conflict`). Opaque names that differ, and any
+/// version, snapshot or family conflict, are different models.
+pub fn same_serving_model(registered: &str, reported: &str) -> bool {
+    if eco_upstream_identity_exception(registered, reported)
+        || eco_upstream_identity_exception(reported, registered)
+    {
+        return true;
+    }
+    let registered_tokens = normalized_tokens(registered);
+    let reported_tokens = normalized_tokens(reported);
+    registered_tokens == reported_tokens
+        || variant_pair_tokens(&registered_tokens, &reported_tokens)
+        || (parse(&registered_tokens).is_some()
+            && parse(&reported_tokens).is_some()
+            && model_identity_conflict(registered, reported).is_none())
+}
+
 fn variant_pair_tokens(request: &[String], supply: &[String]) -> bool {
     if !has_serving_variant(request) && !has_serving_variant(supply) {
         return false;
@@ -952,6 +977,36 @@ mod tests {
                 variant_substitution_pair(request, supply),
                 expected,
                 "{request} <-> {supply}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_names_in_another_case_or_serving_variant_are_one_model() {
+        for (registered, reported) in [
+            ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
+            ("deepseek-v4.1-flash", "vendor/deepseek-v4.1-flash"),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-flash-fast"),
+            ("deepseek-v4.1-flash-eco", "deepseek-v4.1-flash"),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-flash-eco"),
+            ("deepseek-v4-flash", "deepseek-v4.1-flash-eco"),
+        ] {
+            assert!(
+                same_serving_model(registered, reported),
+                "{registered} and {reported}"
+            );
+        }
+        for (registered, reported) in [
+            ("deepseek-v4.1-flash", "DeepSeek-V4.2-Flash"),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+            ("deepseek-v4.1-flash", "another-model"),
+            ("upstream", "other"),
+            ("upstream", "upstream-pro"),
+        ] {
+            assert!(
+                !same_serving_model(registered, reported),
+                "{registered} and {reported} differ"
             );
         }
     }

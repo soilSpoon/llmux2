@@ -7409,6 +7409,7 @@ fn leg_state_cfg() -> llmux_types::LegStateFile {
                 state: LegState::Active,
                 reason: None,
                 park_cause: None,
+                drift_cause: None,
                 parked_until: None,
                 free_until: None,
                 free_until_source: None,
@@ -7696,6 +7697,7 @@ async fn removing_a_file_park_keeps_a_live_park_from_another_cause() {
         state: LegState::Active,
         reason: None,
         park_cause: None,
+        drift_cause: None,
         parked_until: None,
         free_until: None,
         free_until_source: None,
@@ -8182,6 +8184,7 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
             state: LegState::Active,
             reason: None,
             park_cause: None,
+            drift_cause: None,
             parked_until: None,
             free_until: None,
             free_until_source: None,
@@ -9696,6 +9699,448 @@ async fn a_catalog_relist_revives_a_leg_parked_because_its_model_is_gone() {
     assert_eq!(next.deployment.as_ref(), "dep0");
 }
 
+// --- A free leg whose answer names another model is parked ---------------
+//
+// A free leg is registered against one upstream model id (its alias). When
+// a successful answer reports a different model, the alias now serves
+// something else: the leg parks fail-closed until an operator reviews it,
+// and the buyer still gets that answer. Only a readable report counts:
+// an absent, empty, non-string or unparseable model parks nothing, and the
+// answer that names the registered model (exactly, vendor-qualified, or
+// with the `:free` price suffix) keeps the leg active. Billed legs and
+// catch-alls (`upstream_model = "*"`) are not judged. The tests assert the
+// behaviour and the file's wire text, never the new reason's Rust name.
+
+/// One complete answer that reports `model`, so each request answers with
+/// the same body an upstream would return.
+fn answer_reporting_model(model: &str) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"model":"{model}","choices":[{{"message":{{"content":"hi"}}}}]}}"#
+    ))
+}
+
+/// A request for one canonical model, the rest as `request()`.
+fn request_for(model: &str) -> GatewayRequest {
+    GatewayRequest {
+        model: model.into(),
+        ..request()
+    }
+}
+
+/// One canonical model served by `dep0` under `upstream`, with a stated
+/// allowance so a request routes to that free leg. The upstream answer is
+/// the test's.
+async fn free_leg_registered_as(
+    canonical: &str,
+    upstream: &str,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[(canonical, &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.deployments[0].billing = Billing::Free;
+    cfg.deployments[0].quota = llmux_types::QuotaSpec {
+        fixed: vec![llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Tokens,
+            max: 1_000_000,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        }],
+        ..Default::default()
+    };
+    cfg.deployments[0].upstream_model = upstream.into();
+    (executor, adapter, server)
+}
+
+/// One successful answer that reports `reported` for the free leg registered
+/// as `upstream` leaves it active and writes no row.
+async fn one_free_answer_named(canonical: &str, upstream: &str, reported: &str) {
+    let (mut executor, adapter, _server) = free_leg_registered_as(canonical, upstream).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model(reported));
+    executor.execute(request_for(canonical)).await.unwrap();
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "{reported} names the registered {upstream}"
+    );
+    super::park_writes_idle(&path).await;
+    assert!(
+        !path.exists(),
+        "{reported} writes no park row for {upstream}"
+    );
+}
+
+/// The judgement reuses the config's canonical-model identity rules
+/// (`normalized_tokens`, `model_identity_conflict`, `variant_substitution_pair`)
+/// instead of a second comparison: another case, a `-fast` serving variant,
+/// the vendor-qualified and `:free` forms, and the approved eco pair in either
+/// direction all name one model; a different version, family or opaque name
+/// is a different one.
+#[test]
+fn the_canonical_model_identity_rules_judge_a_reported_model() {
+    for (registered, reported) in [
+        ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-fast"),
+        ("deepseek-v4.1-flash", "vendor/deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
+        ("deepseek-v4.1-flash-eco", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-eco"),
+        ("deepseek-v4.1-flash-eco", "deepseek-v4-flash"),
+    ] {
+        assert!(
+            names_registered_model(registered, reported),
+            "{registered} and {reported} are one model"
+        );
+    }
+    for (registered, reported) in [
+        ("deepseek-v4.1-flash", "DeepSeek-V4.2-Flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+        ("deepseek-v4.1-flash", "another-model"),
+        ("upstream", "other"),
+        ("upstream", "upstream-pro"),
+    ] {
+        assert!(
+            !names_registered_model(registered, reported),
+            "{registered} and {reported} differ"
+        );
+    }
+}
+
+/// A successful answer that reports the registered model in another case is
+/// the same model: the config's identity normalization lowercases it.
+#[tokio::test]
+async fn a_reported_canonical_model_in_another_case_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash",
+        "DeepSeek-V4.1-Flash",
+    )
+    .await;
+}
+
+/// A successful answer that reports a `-fast` serving variant of the
+/// registered model is the same model: the config treats `-fast` as a
+/// serving variant of the same name, not another model.
+#[tokio::test]
+async fn a_reported_serving_variant_of_the_canonical_model_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+    )
+    .await;
+}
+
+/// The chain main merges in: a free eco leg (`deepseek-v4.1-flash-eco`)
+/// answers with its own id, main's `restore_response_model` rewrites the
+/// response `model` to the requested SKU (`deepseek-v4.1-flash`), and the
+/// drift hook judges that rewritten value. The approved eco pair is one
+/// model, so a success must not park the leg.
+#[tokio::test]
+async fn an_eco_canonical_answer_restored_to_the_request_sku_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-eco",
+        "deepseek-v4.1-flash",
+    )
+    .await;
+}
+
+/// The widened identity rules are not a blanket pass: another version or
+/// family still parks the free leg, with the drift cause in the file.
+#[tokio::test]
+async fn another_canonical_version_still_parks_the_free_leg() {
+    let (mut executor, adapter, _server) =
+        free_leg_registered_as("deepseek-v4.1-flash", "deepseek-v4.1-flash").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("DeepSeek-V4.2-Flash"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the drifted leg");
+    assert_eq!(
+        row.park_reason(),
+        Some(llmux_types::ParkReason::CanonicalDrift)
+    );
+}
+
+#[tokio::test]
+async fn a_free_leg_that_answers_with_another_canonical_model_is_parked_fail_closed() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("another-model"));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the buyer still gets dep0's answer"
+    );
+    let GatewayResponse::Complete { body, .. } = &routed.response else {
+        panic!("expected a complete response")
+    };
+    assert_eq!(
+        body,
+        &answer_reporting_model("another-model"),
+        "the buyer's answer is passed through unchanged"
+    );
+    // The park takes effect in memory at once: the next request for the
+    // only model this leg serves finds no candidate and sends nothing.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    let before = adapter.calls.lock().unwrap().len();
+    assert!(executor.execute(request()).await.is_err());
+    assert_eq!(adapter.calls.lock().unwrap().len(), before);
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the drifted leg");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.parked_until, None, "only an operator revives it");
+    assert_eq!(row.upstream_model.as_deref(), Some("upstream"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("\nreason = \"canonical_drift\""),
+        "the reason never rides in `reason`: {text}"
+    );
+    assert!(
+        !text.contains("park_cause = \"canonical_drift\""),
+        "the base reads `park_cause` as the same closed enum: {text}"
+    );
+    assert!(
+        text.contains("drift_cause = \"canonical_drift\""),
+        "the row names what drifted in the base-ignored key: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_opens_with_another_canonical_model_parks_the_free_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.stream_events.lock().unwrap().push_back(SseEvent {
+        event: None,
+        data: r#"{"model":"another-model","choices":[{"index":0,"delta":{"content":"hi"}}]}"#
+            .into(),
+    });
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected a stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert_eq!(
+        events.len(),
+        1,
+        "the buyer's stream still opens with that same first frame"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the drifted leg");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.parked_until, None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("canonical_drift"),
+        "the row names what drifted: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_canonical_change_parks_the_free_leg_again() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("first-drift"));
+    executor.execute(request()).await.unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("canonical_drift"),
+        "the first drift parked the leg"
+    );
+    // The operator's review is the recovery signal: the row leaves the
+    // file and the next poll revives the leg.
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let revived = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&revived);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // A second, different drift parks it again: one change does not
+    // license the alias for good.
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("second-drift"));
+    executor.execute(request()).await.unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("canonical_drift"),
+        "the second drift parks the revived leg again"
+    );
+}
+
+#[tokio::test]
+async fn parking_a_drifted_canonical_model_leaves_the_other_free_route_intact() {
+    // dep0 and dep1 are both free and serve "model"; dep2 is billed. A
+    // free-only request must never reach dep2, and parking the drifted leg
+    // must leave the other free leg serving.
+    let (mut executor, adapter, _server) = free_leg_gone_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("drifted"));
+    let first = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.deployment.as_ref(), "dep0");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("canonical_drift"),
+        "the drifted leg is parked"
+    );
+    // dep1 answers with the registered model and stays a candidate.
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("upstream"));
+    let second = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        second.deployment.as_ref(),
+        "dep1",
+        "the other free route still serves"
+    );
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        2,
+        "two requests drew dep0 and dep1, never the billed dep2"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_without_a_readable_canonical_model_never_parks_a_free_leg() {
+    // Negative control: absent, empty, non-string, null and malformed
+    // reports are no evidence of a different model.
+    for body in [
+        &br#"{"choices":[{"message":{"content":"hi"}}]}"#[..],
+        &br#"{"model":"","choices":[]}"#[..],
+        &br#"{"model":7,"choices":[]}"#[..],
+        &br#"{"model":null,"choices":[]}"#[..],
+        &b"not json"[..],
+    ] {
+        let (mut executor, adapter, _server) = free_leg_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        executor.set_leg_state_path(path.clone());
+        *adapter.complete_body.lock().unwrap() = Some(Bytes::copy_from_slice(body));
+        executor.execute(request()).await.unwrap();
+        assert_eq!(
+            executor.leg_state("dep0"),
+            Some(LegState::Active),
+            "no readable model in {:?} is no contradiction",
+            body
+        );
+        super::park_writes_idle(&path).await;
+        assert!(!path.exists(), "an unreadable report writes no park row");
+    }
+    // The same for a stream whose first commit frame names no model.
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.stream_events.lock().unwrap().push_back(SseEvent {
+        event: None,
+        data: r#"{"choices":[{"index":0,"delta":{"content":"hi"}}]}"#.into(),
+    });
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected a stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn an_answer_that_names_the_registered_canonical_model_never_parks_a_free_leg() {
+    // Exact, provider-qualified, price-suffixed, another case and a
+    // `-fast` serving variant all name the registered model: the alias did
+    // not change.
+    for reported in [
+        "upstream",
+        "vendor/upstream",
+        "upstream:free",
+        "UPSTREAM",
+        "Vendor/UpStream",
+        "upstream-fast",
+    ] {
+        let (mut executor, adapter, _server) = free_leg_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        executor.set_leg_state_path(path.clone());
+        *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model(reported));
+        executor.execute(request()).await.unwrap();
+        assert_eq!(
+            executor.leg_state("dep0"),
+            Some(LegState::Active),
+            "{reported} names the registered model"
+        );
+        super::park_writes_idle(&path).await;
+        assert!(!path.exists(), "{reported} writes no park row");
+    }
+}
+
 /// A streaming request the upstream answers with HTTP 200 but not as an
 /// event stream is the gateway's own refusal (`NonSseStream`), not an
 /// upstream 5xx: however many in a row, a free leg is never parked for it,
@@ -11054,6 +11499,7 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             state: LegState::Active,
             reason: None,
             park_cause: None,
+            drift_cause: None,
             parked_until: None,
             free_until: Some(now - Duration::from_secs(1)),
             free_until_source: Some("expiration_date".into()),

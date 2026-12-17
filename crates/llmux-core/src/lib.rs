@@ -1749,22 +1749,54 @@ impl Executor {
     /// Record a leg whose upstream says its model is gone (HTTP 410, or an
     /// answer the provider states is model_not_found) in the runtime leg
     /// state file: a parked row with reason gone and no end, because only
-    /// a catalog relist (or an operator dropping the row) revives it. The
-    /// in-memory park goes in the file's slot, the same one a poll clears
-    /// when the row leaves the file: the budget guard's slot would keep
-    /// the leg parked for the life of the process, which is the one thing
-    /// the row's recovery signal cannot end. Same writer and same merge
-    /// rule as the spent-balance row: an end already in the file is never
-    /// shortened.
+    /// a catalog relist (or an operator dropping the row) revives it.
     fn record_gone(&self, id: &str, upstream_model: &str) {
+        self.record_operator_park(id, upstream_model, ParkReason::Gone);
+    }
+
+    /// Record a leg whose only recovery is an operator in the runtime leg
+    /// state file: a parked row with `reason` and no end, because no timer
+    /// and no provider signal revives it. The in-memory park goes in the
+    /// file's slot, the same one a poll clears when the row leaves the
+    /// file: the budget guard's slot would keep the leg parked for the
+    /// life of the process, which is the one thing the row's recovery
+    /// signal cannot end. Same writer and same merge rule as the
+    /// spent-balance row: a park already in the file with a later end is
+    /// never shortened.
+    fn record_operator_park(&self, id: &str, upstream_model: &str, reason: ParkReason) {
         if let Some(idx) = self.binding_index(id) {
             self.bindings[idx]
                 .file_parked_until
                 .fetch_max(epoch_nanos(park_until(None)), Ordering::Relaxed);
         }
         if let Some(writer) = self.balance_spent_writer() {
-            writer.record(id, upstream_model, ParkReason::Gone, None);
+            writer.record(id, upstream_model, reason, None);
         }
+    }
+
+    /// Judge a successful free leg's own answer. The leg stands for the one
+    /// upstream model id it is registered as: an answer that reports a
+    /// different model means the alias now serves something else, so the
+    /// leg parks until an operator reviews it (fail-closed). Only a
+    /// readable report counts: absent, empty, non-string or unparseable
+    /// evidence parks nothing. A catch-all (`upstream_model = "*"`) and a
+    /// billed or included leg are not judged, and the buyer's answer is
+    /// never changed.
+    fn note_reported_model(&self, dep: &Deployment, reported: Option<&str>) {
+        if dep.billing != Billing::Free || dep.upstream_model.as_ref() == "*" {
+            return;
+        }
+        let Some(reported) = reported else {
+            return;
+        };
+        if names_registered_model(dep.upstream_model.as_ref(), reported) {
+            return;
+        }
+        self.record_operator_park(
+            dep.id.as_ref(),
+            dep.upstream_model.as_ref(),
+            ParkReason::CanonicalDrift,
+        );
     }
 
     /// The writer for a spent balance, owned by a stream that outlives the
@@ -2907,10 +2939,28 @@ impl Executor {
             }
         };
 
+        // The model the upstream reported, read before the rewrite below:
+        // `restore_response_model` (main) would otherwise hide what the leg
+        // actually served. The judgement is about the upstream's model, not
+        // the SKU the buyer asked for.
+        let reported_before_rewrite = match &response {
+            GatewayResponse::Complete { status, body, .. } if status.is_success() => {
+                reported_model(body).map(str::to_owned)
+            }
+            _ => None,
+        };
         let response = restore_response_model(req, response);
         let response = match response {
             GatewayResponse::Complete { .. } if !req.stream => {
-                if let GatewayResponse::Complete { headers, body, .. } = &response {
+                if let GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body,
+                } = &response
+                {
+                    if status.is_success() {
+                        self.note_reported_model(dep, reported_before_rewrite.as_deref());
+                    }
                     if let Some(id) = binding.adapter.upstream_request_id(headers, Some(body)) {
                         trace.upstream_request_id = Some(id);
                     }
@@ -2936,6 +2986,10 @@ impl Executor {
                         }
                     }
                 };
+                // The commit frame opens the answer: its own model report is
+                // the evidence this response carries before bytes reach the
+                // buyer, and the buyer's stream is passed through unchanged.
+                self.note_reported_model(dep, reported_model(first.data.as_bytes()));
                 let idle_timeout = self.cfg.server.request_timeout.min(dep.timeout);
                 let cooldown = (
                     self.cfg.cooldown.default,
@@ -3181,6 +3235,31 @@ fn epoch_nanos(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |since| {
         u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
     })
+}
+
+/// The model id an answer reports, when it names one: the `model` field of a
+/// complete body or a stream's first commit frame, and only when it is a
+/// non-empty string. An absent, empty, non-string or unparseable value is
+/// not evidence of a different model, and parks nothing.
+fn reported_model(body: &[u8]) -> Option<&str> {
+    #[derive(serde::Deserialize)]
+    struct Answer<'a> {
+        #[serde(default)]
+        model: Option<&'a str>,
+    }
+    serde_json::from_slice::<Answer<'_>>(body)
+        .ok()?
+        .model
+        .filter(|model| !model.is_empty())
+}
+
+/// Whether `reported` names the registered `upstream` model under the config's
+/// identity rules: another case or separator, the provider-qualified form, the
+/// `:free` price suffix, a `-fast`-style serving variant, and the approved eco
+/// pair all name one model. The normalization lives in `llmux-config` so the
+/// probe classifier, the config and this judgement cannot drift apart.
+fn names_registered_model(upstream: &str, reported: &str) -> bool {
+    llmux_config::same_serving_model(upstream, reported)
 }
 
 /// A refused admission is a cooldown when the deployment is cooling — even

@@ -406,3 +406,89 @@ fn imported_free_xplabs_leg_states_its_documented_allowance() {
         (Some(10), Some(250_000), Some(900_000))
     );
 }
+
+/// A free variant the catalog added after the reviewed table was written is
+/// adopted from the sidecar beside the emitted config, with no Rust edit. The
+/// entry has to state its own zero-cost evidence; nothing is inferred.
+#[test]
+fn a_sidecar_variant_file_adopts_a_new_free_xplabs_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.toml");
+    std::fs::write(
+        dir.path().join("xplabs-free-variants.json"),
+        json!([
+            {"combo": "deepseek-flash-latest",
+             "upstream_id": "deepseek-flash-latest:free",
+             "cost_basis": "measured_zero",
+             "measured_at": "2026-12-17"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let root = fixture("deepseek-flash-latest", json!(["paid/a"]));
+    llmux_import::import_with_options(&root.to_string(), &out, None, &ImportOptions::default())
+        .unwrap();
+    let config = RuntimeConfig::load(&out).unwrap();
+    let model = &config.models[*config
+        .model_names
+        .get("deepseek-flash-latest")
+        .expect("imported model")];
+    let first = &config.deployments[model.deployments[0].0 as usize];
+    assert_eq!(
+        first.base_url.to_string(),
+        XPLABS,
+        "the sidecar variant must be prioritized like a reviewed free model"
+    );
+    assert_eq!(first.upstream_model.as_ref(), "deepseek-flash-latest:free");
+}
+
+/// An entry without measured zero-cost evidence is not a free variant: it
+/// never registers, and a declared leg for it is still dropped as billed.
+#[test]
+fn a_sidecar_variant_without_zero_cost_evidence_never_registers() {
+    let dir = tempfile::tempdir().unwrap();
+    for (index, evidence) in [
+        json!({"combo":"deepseek-flash-latest","upstream_id":"deepseek-flash-latest:free",
+               "cost_basis":"unknown","measured_at":"2026-12-17"}),
+        json!({"combo":"deepseek-flash-latest","upstream_id":"deepseek-flash-latest:free",
+               "cost_basis":"measured_zero"}),
+        json!({"combo":"","upstream_id":"deepseek-flash-latest:free",
+               "cost_basis":"measured_zero","measured_at":"2026-12-17"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each import refuses to overwrite an existing output file, so every
+        // probe writes its own fresh path.
+        let out = dir.path().join(format!("out-{index}.toml"));
+        std::fs::write(
+            dir.path().join("xplabs-free-variants.json"),
+            json!([evidence]).to_string(),
+        )
+        .unwrap();
+        let root = fixture(
+            "deepseek-flash-latest",
+            json!(["paid/a", "experlabs/deepseek-flash-latest:free"]),
+        );
+        llmux_import::import_with_options(&root.to_string(), &out, None, &ImportOptions::default())
+            .unwrap();
+        let config = RuntimeConfig::load(&out).unwrap();
+        let model = &config.models[*config
+            .model_names
+            .get("deepseek-flash-latest")
+            .expect("imported model")];
+        let legs: Vec<(String, String)> = model
+            .deployments
+            .iter()
+            .map(|i| {
+                let dep = &config.deployments[i.0 as usize];
+                (dep.base_url.to_string(), dep.upstream_model.to_string())
+            })
+            .collect();
+        assert_eq!(
+            legs,
+            [pair("https://paid.example/v1", "a")],
+            "{evidence} must not register a free XPLabs leg"
+        );
+    }
+}

@@ -227,6 +227,10 @@ pub(super) struct Policy {
     /// `file:` reference to the DeepAI Code session token
     /// (`--deepai-code-token-file`), rotated per harness session.
     pub deepai_code_token: Option<String>,
+    /// Free XPLabs variants the sidecar beside the emitted config adds to the
+    /// reviewed floor: `(combo, upstream id)`. Empty unless
+    /// `xplabs-free-variants.json` states an entry's own zero-cost evidence.
+    pub xplabs_free: Vec<(String, String)>,
 }
 
 fn reference(path: &Path) -> Result<String, String> {
@@ -424,6 +428,8 @@ impl Policy {
                 .map(crate::google_tier::State::load)
                 .transpose()?,
             deepai_code_token: options.deepai_code_token_file.map(reference).transpose()?,
+            // Filled from the sidecar beside the emitted config by the caller.
+            xplabs_free: Vec::new(),
         })
     }
 
@@ -570,6 +576,7 @@ mod tests {
             deepai_code: None,
             google_tier: None,
             deepai_code_token: None,
+            xplabs_free: Vec::new(),
         }
     }
 
@@ -801,6 +808,7 @@ mod tests {
                 judged_at: SystemTime::now(),
             }),
             deepai_code_token: None,
+            xplabs_free: Vec::new(),
         };
         // Red: the listed pro model is not free on the free tier.
         assert!(billed(&key("google-1"), "gemini-3.1-pro-preview", &policy));

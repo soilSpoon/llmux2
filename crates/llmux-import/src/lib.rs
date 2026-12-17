@@ -31,6 +31,19 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
     xplabs::FREE.iter().map(|(_, id)| *id)
 }
 
+/// Records the zero-cost evidence a `--scan-free experlabs` probe produced:
+/// one sidecar entry per `:free` variant this run measured at
+/// `usage.cost == 0`, so a newly published free model needs no hand-written
+/// file and no Rust edit. The file is rebuilt from this run, and anything
+/// the probe did not prove free contributes nothing.
+pub fn write_xplabs_free_variant_evidence(
+    path: &std::path::Path,
+    rows: &[discovery::ScanRow],
+    measured_at: std::time::SystemTime,
+) -> Result<usize, String> {
+    xplabs::write_free_variant_evidence(path, rows, measured_at)
+}
+
 use llmux_config::{model_identity_conflict, snapshot_retarget};
 
 /// Removes every leg whose upstream is not the model it is filed under, and
@@ -1191,7 +1204,9 @@ impl Expander<'_> {
                     ));
                     continue;
                 }
-                if c.base_url == xplabs::BASE_URL && !xplabs::free_model(&model) {
+                if c.base_url == xplabs::BASE_URL
+                    && !xplabs::free_model(&model, &self.policy.xplabs_free)
+                {
                     self.warnings.push(format!(
                         "combo {name} step {index}: dropped billed XPLabs route {model}"
                     ));
@@ -1659,7 +1674,12 @@ pub fn import_with_options(
     secrets_dir: Option<&Path>,
     options: &ImportOptions<'_>,
 ) -> Result<ImportReport, String> {
-    let policy = policy::Policy::load(options)?;
+    let mut policy = policy::Policy::load(options)?;
+    // Free XPLabs variants published after the reviewed table was written are
+    // read from the sidecar beside the emitted config, so a new free model
+    // needs no Rust edit. Entries without their own zero-cost evidence fail
+    // closed, and a malformed sidecar stops the import instead of guessing.
+    policy.xplabs_free = xplabs::sidecar_variants(output)?;
     let mut dead: HashSet<String> = approved_drops::USER_APPROVED_DROPS
         .iter()
         .map(|drop| drop.spelling.to_owned())
@@ -2475,6 +2495,7 @@ pub fn import_with_options(
                     &deployments,
                     &connections,
                     &root,
+                    &policy.xplabs_free,
                     &mut warnings,
                 )
             })
