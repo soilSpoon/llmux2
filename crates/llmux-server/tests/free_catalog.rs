@@ -658,3 +658,112 @@ async fn a_keyed_orcarouter_leg_sends_the_bearer_and_the_catalog_alias() {
     let bodies = upstream.bodies.lock().unwrap().clone();
     assert_eq!(bodies[0]["model"], "deepseek/deepseek-v4.1-flash-1214-free");
 }
+
+/// One non-streaming completion through the gateway for a registered model.
+async fn chat_status(http: &HttpClient, server: &TestServer, model: &str) -> StatusCode {
+    let response = http
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{}/v1/chat/completions", server.url()))
+                .header(header::AUTHORIZATION, "Bearer client-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "model": model,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    response.status()
+}
+
+#[tokio::test]
+async fn a_discovered_leg_keeps_its_spent_daily_budget_across_a_catalog_rebuild() {
+    env();
+    // One alias states a two-request daily allowance; the others state none.
+    let alias = "deepseek/deepseek-v4.1-flash-1214-free";
+    let mut payload = orca_payload();
+    let models = payload["data"]["models"].as_array_mut().unwrap();
+    let entry = models
+        .iter_mut()
+        .find(|entry| entry["free_alias"] == json!(alias))
+        .unwrap();
+    entry["daily_limit"] = json!(2);
+    entry["minute_limit"] = json!(0);
+    let catalog = catalog_server(payload.clone()).await;
+    let upstream = Arc::new(OrcaUpstream {
+        authorization: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let upstream_server = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(orca_chat))
+            .with_state(Arc::clone(&upstream)),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_app(
+        &orca_config(&catalog.url, Some(&format!("{}/v1", upstream_server.url()))),
+        dir.path(),
+    )
+    .await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let names = until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+    assert!(
+        names.iter().any(|seen| seen == &name),
+        "the capped lane must register: {names:?}"
+    );
+
+    // The stated daily cap binds before any reload: two calls spend it, the
+    // third is refused.
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the stated daily allowance of two must be spent"
+    );
+
+    // The catalog re-polls with one lane added. The set changed, so the
+    // server rebuilds routing from the cache: the same cap on the same lane,
+    // a brand new executor.
+    payload["data"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"free_alias": "venice/newly-listed", "is_free_tier": true}));
+    catalog.set(payload);
+    let added = "orcarouter-venice-newly-listed";
+    let names = until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == added)
+    })
+    .await;
+    assert!(
+        names.iter().any(|seen| seen == added),
+        "the added lane must rebuild routing: {names:?}"
+    );
+
+    // The rebuild must not hand the lane a fresh allowance while the provider
+    // still counts the same UTC day: the spent window carries.
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a catalog rebuild must not refill a spent daily window"
+    );
+    // ...and the executor really is the rebuilt one, not a stale generation
+    // that never swapped: the lane the rebuild added serves.
+    assert_eq!(
+        chat_status(&http, &server, added).await,
+        StatusCode::OK,
+        "the lane the rebuild added must serve"
+    );
+}

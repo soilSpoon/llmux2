@@ -544,6 +544,16 @@ impl DeploymentLimits {
         )
     }
 
+    /// Carries the fixed-window usage of the limit set this one replaces. The
+    /// window is identified by its shape — unit, span, anchor, ceiling and
+    /// park level — and by the window index at `now`: an unchanged window keeps
+    /// what it spent, while a changed cap or anchor, and a boundary the clock
+    /// has crossed, start a fresh window. Only the windows built from this
+    /// leg's own quota carry; a borrowed window is one scope for several legs.
+    pub(super) fn adopt_fixed_usage(&self, previous: &DeploymentLimits, now: Instant) {
+        let _ = (previous, now);
+    }
+
     /// The limit set a sibling leg of this route shares outright: the same
     /// account, so the same windows and the same route state.
     #[cfg(test)]
@@ -2601,6 +2611,108 @@ mod tests {
             "the whole budget returns at once — none of it waits for the first charge to age out"
         );
         assert!(limits.admit(0).is_none());
+    }
+
+    /// A rebuild inside the same anchored window must keep the budget the
+    /// window already spent: a catalog re-poll or a reload hands the leg a new
+    /// limit set, not a fresh allowance the provider still counts as spent.
+    #[tokio::test(start_paused = true)]
+    async fn a_rebuilt_fixed_window_keeps_the_budget_of_the_window_it_replaces() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let rebuilt = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            rebuilt.admit(0).is_none(),
+            "an identical window must not refill on a rebuild"
+        );
+    }
+
+    /// A cap, anchor or span that changed is a different window: the old
+    /// spend says nothing about the new allowance, so it starts empty.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_whose_cap_or_phase_changed_starts_fresh() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        // Same phase, a wider cap: the whole new allowance is available.
+        let raised = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 3, anchor)));
+        raised.adopt_fixed_usage(&previous, Instant::now());
+        for slot in 0..3 {
+            assert!(
+                raised.admit(0).is_some(),
+                "a changed cap starts a fresh window (slot {slot})"
+            );
+        }
+        assert!(raised.admit(0).is_none());
+
+        // A moved phase: the previous index does not identify this window.
+        let moved = Arc::new(DeploymentLimits::new(fixed_requests_at(
+            86_400,
+            2,
+            anchor + Duration::from_secs(1_000),
+        )));
+        moved.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            moved.admit(0).is_some(),
+            "a changed anchor starts a fresh window"
+        );
+    }
+
+    /// A rebuild after the anchored boundary must not carry the previous day's
+    /// total into the new window: the boundary returns the whole allowance.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_carried_past_the_boundary_starts_fresh() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(3_600, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the window budget is spent");
+
+        tokio::time::advance(Duration::from_secs(3_601)).await;
+        let rebuilt = Arc::new(DeploymentLimits::new(fixed_requests_at(3_600, 2, anchor)));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            rebuilt.admit(0).is_some(),
+            "a crossed boundary starts a fresh window"
+        );
+    }
+
+    /// A borrowed window — a credential's, a shared group's, a subscription
+    /// guard's — is one scope for several legs, so it keeps today's
+    /// fresh-on-reload behaviour: only the windows built from the leg's own
+    /// quota carry.
+    #[tokio::test(start_paused = true)]
+    async fn adoption_leaves_a_borrowed_window_fresh() {
+        let anchor = SystemTime::now();
+        let key = Window::for_credential(fixed_requests_at(3_600, 1, anchor));
+        let previous = Arc::new(DeploymentLimits::with_shared(
+            fixed_requests_at(3_600, 5, anchor),
+            &key,
+        ));
+        assert!(previous.admit(0).is_some());
+        assert!(
+            previous.admit(0).is_none(),
+            "the borrowed credential window is spent"
+        );
+
+        let rebuilt_key = Window::for_credential(fixed_requests_at(3_600, 1, anchor));
+        let rebuilt = Arc::new(DeploymentLimits::with_shared(
+            fixed_requests_at(3_600, 5, anchor),
+            &rebuilt_key,
+        ));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            rebuilt.admit(0).is_some(),
+            "a borrowed window must not carry across a rebuild"
+        );
     }
 
     /// Availability is an estimate at the caller's scan instant, not a hidden

@@ -1762,6 +1762,18 @@ impl Executor {
         self.leg_state_path = Some(path);
     }
 
+    /// Carry the spent fixed-window budget of catalog-discovered legs from the
+    /// executor a reload replaces onto the one it builds. A catalog re-poll or
+    /// an operator reload rebuilds the windows from the config, and a
+    /// discovered leg has no ledger row to remember what it spent: without
+    /// this, a package that states a daily cap hands out a fresh allowance on
+    /// every rebuild. Only legs the new config marks as catalog-discovered
+    /// carry, so a written leg keeps today's behaviour; the windows themselves
+    /// decide whether the cap, anchor and window index still match.
+    pub fn adopt_window_usage(&self, previous: &Executor) {
+        let _ = previous;
+    }
+
     /// Record a spent balance on a leg in the runtime leg state file: a
     /// `parked` row with reason `balance_402`, keyed by the deployment id
     /// and carrying the upstream model id, ending when the cooldown the

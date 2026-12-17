@@ -794,6 +794,117 @@ mod tests {
     }
 
     #[test]
+    fn orcarouter_duplicate_rows_state_the_smallest_cap_in_either_order() {
+        // Two rows name the same trimmed alias with different caps. The package
+        // cannot promise more than its tightest row states, so the smallest
+        // stated positive count wins per counter; a row stating 0 states no
+        // cap and never narrows a sibling. The answer must not depend on the
+        // order the catalog lists the rows in.
+        let wide = serde_json::json!({
+            "free_alias": "free/dup",
+            "is_free_tier": true,
+            "minute_limit": 50,
+            "daily_limit": 50
+        });
+        let narrow = serde_json::json!({
+            "free_alias": "  free/dup  ",
+            "is_free_tier": true,
+            "minute_limit": 10,
+            "daily_limit": 0
+        });
+        for rows in [
+            [wide.clone(), narrow.clone()],
+            [narrow.clone(), wide.clone()],
+        ] {
+            let models = orca_parsed(
+                &orca_body(json!(0), json!(rows)),
+                OffsetDateTime::now_utc(),
+            );
+            assert_eq!(
+                models.len(),
+                1,
+                "a padded duplicate is the same lane, registered once"
+            );
+            assert_eq!(models[0].upstream_id, "free/dup");
+            assert_eq!(
+                models[0].minute_limit,
+                Some(10),
+                "50 and 10 state 10, whichever row comes first"
+            );
+            assert_eq!(
+                models[0].daily_limit,
+                Some(50),
+                "0 and 50 state 50: a stated 0 never narrows a sibling"
+            );
+        }
+        // Two rows that both state 0 state no cap at all, in either order.
+        let zero = serde_json::json!({
+            "free_alias": "free/zero",
+            "is_free_tier": true,
+            "minute_limit": 0,
+            "daily_limit": 0
+        });
+        let models = orca_parsed(
+            &orca_body(json!(0), json!([zero.clone(), zero])),
+            OffsetDateTime::now_utc(),
+        );
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].minute_limit, None, "0 + 0 states no minute cap");
+        assert_eq!(models[0].daily_limit, None, "0 + 0 states no daily cap");
+    }
+
+    #[test]
+    fn orcarouter_an_unreadable_duplicate_cap_registers_nothing_for_that_alias() {
+        // One readable row must not launder an unreadable duplicate: the alias
+        // then states a cap the parser cannot read, so registering it would
+        // trade an ambiguous cap for an unlimited lane. A sibling alias with
+        // only readable rows still registers.
+        let good = serde_json::json!({
+            "free_alias": "free/dup",
+            "is_free_tier": true,
+            "daily_limit": 50
+        });
+        let sibling = serde_json::json!({
+            "free_alias": "free/ok",
+            "is_free_tier": true,
+            "daily_limit": 7
+        });
+        for bad in [
+            json!("50"),
+            json!(-1),
+            json!(-1_000_000_000i64),
+            json!(1.5),
+            json!(true),
+            json!({"count": 50}),
+            json!([50]),
+        ] {
+            for duplicate in [true, false] {
+                let bad_row = serde_json::json!({
+                    "free_alias": "free/dup",
+                    "is_free_tier": true,
+                    "daily_limit": bad.clone()
+                });
+                let rows = if duplicate {
+                    json!([good.clone(), bad_row, sibling.clone()])
+                } else {
+                    json!([bad_row, good.clone(), sibling.clone()])
+                };
+                let models =
+                    orca_parsed(&orca_body(json!(0), rows), OffsetDateTime::now_utc());
+                let ids: Vec<&str> = models
+                    .iter()
+                    .map(|model| model.upstream_id.as_str())
+                    .collect();
+                assert_eq!(
+                    ids,
+                    ["free/ok"],
+                    "an unreadable cap on any row removes the alias, whatever the order: {bad} duplicate={duplicate}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_closed_orcarouter_package_parses_to_no_models() {
         let body = serde_json::json!({"success": true, "data": {"active": false, "models": [
             {"free_alias": "free/one", "is_free_tier": true}
