@@ -6471,7 +6471,7 @@ billing = "free"
         assert!(glm.balance_consuming);
         assert!(
             !glm.billing.spends_money(),
-            "a marker only: still free to routing"
+            "still free in its billing class: the marker is read by the gate"
         );
         let deepseek = inventory
             .models
@@ -6588,6 +6588,69 @@ billing = "free"
         assert!(
             advertised.is_empty(),
             "hidden restricted supply is not advertised: {advertised:?}"
+        );
+    }
+
+    /// K: a `free` marker on a leg whose provider meter draws a prepaid
+    /// balance is money, so a free-only key has no structural free leg for
+    /// it — the server's 404 gate and the doctor's advertisement both read
+    /// this. An unmarked free leg keeps the name offered.
+    #[test]
+    fn balance_gate_a_metered_free_leg_is_no_structural_free_leg() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            std::env::set_var("LLMUX_CONFIG_BALANCE_GATE_KEY", "test-key");
+        });
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_BALANCE_GATE_KEY"]
+
+[[server.key_policies]]
+key = "env:LLMUX_CONFIG_BALANCE_GATE_KEY"
+models = ["metered", "plain"]
+free_only = true
+
+[[models]]
+name = "metered"
+[[models.deployments]]
+id = "metered-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "metered-upstream"
+billing = "free"
+balance_consuming = true
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "plain"
+[[models.deployments]]
+id = "plain-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "plain-upstream"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        // The catalog and doctor report path counts a name advertised with
+        // no usable supply.
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(names, ["metered"]);
+
+        // The server's 404 gate reads the same rule.
+        let runtime = RuntimeConfig::parse(config).expect("the runtime config loads");
+        let now = SystemTime::now();
+        assert!(
+            !runtime.has_structural_offered_leg("metered", now, |_| true, false),
+            "a leg that spends a prepaid balance is no structural free leg"
+        );
+        assert!(
+            runtime.has_structural_offered_leg("plain", now, |_| true, false),
+            "an unmarked free leg stays free supply"
         );
     }
 

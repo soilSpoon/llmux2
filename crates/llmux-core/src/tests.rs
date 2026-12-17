@@ -5487,6 +5487,196 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
     );
 }
 
+/// K: a leg marked free whose provider meter draws a prepaid balance is
+/// money, not an allowance. A free-only key must not reach it, and the
+/// request log must name why (J) instead of filing the refusal as an
+/// unclassified model.
+#[tokio::test]
+async fn balance_gate_a_free_only_request_never_uses_a_leg_that_spends_a_balance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (mut executor, adapter, _credential, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].balance_consuming = true;
+    }
+
+    let error = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            ..request()
+        })
+        .await
+        .err()
+        .expect("a free-only request must not spend a prepaid balance");
+    assert!(
+        matches!(&error, GatewayError::AllCandidatesExhausted { attempts: 0, .. }),
+        "{error:?}"
+    );
+    let calls = adapter.calls.lock().unwrap().clone();
+    assert!(calls.is_empty(), "no leg was called: {calls:?}");
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0]["candidate_selection"],
+        serde_json::json!({
+            "total": 3,
+            "considered": 3,
+            "max_attempts": 4,
+            "free_only": true,
+            "skip_reasons": {"free_only_billed": 2, "free_only_balance_consuming": 1},
+        })
+    );
+}
+
+/// K's boundary: `Included` capacity is already paid for as a flat rate,
+/// so it stays free supply for a free-only key.
+#[tokio::test]
+async fn balance_gate_an_included_leg_still_serves_a_free_only_request() {
+    let (executor, adapter, _credential, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Included; 3],
+        [None; 3],
+    )
+    .await;
+
+    let response = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
+/// K's boundary: a request that is not free-only may still use a leg that
+/// draws a prepaid balance, exactly as before.
+#[tokio::test]
+async fn balance_gate_an_ordinary_request_still_uses_a_leg_that_spends_a_balance() {
+    let (mut executor, adapter, _credential, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].balance_consuming = true;
+    }
+
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
+/// J: a refusal before routing carries a reason per candidate, and a name
+/// the config does not know carries none, so statistics can tell a
+/// structural free-only refusal from an unknown model.
+#[tokio::test]
+async fn balance_gate_a_free_only_refusal_records_why_each_leg_was_unusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (mut executor, _adapter, _credential, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].balance_consuming = true;
+    }
+
+    executor.record_refusal(
+        &GatewayRequest {
+            free_only: true,
+            ..request()
+        },
+        &GatewayError::UnknownModel,
+    );
+    executor.record_refusal(
+        &GatewayRequest {
+            model: "unconfigured-model".into(),
+            free_only: true,
+            ..request()
+        },
+        &GatewayError::UnknownModel,
+    );
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["error_kind"], "unknown_model");
+    assert_eq!(
+        lines[0]["candidate_selection"],
+        serde_json::json!({
+            "total": 3,
+            "considered": 0,
+            "max_attempts": 4,
+            "free_only": true,
+            "skip_reasons": {"free_only_billed": 2, "free_only_balance_consuming": 1},
+        })
+    );
+    assert!(
+        lines[1].get("candidate_selection").is_none(),
+        "a name the config does not know has no selection: {}",
+        lines[1]
+    );
+}
+
 /// A fixed token window on a free leg is a hard ceiling even when a billed
 /// sibling shares the same upstream route: whichever binding is built first
 /// must not decide whether the free leg may be overspent.
