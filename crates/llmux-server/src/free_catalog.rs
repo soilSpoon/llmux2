@@ -67,6 +67,8 @@ fn kilo_models(body: &Value, now: OffsetDateTime) -> Vec<CachedFreeModel> {
                 upstream_id: id.to_owned(),
                 max_context,
                 expires_at,
+                minute_limit: None,
+                daily_limit: None,
             })
         })
         .collect()
@@ -150,6 +152,8 @@ fn orca_models(body: &Value) -> Result<Vec<CachedFreeModel>, String> {
             upstream_id: alias.to_owned(),
             max_context: None,
             expires_at: None,
+            minute_limit: None,
+            daily_limit: None,
         })
         .collect())
 }
@@ -355,6 +359,7 @@ pub(crate) fn spawn(state: Weak<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn spec(url: &str) -> FreeCatalogSpec {
         FreeCatalogSpec {
@@ -568,6 +573,168 @@ mod tests {
             ids,
             ["free/one", "free/two"],
             "a padded or repeated alias must register once, under its trimmed name"
+        );
+    }
+
+    /// One entry that satisfies every free signal, so a test varies only the
+    /// field it inspects.
+    fn orca_entry(alias: &str) -> Value {
+        serde_json::json!({"free_alias": alias, "is_free_tier": true})
+    }
+
+    fn orca_body(claim_end: Value, entries: Value) -> Value {
+        serde_json::json!({"success": true, "data": {
+            "active": true, "claim_end": claim_end, "models": entries
+        }})
+    }
+
+    fn orca_parsed(body: &Value, now: OffsetDateTime) -> Vec<CachedFreeModel> {
+        parse_catalog(
+            FreeCatalogKind::OrcaRouterFree,
+            &serde_json::to_vec(body).unwrap(),
+            now,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn orcarouter_claim_end_becomes_the_leg_expiry() {
+        let now = OffsetDateTime::now_utc();
+        // 1_900_000_000 is 2030-03-17T17:46:40Z: a stated end must become the
+        // lane's own instant, not a date the parser rounds.
+        let models = orca_parsed(
+            &orca_body(json!(1_900_000_000i64), json!([orca_entry("free/one")])),
+            now,
+        );
+        assert_eq!(models.len(), 1, "the package is open and the alias is free");
+        assert_eq!(
+            models[0].expires_at.as_deref(),
+            Some("2030-03-17T17:46:40Z"),
+            "the catalog's claim_end must ride on the discovered lane as RFC 3339"
+        );
+    }
+
+    #[test]
+    fn orcarouter_a_zero_null_or_absent_claim_end_states_no_end() {
+        let now = OffsetDateTime::now_utc();
+        // The live 2026-12-17 answer states claim_end 0, so zero means "no
+        // end stated", never "expired at the epoch".
+        for body in [
+            orca_body(json!(0), json!([orca_entry("free/one")])),
+            orca_body(Value::Null, json!([orca_entry("free/one")])),
+            json!({"success": true, "data": {
+                "active": true, "models": [orca_entry("free/one")]
+            }}),
+        ] {
+            let models = orca_parsed(&body, now);
+            assert_eq!(models.len(), 1, "no end stated registers the lane: {body}");
+            assert!(
+                models[0].expires_at.is_none(),
+                "no end stated invents no expiry: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn orcarouter_a_past_negative_or_unreadable_claim_end_registers_nothing() {
+        let now = OffsetDateTime::now_utc();
+        // The end is the package's, not an entry's: an expired or ambiguous
+        // end leaves the whole package with nothing to offer, so lanes the
+        // catalog no longer backs also leave routing.
+        for claim_end in [
+            json!(1_000_000i64),
+            json!(-1),
+            json!(-1_000_000_000i64),
+            json!(1.5),
+            json!("2030-01-01T00:00:00Z"),
+            json!(true),
+            json!({"epoch": 1_900_000_000i64}),
+            json!([1_900_000_000i64]),
+        ] {
+            let models = orca_parsed(
+                &orca_body(claim_end.clone(), json!([orca_entry("free/one")])),
+                now,
+            );
+            assert!(
+                models.is_empty(),
+                "an expired, negative or unreadable claim_end must register nothing: {claim_end}"
+            );
+        }
+    }
+
+    #[test]
+    fn orcarouter_caps_land_on_the_discovered_entry() {
+        let now = OffsetDateTime::now_utc();
+        let models = orca_parsed(
+            &orca_body(
+                json!(0),
+                json!([{
+                    "free_alias": "free/capped",
+                    "is_free_tier": true,
+                    "minute_limit": 10,
+                    "daily_limit": 500
+                }]),
+            ),
+            now,
+        );
+        assert_eq!(
+            models[0].minute_limit,
+            Some(10),
+            "the catalog's minute cap must be carried, not dropped"
+        );
+        assert_eq!(
+            models[0].daily_limit,
+            Some(500),
+            "the catalog's daily cap must be carried, not dropped"
+        );
+    }
+
+    #[test]
+    fn orcarouter_zero_caps_parse_as_unstated() {
+        let models = parse_catalog(
+            FreeCatalogKind::OrcaRouterFree,
+            ORCA_PUBLIC.as_bytes(),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        assert!(
+            models
+                .iter()
+                .all(|model| model.minute_limit.is_none() && model.daily_limit.is_none()),
+            "the live answer states 0 for both caps, which means no cap stated"
+        );
+    }
+
+    #[test]
+    fn orcarouter_an_unreadable_cap_skips_only_that_entry() {
+        let now = OffsetDateTime::now_utc();
+        let models = orca_parsed(
+            &orca_body(
+                json!(0),
+                json!([
+                    {"free_alias": "free/string-cap", "is_free_tier": true, "daily_limit": "500"},
+                    {"free_alias": "free/negative-cap", "is_free_tier": true, "minute_limit": -1},
+                    {"free_alias": "free/fraction-cap", "is_free_tier": true, "daily_limit": 1.5},
+                    {"free_alias": "free/bool-cap", "is_free_tier": true, "minute_limit": true},
+                    {"free_alias": "free/null-cap", "is_free_tier": true, "daily_limit": null},
+                    {"free_alias": "free/ok", "is_free_tier": true, "minute_limit": 10, "daily_limit": 0},
+                ]),
+            ),
+            now,
+        );
+        let ids: Vec<&str> = models
+            .iter()
+            .map(|model| model.upstream_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["free/ok"],
+            "an unreadable cap excludes its entry, never a fallback to unlimited"
+        );
+        assert_eq!(models[0].minute_limit, Some(10));
+        assert_eq!(
+            models[0].daily_limit, None,
+            "a sibling's stated zero is still no cap stated"
         );
     }
 

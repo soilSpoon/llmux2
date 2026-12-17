@@ -542,6 +542,62 @@ async fn orca_chat(
 }
 
 #[tokio::test]
+async fn a_discovered_orcarouter_leg_caches_the_catalogs_end_and_caps() {
+    env();
+    // A package that states all three: an end, a minute cap and a daily cap.
+    let mut payload = orca_payload();
+    payload["data"]["claim_end"] = json!(1_900_000_000i64);
+    let alias = "deepseek/deepseek-v4.1-flash-1214-free";
+    let models = payload["data"]["models"].as_array_mut().unwrap();
+    let entry = models
+        .iter_mut()
+        .find(|entry| entry["free_alias"] == json!(alias))
+        .unwrap();
+    entry["minute_limit"] = json!(10);
+    entry["daily_limit"] = json!(500);
+    let catalog = catalog_server(payload).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_app(&orca_config(&catalog.url, None), dir.path()).await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let names = until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+    assert!(
+        names.iter().any(|seen| seen == &name),
+        "the stated-end lane must register while its end is ahead: {names:?}"
+    );
+    // The cache is the handoff the loader reads on the next rebuild and on
+    // restart: an end or cap dropped here would register an uncapped lane.
+    let cached: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("llmux-free-catalogs.json")).unwrap(),
+    )
+    .unwrap();
+    let cached_entry = cached["catalogs"]["orca"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["upstream_id"] == json!(alias))
+        .unwrap_or_else(|| panic!("the discovered lane is cached: {cached}"));
+    assert_eq!(
+        cached_entry["expires_at"],
+        json!("2030-03-17T17:46:40Z"),
+        "the catalog's claim_end must be cached as the lane's end"
+    );
+    assert_eq!(
+        cached_entry["minute_limit"],
+        json!(10),
+        "the catalog's minute cap must survive the fetch"
+    );
+    assert_eq!(
+        cached_entry["daily_limit"],
+        json!(500),
+        "the catalog's daily cap must survive the fetch"
+    );
+}
+
+#[tokio::test]
 async fn a_keyed_orcarouter_leg_sends_the_bearer_and_the_catalog_alias() {
     env();
     let catalog = catalog_server(orca_payload()).await;

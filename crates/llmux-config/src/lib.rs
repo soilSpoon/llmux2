@@ -375,6 +375,14 @@ pub struct CachedFreeModel {
     pub max_context: Option<u32>,
     /// RFC 3339 instant the free offer ends, when the catalog states one.
     pub expires_at: Option<String>,
+    /// Requests per minute the catalog states for this free alias; absent
+    /// when the catalog states none, so a zero reads as unstated, not as a
+    /// zero allowance.
+    #[serde(default)]
+    pub minute_limit: Option<u32>,
+    /// Requests per day the catalog states for this free alias, likewise.
+    #[serde(default)]
+    pub daily_limit: Option<u32>,
 }
 
 impl FreeCatalogCache {
