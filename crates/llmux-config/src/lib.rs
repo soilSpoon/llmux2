@@ -3540,9 +3540,12 @@ fn targets_orcarouter_default_gateway(url: &str) -> bool {
     };
     uri.scheme_str() == Some("https")
         && matches!(uri.port_u16(), None | Some(443))
-        && uri
-            .host()
-            .is_some_and(|host| host.eq_ignore_ascii_case(ORCAROUTER_GATEWAY_HOST))
+        && uri.host().is_some_and(|host| {
+            // A trailing dot names the same DNS host, as `is_openrouter_host`
+            // treats it, so it must not slip past the credential check.
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case(ORCAROUTER_GATEWAY_HOST)
+        })
 }
 
 /// Morph upstream ids the Ultra plan includes without per-token billing

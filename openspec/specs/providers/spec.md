@@ -175,8 +175,9 @@ discovered duplicate is skipped. An `orcarouter_free` entry whose discovered
 legs would dial the default `api.orcarouter.ai` gateway SHALL declare a
 credential: the package read stays anonymous, but that gateway requires a
 bearer key for inference, so a credential-less entry aimed there SHALL fail
-the config load instead of registering lanes no buyer can call. An
-operator-supplied `base_url` keeps its own auth policy.
+the config load instead of registering lanes no buyer can call. The host
+comparison SHALL normalize case and a trailing dot, as the openrouter host
+check already does. An operator-supplied `base_url` keeps its own auth policy.
 
 #### Scenario: A catalog addition appears without a config edit
 

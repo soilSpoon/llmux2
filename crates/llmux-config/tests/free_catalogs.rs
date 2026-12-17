@@ -433,18 +433,36 @@ shared_quota = "opencode-free"
 fn orcarouter_free_catalog_needs_a_credential_on_the_default_gateway() {
     // The free package is readable anonymously, but every inference call on
     // api.orcarouter.ai needs a bearer key. Registering anonymous legs there
-    // would list model names buyers can see and never call.
-    let input = base_config(
-        r#"[[free_catalogs]]
+    // would list model names buyers can see and never call. A trailing dot or
+    // an upper-case host names the same DNS host, so neither may slip past.
+    let variants = [
+        ("", "the default gateway"),
+        (
+            "base_url = \"https://api.orcarouter.ai/v1\"\n",
+            "an explicit default gateway",
+        ),
+        (
+            "base_url = \"https://API.ORCAROUTER.AI/v1\"\n",
+            "an upper-case default gateway host",
+        ),
+        (
+            "base_url = \"https://api.orcarouter.ai.:443/v1\"\n",
+            "a trailing-dot default gateway host",
+        ),
+    ];
+    for (line, what) in variants {
+        let input = base_config(&format!(
+            r#"[[free_catalogs]]
 id = "orca"
 kind = "orcarouter_free"
-shared_quota = "opencode-free"
-"#,
-    );
-    let err = RuntimeConfig::parse(&input)
-        .err()
-        .unwrap_or_else(|| panic!("a credential-less orcarouter_free catalog must be rejected"));
-    assert!(err.to_string().contains("credential"), "{err}");
+{line}shared_quota = "opencode-free"
+"#
+        ));
+        let err = RuntimeConfig::parse(&input).err().unwrap_or_else(|| {
+            panic!("a credential-less orcarouter_free catalog aimed at {what} must be rejected")
+        });
+        assert!(err.to_string().contains("credential"), "{what}: {err}");
+    }
 }
 
 #[test]
