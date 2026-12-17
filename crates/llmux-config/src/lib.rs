@@ -249,6 +249,13 @@ pub enum FreeCatalogKind {
     /// `isFree == true`, minus entries whose `expiration_date` has passed.
     #[serde(rename = "kilo")]
     Kilo,
+    /// <https://api.orcarouter.ai/api/free-package/public>: the anonymous
+    /// free package; an entry is free only on an explicit `is_free_tier ==
+    /// true` with a non-empty `free_alias` under a `success == true`, active
+    /// package. The aggregator's own rotating `orcarouter/free` alias is
+    /// never registered.
+    #[serde(rename = "orcarouter_free")]
+    OrcaRouterFree,
 }
 
 impl FreeCatalogKind {
@@ -256,6 +263,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "opencode_zen",
             Self::Kilo => "kilo",
+            Self::OrcaRouterFree => "orcarouter_free",
         }
     }
 
@@ -263,6 +271,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "https://opencode.ai/inference/v1/models",
             Self::Kilo => "https://ai-gateway.kilo.ai/api/v1/models",
+            Self::OrcaRouterFree => "https://api.orcarouter.ai/api/free-package/public",
         }
     }
 
@@ -270,6 +279,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "opencode",
             Self::Kilo => "kilo",
+            Self::OrcaRouterFree => "orcarouter",
         }
     }
 
@@ -277,6 +287,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => provider::OPENCODE,
             Self::Kilo => provider::OPENAI_COMPAT,
+            Self::OrcaRouterFree => provider::OPENAI_COMPAT,
         }
     }
 
@@ -288,6 +299,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => Some(provider::OPENCODE_BASE_URL),
             Self::Kilo => Some("https://ai-gateway.kilo.ai/api/v1"),
+            Self::OrcaRouterFree => Some("https://api.orcarouter.ai/v1"),
         }
     }
 }
@@ -304,6 +316,8 @@ pub struct FreeCatalogSpec {
     pub provider: ProviderKind,
     pub base_url: Option<String>,
     /// Anonymous when absent: the deployment is generated with `auth = "none"`.
+    /// An `orcarouter_free` entry aimed at the default gateway must name one:
+    /// the package read is anonymous, its inference is not.
     pub credential: Option<Arc<str>>,
     pub shared_quota: Option<Arc<str>>,
     pub priority: i32,
@@ -1243,6 +1257,7 @@ impl RawFreeCatalog {
         match self.kind.as_str() {
             "opencode_zen" => Some(FreeCatalogKind::OpenCodeZen),
             "kilo" => Some(FreeCatalogKind::Kilo),
+            "orcarouter_free" => Some(FreeCatalogKind::OrcaRouterFree),
             _ => None,
         }
     }
@@ -3381,11 +3396,14 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
 }
 
 /// Validate the `[[free_catalogs]]` entries into their resolved specs. The
-/// two hard rules: a catalog URL is never `openrouter.ai` (the one provider
+/// hard rules: a catalog URL is never `openrouter.ai` (the one provider
 /// whose free-marker shape this gateway never trusts) nor anything but HTTPS
-/// or a loopback HTTP endpoint, and a credential the entries name must be a
-/// declared one. What a catalog entry means for billing is the fetcher's
-/// fail-closed decision, not this validation's.
+/// or a loopback HTTP endpoint, a credential the entries name must be a
+/// declared one, and an `orcarouter_free` entry whose legs would dial its
+/// default gateway must name one, because that gateway reads the package
+/// anonymously but requires a bearer key for inference. What a catalog entry
+/// means for billing is the fetcher's fail-closed decision, not this
+/// validation's.
 #[allow(clippy::too_many_arguments)]
 fn resolve_free_catalogs(
     raw: Vec<RawFreeCatalog>,
@@ -3409,9 +3427,10 @@ fn resolve_free_catalogs(
         let kind = match entry.kind.as_str() {
             "opencode_zen" => FreeCatalogKind::OpenCodeZen,
             "kilo" => FreeCatalogKind::Kilo,
+            "orcarouter_free" => FreeCatalogKind::OrcaRouterFree,
             other => {
                 return Err(invalid(&format!(
-                    "free catalog kind {other:?} is not a supported catalog; supported kinds: opencode_zen, kilo"
+                    "free catalog kind {other:?} is not a supported catalog; supported kinds: opencode_zen, kilo, orcarouter_free"
                 )))
             }
         };
@@ -3473,6 +3492,19 @@ fn resolve_free_catalogs(
                 Ok(uri.to_string())
             })
             .transpose()?;
+        // The public package is read anonymously, but inference on the
+        // default OrcaRouter gateway always needs a bearer key. An
+        // anonymous catalog aimed there would register lanes buyers can see
+        // and never call, so it is refused at load time. An operator-run
+        // gateway override keeps its own auth policy.
+        if kind == FreeCatalogKind::OrcaRouterFree && credential.is_none() {
+            let gateway = base_url.as_deref().or_else(|| kind.default_base_url());
+            if gateway.is_some_and(targets_orcarouter_default_gateway) {
+                return Err(invalid(
+                    "free catalog kind orcarouter_free needs a credential: its public package is anonymous to read, but inference on the default api.orcarouter.ai gateway requires a bearer key",
+                ));
+            }
+        }
         if let Some(group) = &entry.shared_quota {
             if !shared_quotas.contains_key(group.as_str())
                 && !credit_pools.contains_key(group.as_str())
@@ -3541,6 +3573,24 @@ fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
         }
     }
     Err(invalid("base_url must be HTTPS (HTTP is allowed only for loopback) with no credentials, query or fragment"))
+}
+
+/// The default OrcaRouter inference gateway. Its free package is anonymous
+/// to read, but every inference call on this host needs a bearer key.
+const ORCAROUTER_GATEWAY_HOST: &str = "api.orcarouter.ai";
+
+fn targets_orcarouter_default_gateway(url: &str) -> bool {
+    let Ok(uri) = upstream_uri(url) else {
+        return false;
+    };
+    uri.scheme_str() == Some("https")
+        && matches!(uri.port_u16(), None | Some(443))
+        && uri.host().is_some_and(|host| {
+            // A trailing dot names the same DNS host, as `is_openrouter_host`
+            // treats it, so it must not slip past the credential check.
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case(ORCAROUTER_GATEWAY_HOST)
+        })
 }
 
 /// Morph upstream ids the Ultra plan includes without per-token billing

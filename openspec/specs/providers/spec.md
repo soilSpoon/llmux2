@@ -158,18 +158,26 @@ on that credit — even when every free leg is exhausted.
 For a provider whose catalog marks its free models machine-readably, the
 gateway SHALL discover additions and removals at runtime from
 `[[free_catalogs]]` entries rather than operator-edited per-model config.
-Each entry names a `kind` whose parsing rule is fixed in code (OpenCode Zen
-first, Kilo second); a catalog URL is HTTPS or loopback HTTP and SHALL never
-be `openrouter.ai` or its subdomains. The fetcher SHALL fail closed: only a
+Each entry names a `kind` whose parsing rule is fixed in code (OpenCode Zen,
+Kilo, or OrcaRouter's anonymous free package); a catalog URL is HTTPS or
+loopback HTTP and SHALL never be `openrouter.ai` or its subdomains. The fetcher SHALL fail closed: only a
 model whose free signal is explicit in the provider's own metadata (Zen: chat
 type with an explicit zero input and output price, any stated cache price
-zero; Kilo: an explicit `isFree` true with no expiry at or before now) may be
-registered as a `billing = "free"` leg, and a missing, ambiguous or
+zero; Kilo: an explicit `isFree` true with no expiry at or before now;
+OrcaRouter: a `success` answer marking the package active, an explicit
+`is_free_tier` true, and a non-empty `free_alias` other than the package's own
+rotating `orcarouter/free`) may be registered as a `billing = "free"` leg, and a missing, ambiguous or
 unparseable signal SHALL never register. The last known good discovered set
 SHALL be persisted beside the config file and a failed or malformed fetch
 SHALL leave routing exactly as it was. Generated names SHALL yield to the
 written config: a static model or deployment of the same name wins and the
-discovered duplicate is skipped.
+discovered duplicate is skipped. An `orcarouter_free` entry whose discovered
+legs would dial the default `api.orcarouter.ai` gateway SHALL declare a
+credential: the package read stays anonymous, but that gateway requires a
+bearer key for inference, so a credential-less entry aimed there SHALL fail
+the config load instead of registering lanes no buyer can call. The host
+comparison SHALL normalize case and a trailing dot, as the openrouter host
+check already does. An operator-supplied `base_url` keeps its own auth policy.
 
 #### Scenario: A catalog addition appears without a config edit
 
@@ -188,6 +196,13 @@ logs the failure.
 
 WHEN a catalog entry carries a positive price, no price, or a non-chat type
 THEN it is never registered as a free leg.
+
+#### Scenario: A credential-less OrcaRouter entry cannot register
+
+WHEN an `orcarouter_free` entry names no `credential` and no `base_url`
+override
+THEN the config load fails because the default gateway requires a bearer key,
+and no anonymous OrcaRouter leg is registered.
 
 ### Requirement: OpenCode CLI-shaped anonymous inference
 

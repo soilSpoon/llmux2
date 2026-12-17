@@ -159,6 +159,67 @@ fn entries(body: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
+/// The OpenCode and Kilo list shape: a top-level `data` array. Anything
+/// else is not that catalog's documented answer.
+fn require_data_array(body: &Value) -> Result<(), String> {
+    if body.get("data").is_some_and(Value::is_array) {
+        Ok(())
+    } else {
+        Err("catalog answer has no data array".to_owned())
+    }
+}
+
+/// The one usable free alias of an entry: `free_alias` trimmed, so a name
+/// padded with spaces registers under the name it actually dials. Free needs
+/// an explicit `is_free_tier == true`; the package's own rotating
+/// `orcarouter/free` alias is never registered, it points back at the
+/// gateway's rotating pool, not at a pinned free model.
+fn orca_free_alias(entry: &Value) -> Option<&str> {
+    if entry.get("is_free_tier").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let alias = entry.get("free_alias").and_then(Value::as_str)?.trim();
+    (!alias.is_empty() && alias != "orcarouter/free").then_some(alias)
+}
+
+/// The anonymous package answer to its free aliases, fail closed. Unlike the
+/// OpenCode and Kilo list shapes, `data` is an object: `success` must say the
+/// answer is a success, `active` must be stated (an inactive package is a
+/// well-formed empty set that drops lanes), and `models` must be a list.
+/// Each alias registers once, under its trimmed name. The payload states no
+/// context or end for these aliases, so none is invented: `max_context` and
+/// `expires_at` stay absent.
+fn orca_models(body: &Value) -> Result<Vec<CachedFreeModel>, String> {
+    if body.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err("free package answer is not a success".to_owned());
+    }
+    let data = body
+        .get("data")
+        .filter(|data| data.is_object())
+        .ok_or_else(|| "free package answer has no data object".to_owned())?;
+    match data.get("active").and_then(Value::as_bool) {
+        Some(true) => {}
+        // A package that states it is closed offers nothing.
+        Some(false) => return Ok(Vec::new()),
+        None => return Err("free package answer states no active flag".to_owned()),
+    }
+    let models = data
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "free package answer has no models list".to_owned())?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(models
+        .iter()
+        .filter_map(orca_free_alias)
+        .filter(|alias| seen.insert(*alias))
+        .map(|alias| CachedFreeModel {
+            upstream_id: alias.to_owned(),
+            max_context: None,
+            expires_at: None,
+        })
+        .collect())
+}
+
 /// Parse a catalog answer into the free models it explicitly marks. The
 /// whole answer is rejected (the last known good set stays) when it is not
 /// the documented shape at all; within a shaped answer each entry fails
@@ -169,14 +230,18 @@ pub(crate) fn parse_catalog(
     now: OffsetDateTime,
 ) -> Result<Vec<CachedFreeModel>, String> {
     let body: Value = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
-    if !body.get("data").is_some_and(Value::is_array) {
-        return Err("catalog answer has no data array".to_owned());
-    }
     // Canonical order, so a catalog that reorders its entries answers the
     // same vector and never diffs as a change.
     let mut models = match kind {
-        FreeCatalogKind::OpenCodeZen => zen_models(&body),
-        FreeCatalogKind::Kilo => kilo_models(&body, now),
+        FreeCatalogKind::OpenCodeZen => {
+            require_data_array(&body)?;
+            zen_models(&body)
+        }
+        FreeCatalogKind::Kilo => {
+            require_data_array(&body)?;
+            kilo_models(&body, now)
+        }
+        FreeCatalogKind::OrcaRouterFree => orca_models(&body)?,
     };
     models.sort_by(|a, b| a.upstream_id.cmp(&b.upstream_id));
     Ok(models)
@@ -455,6 +520,130 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "the stall must not outlive the timeout"
+        );
+    }
+
+    /// The live public-package answer recorded on 2026-12-17, byte for byte.
+    const ORCA_PUBLIC: &str = include_str!("../tests/fixtures/orcarouter-free-package-public.json");
+
+    #[test]
+    fn orcarouter_public_package_parses_only_flagged_free_aliases() {
+        let models = parse_catalog(
+            FreeCatalogKind::OrcaRouterFree,
+            ORCA_PUBLIC.as_bytes(),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        let ids: Vec<&str> = models
+            .iter()
+            .map(|model| model.upstream_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "deepseek/deepseek-v4.1-flash-1214-free",
+                "z-ai/glm-5.3-flash-free"
+            ],
+            "only the explicit free aliases register, in canonical order"
+        );
+        assert!(
+            models
+                .iter()
+                .all(|model| model.max_context.is_none() && model.expires_at.is_none()),
+            "the payload states no context or end, so none is invented"
+        );
+    }
+
+    #[test]
+    fn orcarouter_entries_fail_closed_on_their_own() {
+        let body = serde_json::json!({"success": true, "data": {"active": true, "models": [
+            {"free_alias": "free/one", "is_free_tier": true},
+            {"free_alias": "metered/one", "is_free_tier": false},
+            {"free_alias": "unmarked/one"},
+            {"free_alias": "", "is_free_tier": true},
+            {"free_alias": "orcarouter/free", "is_free_tier": true},
+            {"free_alias": 7, "is_free_tier": true},
+        ]}});
+        let models = parse_catalog(
+            FreeCatalogKind::OrcaRouterFree,
+            &serde_json::to_vec(&body).unwrap(),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        let ids: Vec<&str> = models
+            .iter()
+            .map(|model| model.upstream_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["free/one"],
+            "a non-free, unmarked, blank, rotating or non-string alias never registers"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_orcarouter_answer_is_an_error() {
+        for body in [
+            serde_json::json!({"success": false, "data": {"active": true, "models": []}}),
+            serde_json::json!({"data": {"active": true, "models": []}}),
+            serde_json::json!({"success": true, "data": {"models": []}}),
+            serde_json::json!({"success": true, "data": []}),
+            serde_json::json!({"success": true}),
+            serde_json::json!({"success": true, "data": {"active": true}}),
+        ] {
+            let err = parse_catalog(
+                FreeCatalogKind::OrcaRouterFree,
+                &serde_json::to_vec(&body).unwrap(),
+                OffsetDateTime::now_utc(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("unreadable answer must fail closed: {body}"));
+            assert!(!err.is_empty());
+        }
+    }
+
+    #[test]
+    fn orcarouter_aliases_are_trimmed_and_deduplicated() {
+        // A padded alias would register as an unusable lane: the generated
+        // name keeps the padding, and the request model becomes that padded
+        // string. A repeated alias is the same lane twice.
+        let body = serde_json::json!({"success": true, "data": {"active": true, "models": [
+            {"free_alias": "  free/one  ", "is_free_tier": true},
+            {"free_alias": "   ", "is_free_tier": true},
+            {"free_alias": "free/two", "is_free_tier": true},
+            {"free_alias": "free/two", "is_free_tier": true},
+        ]}});
+        let models = parse_catalog(
+            FreeCatalogKind::OrcaRouterFree,
+            &serde_json::to_vec(&body).unwrap(),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        let ids: Vec<&str> = models
+            .iter()
+            .map(|model| model.upstream_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["free/one", "free/two"],
+            "a padded or repeated alias must register once, under its trimmed name"
+        );
+    }
+
+    #[test]
+    fn a_closed_orcarouter_package_parses_to_no_models() {
+        let body = serde_json::json!({"success": true, "data": {"active": false, "models": [
+            {"free_alias": "free/one", "is_free_tier": true}
+        ]}});
+        let models = parse_catalog(
+            FreeCatalogKind::OrcaRouterFree,
+            &serde_json::to_vec(&body).unwrap(),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        assert!(
+            models.is_empty(),
+            "a closed package offers nothing, so its lanes leave routing"
         );
     }
 }

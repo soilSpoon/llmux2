@@ -49,9 +49,10 @@ limits and stats machinery covers them.
 
 ### Runtime free-catalog discovery
 
-Providers with a machine-readable free catalog (OpenCode Zen, Kilo) no longer
-need a config edit per model addition or removal: a `[[free_catalogs]]` entry
-makes the server poll the provider's catalog itself.
+Providers with a machine-readable free catalog (OpenCode Zen, Kilo and
+OrcaRouter's anonymous free package) no longer need a config edit per model
+addition or removal: a `[[free_catalogs]]` entry makes the server poll the
+provider's catalog itself.
 
 ```toml
 [[free_catalogs]]
@@ -64,9 +65,18 @@ poll_interval_secs = 3600      # default; how often the catalog is re-read
 - **Fail closed, always.** Only a model whose free signal is explicit in the
   provider's own metadata is registered `billing = "free"` — Zen: chat type
   with an explicit zero input and output price (any stated cache price zero);
-  Kilo: an explicit `isFree` true whose `expiration_date` has not passed. A
-  missing, ambiguous or unparseable signal never registers, so nothing
-  discovered can leak into paid spend.
+  Kilo: an explicit `isFree` true whose `expiration_date` has not passed;
+  OrcaRouter: an explicit `is_free_tier` true inside a `success` answer whose
+  package is `active`. A missing, ambiguous or unparseable signal never
+  registers, so nothing discovered can leak into paid spend.
+- **Alias means the upstream model id.** For `kind = "orcarouter_free"`, the
+  entry's `free_alias` is both the `model` the discovered leg dials and the
+  name `<prefix>-<sanitized alias>` it appears under; a padded alias is
+  trimmed, and a repeated alias registers once. The aggregator's own rotating
+  `orcarouter/free` alias is never registered. This catalog needs a
+  `credential` when it keeps the default gateway, because its legs dial
+  `https://api.orcarouter.ai/v1`; the OpenCode Zen and Kilo anonymous lanes
+  need none.
 - **Last known good.** The discovered set is persisted to
   `llmux-free-catalogs.json` beside the config file. A failed, timed-out or
   malformed fetch changes nothing: the cached set keeps serving, and a
