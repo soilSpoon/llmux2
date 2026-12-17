@@ -4482,9 +4482,11 @@ async fn committed_stream_deployment_quota_cools_only_that_deployment_without_re
 
 #[tokio::test]
 async fn deployment_supply_quota_parks_every_alias_of_one_unit() {
-    let reset = SystemTime::now() + Duration::from_millis(250);
-    let (executor, adapter, _, _server) =
+    let (mut executor, adapter, _, _server) =
         fixture_supply_aliases(["upstream", "upstream", "other"]).await;
+    // Start the reset window only after the fixture is ready, so setup time
+    // cannot consume it before the refusal is processed.
+    let reset = SystemTime::now() + Duration::from_millis(250);
     adapter
         .errors
         .lock()
@@ -4522,6 +4524,31 @@ async fn deployment_supply_quota_parks_every_alias_of_one_unit() {
         ["dep0", "dep2", "dep2"],
         "neither alias of the parked unit is retried while the supply park is active"
     );
+
+    // The admin snapshot must report the alias as parked: it is skipped solely
+    // by the shared supply-unit deadline, not by a cooldown of its own row.
+    for binding in &mut executor.bindings {
+        binding.stats = Some(Default::default());
+    }
+    let stats = serde_json::to_value(executor.deployment_stats()).unwrap();
+    let cooldown = |id: &str| {
+        stats
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|dep| dep["id"] == id)
+            .unwrap()["cooldown_ms"]
+            .clone()
+    };
+    assert!(
+        cooldown("dep0").is_number(),
+        "the refusing row reports its park"
+    );
+    assert!(
+        cooldown("dep1").is_number(),
+        "the shared alias reports the same supply park"
+    );
+    assert!(cooldown("dep2").is_null(), "a sibling unit stays available");
 
     tokio::time::sleep(Duration::from_millis(350)).await;
     let recovered = executor

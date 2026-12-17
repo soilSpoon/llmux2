@@ -609,14 +609,20 @@ impl DeploymentLimits {
     /// Cools down after a quota refusal that belongs only to this deployment.
     /// It uses the same authoritative-reset policy as credential quota, but the
     /// cooldown scope remains deployment-local.
+    ///
+    /// Returns the route-local cooldown (which keeps the existing maximum,
+    /// like every other limit) and the deadline this refusal alone
+    /// establishes. A supply-unit park must use the second: a longer cooldown
+    /// borrowed from another static-header variant on the route would
+    /// otherwise extend every alias of the refusing unit.
     pub fn deployment_quota_limited(
         &self,
         hint: Option<Duration>,
         default: Duration,
         max: Duration,
         quota_max: Duration,
-    ) -> Instant {
-        self.cool_down_after_limit(hint, default, max, quota_max, false, false)
+    ) -> (Instant, Instant) {
+        self.cool_down_after_limit_split(hint, default, max, quota_max, false, false)
     }
 
     fn cool_down_after_limit(
@@ -628,6 +634,19 @@ impl DeploymentLimits {
         credential: bool,
         quota: bool,
     ) -> Instant {
+        self.cool_down_after_limit_split(hint, default, max, hint_max, credential, quota)
+            .0
+    }
+
+    fn cool_down_after_limit_split(
+        &self,
+        hint: Option<Duration>,
+        default: Duration,
+        max: Duration,
+        hint_max: Duration,
+        credential: bool,
+        quota: bool,
+    ) -> (Instant, Instant) {
         let mut strikes = self
             .route
             .admission
@@ -654,14 +673,15 @@ impl DeploymentLimits {
                 .saturating_mul(1u32.checked_shl(strikes - 1).unwrap_or(u32::MAX))
                 .min(max),
         };
-        let until = self.register_cooldown(now + wait, credential);
+        let deadline = now + wait;
+        let until = self.register_cooldown(deadline, credential);
         if !quota {
             let reset = self.cooldown_until(now).unwrap_or(now);
             self.route
                 .strike_expires_ns
                 .store(self.offset_ns(reset + max), Ordering::Relaxed);
         }
-        until
+        (until, deadline)
     }
 
     fn strikes_fresh(&self, now: Instant) -> bool {
@@ -1518,6 +1538,35 @@ mod tests {
         );
         assert_eq!(limits.cooldown_until(now), Some(now + cap));
         assert_eq!(limits.cooldown_until(now + cap), None);
+    }
+
+    /// The supply-unit park is the refusal's own reset, not the route's
+    /// existing maximum: a longer cooldown borrowed from another static-header
+    /// variant must not extend every alias of the refusing unit.
+    #[tokio::test(start_paused = true)]
+    async fn a_deployment_quota_park_uses_only_its_own_reset() {
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        let now = Instant::now();
+        assert_eq!(
+            limits.cool_down(Duration::from_secs(60)),
+            now + Duration::from_secs(60)
+        );
+        let (route_until, refusal_until) = limits.deployment_quota_limited(
+            Some(Duration::from_secs(5)),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            HOUR,
+        );
+        assert_eq!(
+            route_until,
+            now + Duration::from_secs(60),
+            "the route keeps its existing maximum"
+        );
+        assert_eq!(
+            refusal_until,
+            now + Duration::from_secs(5),
+            "the supply park gets only this refusal's reset"
+        );
     }
 
     fn header(remaining: u32, reset_secs: u64) -> LimitObservation {

@@ -2661,6 +2661,10 @@ impl Executor {
                         .as_ref()
                         .and_then(|quota| quota.cooldown_until(now));
                     let upstream_cooldown = binding.limits.cooldown_until(now);
+                    // A shared supply-unit park can be the only reason an
+                    // alias is skipped, so the snapshot must report it too.
+                    let supply_cooldown = binding.observed.deployment_quota_until(now);
+                    let cooldown_end = local_cooldown.max(upstream_cooldown).max(supply_cooldown);
                     Some(
                         binding.stats.as_ref()?.snapshot(
                             &model.name,
@@ -2668,10 +2672,11 @@ impl Executor {
                             stats::LiveState {
                                 disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
-                                cooldown_ms: local_cooldown
-                                    .max(upstream_cooldown)
+                                cooldown_ms: cooldown_end
                                     .map(|end| (end.duration_since(now).as_millis() as u64).max(1)),
-                                cooldown_scope: if local_cooldown > upstream_cooldown {
+                                cooldown_scope: if supply_cooldown.max(local_cooldown)
+                                    > upstream_cooldown
+                                {
                                     Some("deployment")
                                 } else {
                                     binding.limits.cooldown_scope(now)
@@ -3472,15 +3477,17 @@ fn cool_deployment(
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    let until = limits.deployment_quota_limited(hint, default, max, quota_max);
+    let (_, park_until) = limits.deployment_quota_limited(hint, default, max, quota_max);
     // A deployment-scoped quota belonging to one upstream model is the exact
     // supply unit's, not the configured row's: every alias resolving to the
     // same provider, credential, static headers, base URL and upstream model
     // shares this park, while sibling models and other accounts keep serving.
-    // An adapter that cannot name the unit (the `*` catch-all, or one that
-    // does not opt in) keeps the narrower route-local cooldown.
+    // The park uses the refusal's own reset, never the route's existing
+    // maximum (a longer cooldown from another header variant is no part of
+    // this unit). An adapter that cannot name the unit (the `*` catch-all, or
+    // one that does not opt in) keeps the narrower route-local cooldown.
     if supply_scoped_model {
-        observed.park_deployment_quota(until);
+        observed.park_deployment_quota(park_until);
     }
 }
 
