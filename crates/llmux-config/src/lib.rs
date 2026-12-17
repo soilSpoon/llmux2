@@ -4023,37 +4023,13 @@ billing = "billed"
             "the shipped free-provider example must not route through OpenRouter"
         );
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-        let expected = [
+        let expected_static = [
             "explabs-gpt-6-luna",
             "explabs-deepseek-v4.1-flash",
             "explabs-deepseek-v4.1-flash-1214-uncensored",
             "packet-deepseek-v4.1-flash",
             "packet-minimax-m3.1-flash",
             "packet-qwen2.5-1.5b-instruct",
-            "opencode-big-pickle",
-            "opencode-iceman-free",
-            "opencode-deepseek-v4.1-flash-free",
-            "opencode-hy4-flash-free",
-            "opencode-mimo-v2.6-flash-free",
-            "opencode-nemotron-3.5-lightning-free",
-            "opencode-nemotron-3.5-super-vl-free",
-            "opencode-flint-v1.1-free",
-            "opencode-subq-savant-1.4-free",
-            "opencode-muse-ember-1.1-free",
-            "nvidia-kimi-k3.1-pro",
-            "nvidia-mistral-large-4",
-            "nvidia-nemotron-3.5-bolt-e4b",
-            "nvidia-minimax-m3.1-flash",
-            "nvidia-nemotron-3.5-super-vl",
-            "nvidia-step-5-preview",
-            "nvidia-qwen4-35b-a3b",
-            "nvidia-glm-5.3-flash",
-            "nvidia-nemotron-3.5-lightning",
-            "nvidia-laguna-xs-2.1",
-            "nvidia-nemotron-3-ultra",
-            "nvidia-nemotron-3-nano-omni",
-            "nvidia-inkling-2-small",
-            "nvidia-inkling-2-mini",
             "freemodel-gpt-6.2-astra",
             "freemodel-gpt-6-luna",
             "freemodel-grok-4.7",
@@ -4075,27 +4051,19 @@ billing = "billed"
             "cf-gemma-sea-lion-v4-27b-it",
             "cf-granite-4.0-h-micro",
             "cf-phonellm-mini-alpha-2",
-            "kilo-auto-free",
-            "kilo-glm-5.3-free",
-            "kilo-flint-v1.1-free",
-            "kilo-nemotron-3.5-lightning-free",
-            "kilo-nemotron-3.5-super-vl-free",
-            "kilo-nemotron-3-ultra-free",
-            "kilo-nemotron-3-nano-omni-free",
         ];
-        assert_eq!(parsed.deployments.len(), expected.len());
         assert_eq!(
             parsed
                 .deployments
                 .iter()
                 .filter(|dep| {
-                    !dep.id.starts_with("morph-")
-                        && !dep.id.starts_with("cf-")
+                    !dep.id.starts_with("opencode-")
+                        && !dep.id.starts_with("nvidia-")
                         && !dep.id.starts_with("kilo-")
                 })
                 .count(),
-            36,
-            "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
+            expected_static.len(),
+            "dynamic model inventories are not pinned here"
         );
         // Morph Ultra: three free legs on one plan allowance. The USD guard
         // reads the account's `ultraDailyAllowance`; the abliterated model
@@ -4117,6 +4085,26 @@ billing = "billed"
                 .all(|dep| !dep.id.contains("abliterated")),
             "a metered Morph model is never a free leg"
         );
+        for (kind, catalog_url, shared_quota) in [
+            (
+                super::FreeCatalogKind::OpenCodeZen,
+                "https://opencode.ai/inference/v1/models",
+                "opencode-free",
+            ),
+            (
+                super::FreeCatalogKind::Kilo,
+                "https://ai-gateway.kilo.ai/api/v1/models",
+                "kilo-anonymous",
+            ),
+        ] {
+            let spec = parsed
+                .free_catalogs
+                .iter()
+                .find(|spec| spec.kind == kind)
+                .expect("runtime free-catalog source");
+            assert_eq!(spec.catalog_url, catalog_url);
+            assert_eq!(spec.shared_quota.as_deref(), Some(shared_quota));
+        }
         let mut seen = HashSet::new();
         for dep in parsed.deployments.iter() {
             seen.insert(dep.id.to_string());
@@ -4129,16 +4117,6 @@ billing = "billed"
                 "explabs-deepseek-v4.1-flash-1214-uncensored" => {
                     assert_eq!(dep.expires_at, Some(expiry(1_797_638_400)), "{}", dep.id)
                 }
-                // NVIDIA announced deprecation on 2026-12-14 and shutdown at
-                // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
-                "nvidia-mistral-large-4" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_321_600)), "{}", dep.id)
-                }
-                // Parked 2026-12-09: the build.nvidia.com page no longer resolves
-                // to a model page with a Free Endpoint marker.
-                "nvidia-glm-5.3-flash" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_796_774_400)), "{}", dep.id)
-                }
                 "packet-deepseek-v4.1-flash"
                 | "packet-minimax-m3.1-flash"
                 | "packet-qwen2.5-1.5b-instruct" => {
@@ -4149,9 +4127,6 @@ billing = "billed"
                     assert_eq!(dep.provider.0.as_ref(), provider::OPENCODE);
                     assert!(dep.credential.is_empty());
                     assert_eq!(dep.base_url.to_string(), provider::OPENCODE_BASE_URL);
-                    if dep.id.as_ref() == "opencode-big-pickle" {
-                        assert_eq!(dep.max_context, Some(200_000));
-                    }
                 }
                 // The account's 3-parallel cap lives on the credential, shared
                 // by every freemodel leg, not on each deployment.
@@ -4163,6 +4138,9 @@ billing = "billed"
                     assert_eq!(dep.shared_quota.as_deref(), Some("kilo-anonymous"));
                     assert_eq!(dep.base_url.host(), Some("ai-gateway.kilo.ai"));
                 }
+                id if id.starts_with("nvidia-") => {
+                    assert_eq!(dep.shared_quota.as_deref(), Some("nvidia-free"));
+                }
                 id if id.starts_with("cf-") => {
                     assert_eq!(dep.credential.as_ref(), "cloudflare-key");
                     assert_eq!(dep.shared_quota.as_deref(), Some("cloudflare-free"));
@@ -4170,18 +4148,9 @@ billing = "billed"
                 _ => assert_eq!(dep.expires_at, None, "{}", dep.id),
             }
         }
-        for id in expected {
+        for id in expected_static {
             assert!(seen.contains(id), "example config is missing {id}");
         }
-        assert_eq!(
-            parsed
-                .deployments
-                .iter()
-                .filter(|dep| dep.id.starts_with("opencode-"))
-                .count(),
-            10,
-            "every zero-priced chat lane in the OpenCode catalog is configured"
-        );
         assert_eq!(
             parsed.credential_quotas["freemodel-key"].concurrent,
             Some(3)
@@ -4192,22 +4161,20 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        // 12 live-verified Workers AI chat lanes plus 7 documented Kilo
-        // anonymous free lanes join the scan inventory.
-        for (prefix, count) in [("cf-", 12), ("kilo-", 7)] {
-            assert_eq!(
-                parsed
-                    .deployments
-                    .iter()
-                    .filter(|dep| dep.id.starts_with(prefix))
-                    .count(),
-                count,
-                "{prefix}"
-            );
-        }
+        // Cloudflare lanes are static; Kilo models come from its live catalog.
+        assert_eq!(
+            parsed
+                .deployments
+                .iter()
+                .filter(|dep| dep.id.starts_with("cf-"))
+                .count(),
+            12,
+            "cf-"
+        );
         // Kilo anonymous: 200 requests/hour/IP [K2]; rpm=3 admits at most
         // 180/hour — the closest bound that never exceeds the real cap.
         assert_eq!(parsed.shared_quotas["kilo-anonymous"].rpm, Some(3));
+        assert_eq!(parsed.shared_quotas["nvidia-free"].rpm, Some(20));
         // Cloudflare free allocation: 10,000 neurons/day resetting 00:00 UTC
         // [CF1]. The most expensive configured lane charges ~0.291 neurons
         // per output token (qwen3.8-27b), so 30,000 tokens/day can never
@@ -4225,7 +4192,6 @@ billing = "billed"
         assert_eq!(deepseek.deployments.len(), 2);
         assert!(seen.contains("freemodel-gpt-6-luna"));
         for (id, upstream) in [
-            ("nvidia-inkling-2-small", "thinkingmachines/inkling-2-small"),
             ("freemodel-gpt-6-luna", "gpt-6-luna"),
             ("freemodel-grok-4.7", "grok-4.7"),
             ("explabs-gpt-6-luna", "gpt-6-luna:free"),
