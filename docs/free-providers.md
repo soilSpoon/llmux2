@@ -993,10 +993,12 @@ allowance legs) is covered by the
 `shipped_examples_keep_the_free_offers_out_of_the_quickstart` parser test. It
 loads the TOML with placeholder environment values and checks the static
 inventory, `billing = "free"`, quota bindings, OpenCode and Kilo catalog sources,
-Packet expiry, and the shared NIM quota and RPM. It does not freeze current
-OpenCode, Kilo, or NIM model names. Fixed catalog fixtures test explicit free
-signals and reject priced, unmarked, malformed, or expired entries. No live
-upstream calls are made.
+Packet expiry, and the shared NIM quota and RPM. It leaves OpenCode and Kilo
+runtime inventories unpinned. At a fixed `2026-12-17T12:00:00Z` cutoff, it also
+requires Qwen4 and Mistral Large 4 to be expired and GLM 5.3 Flash to remain
+active; these are dated eligibility guards, not a frozen NIM model inventory.
+Fixed catalog fixtures test explicit free signals and reject priced, unmarked,
+malformed, or expired entries. No live upstream calls are made.
 
 Checks run on 2026-12-17:
 
