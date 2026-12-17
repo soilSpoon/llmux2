@@ -362,13 +362,19 @@ fn openrouter_is_rejected_through_case_trailing_dot_and_base_url() {
 }
 
 #[test]
-fn orcarouter_public_package_resolves_its_own_defaults() {
+fn orcarouter_public_package_resolves_its_own_defaults_for_a_keyed_catalog() {
     let dir = write_dir();
     let path = write_config(
         &dir,
-        r#"[[free_catalogs]]
+        r#"[[credentials]]
+id = "orca-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_FREE_CATALOG_TEST_KEY"
+[[free_catalogs]]
 id = "orca"
 kind = "orcarouter_free"
+credential = "orca-key"
 shared_quota = "opencode-free"
 "#,
     );
@@ -399,8 +405,9 @@ shared_quota = "opencode-free"
     );
     assert_eq!(spec.prefix.as_ref(), "orcarouter");
     assert_eq!(spec.provider.0.as_ref(), "openai_compat");
+    assert_eq!(spec.credential.as_deref(), Some("orca-key"));
     // The kind's own gateway is what the discovered leg dials, so an
-    // operator only declares the kind and the shared quota.
+    // operator declares the kind, the credential and the shared quota.
     let index = *config
         .model_names
         .get("orcarouter-deepseek-deepseek-v4.1-flash-1214-free")
@@ -411,6 +418,46 @@ shared_quota = "opencode-free"
         "https://api.orcarouter.ai/v1"
     );
     assert_eq!(deployment.billing, llmux_types::Billing::Free);
+    // A keyed leg keeps the provider alias the catalog published, slashes
+    // and all: the rewritten model is the upstream's own id.
+    assert_eq!(deployment.credential.as_ref(), "orca-key");
+    assert_eq!(
+        deployment.upstream_model.as_ref(),
+        "deepseek/deepseek-v4.1-flash-1214-free"
+    );
+}
+
+#[test]
+fn orcarouter_free_catalog_needs_a_credential_on_the_default_gateway() {
+    // The free package is readable anonymously, but every inference call on
+    // api.orcarouter.ai needs a bearer key. Registering anonymous legs there
+    // would list model names buyers can see and never call.
+    let input = base_config(
+        r#"[[free_catalogs]]
+id = "orca"
+kind = "orcarouter_free"
+shared_quota = "opencode-free"
+"#,
+    );
+    let err = RuntimeConfig::parse(&input)
+        .err()
+        .unwrap_or_else(|| panic!("a credential-less orcarouter_free catalog must be rejected"));
+    assert!(err.to_string().contains("credential"), "{err}");
+}
+
+#[test]
+fn an_unkeyed_orcarouter_catalog_may_point_legs_at_another_gateway() {
+    // A gateway an operator runs owns its own auth policy, so only the
+    // default OrcaRouter gateway is known to require a bearer key.
+    let input = base_config(
+        r#"[[free_catalogs]]
+id = "orca"
+kind = "orcarouter_free"
+base_url = "http://127.0.0.1:8080/v1"
+shared_quota = "opencode-free"
+"#,
+    );
+    RuntimeConfig::parse(&input).expect("a loopback gateway may accept anonymous calls");
 }
 
 #[test]

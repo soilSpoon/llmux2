@@ -171,7 +171,12 @@ unparseable signal SHALL never register. The last known good discovered set
 SHALL be persisted beside the config file and a failed or malformed fetch
 SHALL leave routing exactly as it was. Generated names SHALL yield to the
 written config: a static model or deployment of the same name wins and the
-discovered duplicate is skipped.
+discovered duplicate is skipped. An `orcarouter_free` entry whose discovered
+legs would dial the default `api.orcarouter.ai` gateway SHALL declare a
+credential: the package read stays anonymous, but that gateway requires a
+bearer key for inference, so a credential-less entry aimed there SHALL fail
+the config load instead of registering lanes no buyer can call. An
+operator-supplied `base_url` keeps its own auth policy.
 
 #### Scenario: A catalog addition appears without a config edit
 
@@ -190,6 +195,13 @@ logs the failure.
 
 WHEN a catalog entry carries a positive price, no price, or a non-chat type
 THEN it is never registered as a free leg.
+
+#### Scenario: A credential-less OrcaRouter entry cannot register
+
+WHEN an `orcarouter_free` entry names no `credential` and no `base_url`
+override
+THEN the config load fails because the default gateway requires a bearer key,
+and no anonymous OrcaRouter leg is registered.
 
 ### Requirement: OpenCode CLI-shaped anonymous inference
 

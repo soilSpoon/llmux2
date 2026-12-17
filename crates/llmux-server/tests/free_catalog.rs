@@ -3,8 +3,14 @@
 //! free leg, drops lanes the catalog drops, and keeps the last known good
 //! set when the catalog cannot be fetched.
 
-use axum::{response::IntoResponse, routing::get, Json, Router};
-use http::{header, Request, StatusCode};
+use axum::{
+    body::Bytes,
+    extract::State,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use llmux_testkit::TestServer;
@@ -146,6 +152,44 @@ shared_quota = "opencode-free"
 id = "zen"
 kind = "{kind}"
 catalog_url = "{catalog_url}"
+shared_quota = "opencode-free"
+poll_interval_secs = 1
+"#
+    )
+}
+
+/// A keyed `orcarouter_free` catalog: the public package is still fetched
+/// anonymously, while the legs it generates carry the declared credential
+/// and dial `gateway` when the operator overrides the default one.
+fn orca_config(catalog_url: &str, gateway: Option<&str>) -> String {
+    let base_url = gateway
+        .map(|url| format!("base_url = \"{url}\"\n"))
+        .unwrap_or_default();
+    format!(
+        r#"[server]
+client_keys = ["env:LLMUX_FREE_CATALOG_CLIENT"]
+[[shared_quotas]]
+name = "opencode-free"
+rpm = 5
+[[credentials]]
+id = "orca-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_FREE_CATALOG_UPSTREAM_KEY"
+[[models]]
+name = "anchor"
+[[models.deployments]]
+id = "anchor"
+auth = "none"
+provider = "opencode"
+upstream_model = "anchor"
+billing = "free"
+shared_quota = "opencode-free"
+[[free_catalogs]]
+id = "orca"
+kind = "orcarouter_free"
+catalog_url = "{catalog_url}"
+{base_url}credential = "orca-key"
 shared_quota = "opencode-free"
 poll_interval_secs = 1
 "#
@@ -438,7 +482,7 @@ async fn orcarouter_public_package_registers_only_flagged_free_aliases() {
     models.push(json!({"free_alias": "", "is_free_tier": true}));
     let catalog = catalog_server(payload).await;
     let dir = tempfile::tempdir().unwrap();
-    let server = start_app(&config("orcarouter_free", &catalog.url), dir.path()).await;
+    let server = start_app(&orca_config(&catalog.url, None), dir.path()).await;
     let http = client();
     let expected = orca_names("orcarouter");
     let names = until_models(&http, &server.url(), |names| {
@@ -467,7 +511,7 @@ async fn a_closed_orcarouter_package_drops_the_discovered_lanes() {
     env();
     let catalog = catalog_server(orca_payload()).await;
     let dir = tempfile::tempdir().unwrap();
-    let server = start_app(&config("orcarouter_free", &catalog.url), dir.path()).await;
+    let server = start_app(&orca_config(&catalog.url, None), dir.path()).await;
     let http = client();
     let expected = orca_names("orcarouter");
     let names = until_models(&http, &server.url(), |names| {
@@ -504,7 +548,7 @@ async fn an_unreadable_orcarouter_answer_keeps_the_last_known_good_set() {
     env();
     let catalog = catalog_server(orca_payload()).await;
     let dir = tempfile::tempdir().unwrap();
-    let server = start_app(&config("orcarouter_free", &catalog.url), dir.path()).await;
+    let server = start_app(&orca_config(&catalog.url, None), dir.path()).await;
     let http = client();
     let expected = orca_names("orcarouter");
     let names = until_models(&http, &server.url(), |names| {
@@ -521,4 +565,108 @@ async fn an_unreadable_orcarouter_answer_keeps_the_last_known_good_set() {
     let after = model_names(&http, &server.url()).await;
     assert_eq!(before, after, "a failed answer must never change routing");
     assert!(expected.iter().all(|name| after.iter().any(|n| n == name)));
+}
+
+/// The upstream a keyed OrcaRouter leg dials: records what actually left the
+/// gateway, then answers a minimal OpenAI completion.
+struct OrcaUpstream {
+    authorization: Mutex<Vec<String>>,
+    bodies: Mutex<Vec<Value>>,
+}
+
+async fn orca_chat(
+    State(up): State<Arc<OrcaUpstream>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    up.authorization.lock().unwrap().push(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    up.bodies.lock().unwrap().push(request);
+    Json(json!({
+        "id": "chatcmpl-orca",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "deepseek/deepseek-v4.1-flash-1214-free",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "ok"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    }))
+}
+
+#[tokio::test]
+async fn a_keyed_orcarouter_leg_sends_the_bearer_and_the_catalog_alias() {
+    env();
+    std::env::set_var("LLMUX_FREE_CATALOG_UPSTREAM_KEY", "orca-upstream-key");
+    let catalog = catalog_server(orca_payload()).await;
+    let upstream = Arc::new(OrcaUpstream {
+        authorization: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let upstream_server = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(orca_chat))
+            .with_state(Arc::clone(&upstream)),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_app(
+        &orca_config(
+            &catalog.url,
+            Some(&format!("{}/v1", upstream_server.url())),
+        ),
+        dir.path(),
+    )
+    .await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let names = until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+    assert!(
+        names.iter().any(|seen| seen == &name),
+        "a keyed lane must register: {names:?}"
+    );
+    let response = http
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{}/v1/chat/completions", server.url()))
+                .header(header::AUTHORIZATION, "Bearer client-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "model": name,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "ok");
+    // A discovered lane is callable exactly because the declared credential
+    // reaches the gateway as a bearer, and the catalog's own alias survives
+    // the model rewrite.
+    let sent = upstream.authorization.lock().unwrap().clone();
+    assert_eq!(sent, vec!["Bearer orca-upstream-key".to_owned()]);
+    let bodies = upstream.bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies[0]["model"],
+        "deepseek/deepseek-v4.1-flash-1214-free"
+    );
 }
