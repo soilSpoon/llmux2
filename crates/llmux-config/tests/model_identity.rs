@@ -1261,3 +1261,204 @@ supply_deployments = ["packet-1017-free"]
         ["packet-1017-free"]
     );
 }
+
+// 2026-12-03 user decision (WO-OPENDESIGN-MAX-20261203): the eco serving leg
+// may attach to the ci deepseek advertising SKUs. The exception is an exact
+// (request, supply) allowlist and never changes the rule for any other pair.
+const ECO_UPSTREAM: &str = "deepseek-v4.1-flash-eco";
+
+fn assert_conflict(canonical: &str, upstream: &str, expected: llmux_config::IdentityConflict) {
+    assert_eq!(
+        model_identity_conflict(canonical, upstream),
+        Some(expected),
+        "{canonical} -> {upstream}"
+    );
+}
+
+#[test]
+fn eco_upstream_exception_allows_the_advertising_skus() {
+    let pairs = [
+        ("deepseek-v4.1-flash", ECO_UPSTREAM),
+        ("deepseek-v4.1-flash-1017", ECO_UPSTREAM),
+        ("deepseek-v4-flash", ECO_UPSTREAM),
+        ("deepseek-v4-flash-0731", ECO_UPSTREAM),
+    ];
+    for (canonical, upstream) in pairs {
+        assert_eq!(
+            model_identity_conflict(canonical, upstream),
+            None,
+            "{canonical} should accept {upstream}"
+        );
+        assert_allowed(canonical, upstream);
+    }
+}
+
+#[test]
+fn eco_upstream_exception_does_not_allow_empty_names() {
+    // An empty canonical model name is rejected by config validation before the
+    // identity rule runs; an empty upstream is rejected by the deployment rule.
+    let empty_name = parse_pair("", ECO_UPSTREAM)
+        .err()
+        .unwrap_or_else(|| panic!("an empty model name must not load"));
+    assert!(
+        empty_name
+            .to_string()
+            .contains("model names and aliases must be nonempty"),
+        "{empty_name}"
+    );
+    let empty_upstream = parse_pair("deepseek-v4-flash", "")
+        .err()
+        .unwrap_or_else(|| panic!("an empty upstream_model must not load"));
+    assert!(
+        empty_upstream
+            .to_string()
+            .contains("upstream_model must not be empty"),
+        "{empty_upstream}"
+    );
+    // Neither is an exception pair, so the pure rule stays opaque, not allowed.
+    assert_eq!(model_identity_conflict("", ECO_UPSTREAM), None);
+    assert_eq!(model_identity_conflict(ECO_UPSTREAM, ""), None);
+}
+
+#[test]
+fn eco_upstream_exception_is_one_directional() {
+    // eco as the requested name, a plain SKU as its supply: still a conflict.
+    for plain in [
+        "deepseek-v4.1-flash-1017",
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-0731",
+    ] {
+        assert_conflict(ECO_UPSTREAM, plain, llmux_config::IdentityConflict::Version);
+    }
+    // eco as a request with a plain supply is rejected at the config boundary.
+    assert_rejected(ECO_UPSTREAM, "deepseek-v4-flash");
+    // A plain pair that only looks similar is not an exception either.
+    assert_rejected("deepseek-v4-flash-0731", "deepseek-v4.1-flash");
+}
+
+#[test]
+fn eco_upstream_exception_leaves_other_pairs_unchanged() {
+    assert_conflict(
+        "deepseek-v4-flash",
+        "deepseek-v4.1-flash-1017",
+        llmux_config::IdentityConflict::Version,
+    );
+    // Versions are compared first, so this cross-family pair reports Version.
+    assert_conflict(
+        "deepseek-v4-flash",
+        "kimi-k2.7-code",
+        llmux_config::IdentityConflict::Version,
+    );
+    assert_conflict(
+        "deepseek-v4.1-flash",
+        "kimi-k2.7-code",
+        llmux_config::IdentityConflict::Version,
+    );
+    // Same version, different family: Family.
+    assert_conflict(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-pro",
+        llmux_config::IdentityConflict::Family,
+    );
+    // A non-listed deepseek SKU is not an exception.
+    assert_conflict(
+        "deepseek-v4.1-pro",
+        ECO_UPSTREAM,
+        llmux_config::IdentityConflict::Family,
+    );
+    assert_conflict(
+        "deepseek-v4-flash-1017",
+        ECO_UPSTREAM,
+        llmux_config::IdentityConflict::Version,
+    );
+    // eco with a namespace or pricing tag is still the listed upstream.
+    assert_allowed(
+        "deepseek-v4-flash",
+        "deepseek-ai/deepseek-v4.1-flash-eco:free",
+    );
+}
+
+#[test]
+fn approved_upgrade_shape_exceptions_still_route_exact_first() {
+    use llmux_config::{approved_upgrade_shape_exception, exact_first_upgrade_shape_exception};
+    for (request, supply) in [
+        ("deepseek-v4-flash", "deepseek-v4-flash-0731"),
+        ("deepseek-v4-flash", "deepseek-v4.1-flash"),
+        ("deepseek-v4-flash", "deepseek-v4.1-flash-1017"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+    ] {
+        assert!(approved_upgrade_shape_exception(request, supply));
+        assert!(exact_first_upgrade_shape_exception(request, supply));
+    }
+    // eco pairs are routing exceptions only; they never become upgrade pairs.
+    assert!(!approved_upgrade_shape_exception(
+        "deepseek-v4-flash",
+        ECO_UPSTREAM
+    ));
+    assert!(!exact_first_upgrade_shape_exception(
+        "deepseek-v4-flash",
+        ECO_UPSTREAM
+    ));
+}
+
+fn parse_variant_upgrade_upstream(
+    request: &str,
+    supply: &str,
+    upstream: &str,
+) -> Result<RuntimeConfig, llmux_config::ConfigError> {
+    std::env::set_var("LLMUX_MODEL_IDENTITY_TEST_KEY", "test-secret");
+    let input = format!(
+        r#"[server]
+client_keys = ["env:LLMUX_MODEL_IDENTITY_TEST_KEY"]
+[[models]]
+name = "{request}"
+[[models]]
+name = "{supply}"
+[[models.deployments]]
+id = "variant-supply"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://variant.example/v1"
+upstream_model = "{upstream}"
+[[model_upgrades]]
+request = "{request}"
+supply = "{supply}"
+supply_deployments = ["variant-supply"]
+"#
+    );
+    RuntimeConfig::parse(&input)
+}
+
+#[test]
+fn eco_upgrade_supply_is_checked_against_the_ultimate_request() {
+    let error = parse_variant_upgrade_upstream(
+        "deepseek-v4.1-flash-1017-fast",
+        "deepseek-v4.1-flash-1017",
+        ECO_UPSTREAM,
+    )
+    .err()
+    .unwrap_or_else(|| panic!("an unlisted fast variant must not reach the eco upstream"));
+    assert!(
+        error.to_string().contains("eco upstream"),
+        "the rejection should name the eco boundary: {error}"
+    );
+
+    assert!(
+        parse_variant_upgrade_upstream(
+            "deepseek-v4.1-flash-1017-fast",
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1017",
+        )
+        .is_ok(),
+        "the genuine same-snapshot supply stays accepted"
+    );
+    assert!(
+        parse_variant_upgrade_upstream(
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            ECO_UPSTREAM,
+        )
+        .is_ok(),
+        "an approved request may use the eco upstream through an explicit upgrade"
+    );
+}

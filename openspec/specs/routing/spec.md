@@ -60,6 +60,14 @@ comparable evidence SHALL remain accepted rather than being forced to fail;
 the guard disproves explicit mismatches but does not prove exact SKU or
 variant identity.
 
+One directional operator-approved exception relaxes only this deployment
+comparison: `deepseek-v4.1-flash-eco` MAY be used as `upstream_model` for
+exactly `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4-flash`,
+and `deepseek-v4-flash-0731` after the same normalization the identity rule
+applies. The exception SHALL NOT apply to any other request canonical, SHALL
+NOT make those names upgrade pairs, and SHALL NOT be inferred for a different
+upstream spelling.
+
 #### Scenario: Punctuation-only spelling is the same version
 
 WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is
@@ -117,6 +125,20 @@ THEN config validation rejects the config as a model identity mismatch.
 WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
 upstream ID is `deepseek-v4.1-flash-1017-ultrafast`
 THEN config validation accepts the deployment.
+
+#### Scenario: Approved eco upstream exception
+
+WHEN a deployment on canonical `deepseek-v4-flash-0731` uses
+`deepseek-v4.1-flash-eco` as its upstream
+THEN config validation accepts that exact directional pair even though the
+upstream version and serving lane differ.
+
+#### Scenario: Unlisted canonical cannot use the eco upstream
+
+WHEN a deployment on canonical `deepseek-v4.1-flash-1017-fast` or
+`deepseek-v4.1-pro` uses `deepseek-v4.1-flash-eco` as its upstream
+THEN config validation rejects the config because neither request canonical is
+on the eco allowlist.
 
 #### Scenario: Third version component compared
 
@@ -204,6 +226,12 @@ supply for a model without deployments only when it resolves to at least one
 supply deployment: with the one-hop rule a pair onto an upgrade-only supply
 yields zero candidates, and validation SHALL reject the configuration instead
 of accepting a model that can never serve.
+
+A supply canonical on the eco allowlist SHALL NOT launder the eco upstream to
+an unlisted request. After upgrade supply selection, every selected deployment
+whose upstream is `deepseek-v4.1-flash-eco` SHALL independently satisfy the
+directional eco exception for the ultimate request canonical; validation
+SHALL reject the config otherwise.
 
 Candidates SHALL be ranked free same-version, free higher-version supply,
 billed same-version, billed higher-version supply; within each class normal
@@ -303,6 +331,26 @@ WHEN an approved DeepSeek exception pair omits `supply_deployments`, names an
 empty list, duplicates a leg, or names a deployment outside the supply canonical
 THEN validation rejects the config as a model upgrade error.
 
+#### Scenario: Unlisted speed variant cannot reach eco through an upgrade
+
+WHEN `deepseek-v4.1-flash-1017` has a deployment whose upstream is
+`deepseek-v4.1-flash-eco` and an explicit upgrade from
+`deepseek-v4.1-flash-1017-fast` selects that deployment
+THEN validation rejects the config because the ultimate request canonical is
+not one of the approved eco request names.
+
+#### Scenario: Approved request may select eco through an upgrade
+
+WHEN an explicit upgrade from approved request canonical `deepseek-v4.1-flash`
+selects the eco deployment under `deepseek-v4.1-flash-1017`
+THEN validation accepts the selection because the ultimate request canonical
+is on the eco allowlist.
+
+#### Scenario: Genuine same-snapshot upgrade supply remains accepted
+
+WHEN the same `deepseek-v4.1-flash-1017-fast` to `deepseek-v4.1-flash-1017`
+upgrade selects a deployment whose upstream is `deepseek-v4.1-flash-1017`
+THEN validation accepts the selection.
 
 #### Scenario: Upgrade-only request with empty one-hop supply rejected
 
