@@ -9817,7 +9817,8 @@ async fn discovered_free_leg_from_state_file(
     }
     let cfg = executor.cfg.clone();
     let mut registry = ProviderRegistry::default();
-    registry.register(Arc::clone(&adapter));
+    let adapter_port: Arc<dyn llmux_types::ProviderAdapter> = Arc::clone(&adapter);
+    registry.register(adapter_port);
     let credentials = test_credentials();
     let executor =
         Executor::with_leg_state(cfg, &registry, &credentials, None, None, None).unwrap();
@@ -10051,7 +10052,7 @@ async fn a_remembered_name_keeps_a_discovered_leg_across_a_restart() {
         "deepseek-v4-1-flash-261214",
     )
     .unwrap();
-    let (mut executor, adapter) = discovered_free_leg_from_state_file(
+    let (executor, adapter) = discovered_free_leg_from_state_file(
         path.clone(),
         "deepseek/deepseek-v4.1-flash-1214-free",
     )
