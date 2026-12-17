@@ -624,6 +624,7 @@ fn connection_headers(
     nodes: &[Value],
     anonymous: bool,
     kind: &str,
+    base_url: &str,
 ) -> Result<HashMap<String, String>, &'static str> {
     let metadata = upstream::metadata(connection)?;
     let node = nodes
@@ -649,6 +650,12 @@ fn connection_headers(
         let value = value.as_str().ok_or("invalid custom headers")?;
         llmux_config::validate_deployment_header(name, value, anonymous, kind)
             .map_err(|_| "unsupported or forbidden custom headers")?;
+        // The loader refuses these in their target context; refusing here too
+        // keeps one bad connection from aborting the whole export.
+        if let Some(message) = llmux_config::deployment_header_refusal(kind, base_url, name, value)
+        {
+            return Err(message);
+        }
         if headers
             .insert(name.to_ascii_lowercase(), value.to_owned())
             .is_some()
@@ -1874,6 +1881,7 @@ pub fn import_with_options(
             array(&root, "providerNodes"),
             matches!(auth, connection::SelectedAuth::None),
             &kind,
+            &base_url,
         ) {
             Ok(headers) => headers,
             Err(reason) => {

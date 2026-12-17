@@ -1,5 +1,6 @@
 //! Parse and validate an immutable MVP routing configuration.
 
+mod gemini_supply;
 mod model_identity;
 
 use model_identity::{eco_upstream_identity_exception, is_eco_upstream_model};
@@ -2569,18 +2570,24 @@ impl RawConfig {
                         "deployment {id} priority_boost requires priority_boost_until"
                     )));
                 }
+                let base_url = upstream_uri(base_url)?;
+                if let Some(message) = gemini_supply::target_error(provider.0.as_ref(), &base_url) {
+                    return Err(invalid(message));
+                }
+                let headers = deployment_headers(
+                    dep.headers,
+                    dep.auth.is_some(),
+                    provider.0.as_ref(),
+                    &base_url,
+                )?;
                 deployments.push(Deployment {
-                    headers: deployment_headers(
-                        dep.headers,
-                        dep.auth.is_some(),
-                        provider.0.as_ref(),
-                    )?,
+                    headers,
                     fallback: dep.fallback || is_catch_all,
                     idx,
                     id,
                     provider,
                     credential: dep.credential.unwrap_or_default().into(),
-                    base_url: upstream_uri(base_url)?,
+                    base_url,
                     upstream_model: dep.upstream_model.into(),
                     strip_request_fields: dep.strip_request_fields,
                     priority: dep.priority,
@@ -3577,6 +3584,7 @@ fn deployment_headers(
     raw: HashMap<String, String>,
     anonymous: bool,
     provider: &str,
+    base_url: &http::Uri,
 ) -> Result<http::HeaderMap, ConfigError> {
     let mut headers = http::HeaderMap::new();
     for (name, reference) in raw {
@@ -3585,8 +3593,13 @@ fn deployment_headers(
         } else {
             reference
         };
-        let (name, value) = validate_deployment_header(&name, &value, anonymous, provider)?;
-        if headers.insert(name, value).is_some() {
+        let (name, header_value) = validate_deployment_header(&name, &value, anonymous, provider)?;
+        if let Some(message) =
+            gemini_supply::browser_session_header_error(provider, base_url, &name, &value)
+        {
+            return Err(invalid(message));
+        }
+        if headers.insert(name, header_value).is_some() {
             return Err(invalid("duplicate deployment header"));
         }
     }
@@ -3628,6 +3641,27 @@ pub fn validate_deployment_header(
         .map_err(|_| invalid("invalid deployment header value"))?;
     value.set_sensitive(true);
     Ok((name, value))
+}
+
+/// The Gemini-context header refusal the runtime loader applies, exposed so an
+/// importer can skip that connection instead of emitting a config the loader
+/// refuses wholesale.
+pub fn deployment_header_refusal(
+    provider: &str,
+    base_url: &str,
+    name: &str,
+    value: &str,
+) -> Option<&'static str> {
+    let base_url: Uri = base_url.parse().ok()?;
+    let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+    gemini_supply::browser_session_header_error(provider, &base_url, &name, value)
+}
+
+/// The upstream target the current host rules refuse, exposed so regeneration
+/// can drop a history leg instead of failing the whole run.
+pub fn deployment_target_refusal(provider: &str, base_url: &str) -> Option<&'static str> {
+    let base_url: Uri = base_url.parse().ok()?;
+    gemini_supply::target_error(provider, &base_url)
 }
 
 fn resolve_secret(reference: &str) -> Result<Arc<str>, ConfigError> {
@@ -6431,7 +6465,7 @@ name = "gemma"
 id = "google-gemma"
 auth = "none"
 provider = "openai_compat"
-base_url = "https://generativelanguage.googleapis.com/v1beta"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 upstream_model = "gemma-4-26b-a4b-it"
 billing = "billed"
 "#;

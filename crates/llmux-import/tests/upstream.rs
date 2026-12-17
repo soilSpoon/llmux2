@@ -582,3 +582,42 @@ mod anthropic_sampling {
         }
     }
 }
+
+#[test]
+fn a_google_host_connection_with_a_session_cookie_is_skipped_without_failing_the_import() {
+    let mut root = fixture();
+    root["providerConnections"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"google-cookie", "provider":"google-cookie-node", "authType":"apikey", "apiKey":"synthetic-key"}));
+    root["providerNodes"].as_array_mut().unwrap().push(json!({
+        "id":"google-cookie-node",
+        "prefix":"gck",
+        "type":"openai-compatible",
+        "baseUrl":"https://generativelanguage.googleapis.com/v1beta/openai",
+        "customHeaders":{"Cookie":"synthetic-session"}
+    }));
+    root["combos"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"google-cookie","models":["gck/deepseek/test"]}));
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.toml");
+    let report = llmux_import::import(&root.to_string(), &output, None).expect(
+        "a forbidden Gemini-session header must skip that connection, not abort the export",
+    );
+    assert!(report
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("browser-session headers are forbidden")));
+    assert!(!report.warnings.join("\n").contains("synthetic-session"));
+    let config = RuntimeConfig::load(&output).unwrap();
+    assert!(config
+        .deployments
+        .iter()
+        .any(|dep| dep.upstream_model.as_ref() == "deepseek/test"));
+    assert!(!config
+        .deployments
+        .iter()
+        .any(|dep| dep.base_url.to_string().contains("generativelanguage")));
+}
