@@ -10,8 +10,8 @@
 //! - `SERVING_200`: at least one 200 in the window.
 //! - `ZERO_200_BLOCKED_BILLED`: no 200, and a free-declared leg that
 //!   free-only traffic cannot reach structurally (fallback, catch-all,
-//!   disabled credential, expired, or a provider meter that prices it) —
-//!   supply that is connected but hidden.
+//!   disabled credential, or expired) — supply that is connected but
+//!   hidden.
 //! - `MANUALLY_DISABLED`: a leg whose credential is `disabled = true` in
 //!   config. A person switched it off; the runtime never switches it back
 //!   on, and it is not a runtime park. When `free_only_eligible` is true
@@ -19,9 +19,12 @@
 //! - `ZERO_200_ERR`: no 200, and at least one failed leg in the window.
 //! - `ZERO_200_IDLE`: no 200 and no traffic in the window.
 //! - `BILLING_DISAGREES_WITH_PROVIDER`: a leg whose `billing` contradicts
-//!   the class its provider's metadata states for the model. Registered
-//!   free, it is advertised as free supply and can only answer a billing
-//!   error; registered billed, free-only routing never chooses it.
+//!   the class its provider's metadata states for the model, or a `free`
+//!   word on a leg the operator marked `balance_consuming` (the meter
+//!   prices what the word calls free; `free_only_eligible` is false).
+//!   Registered free, it is advertised as free supply and can only answer
+//!   a billing error; registered billed, free-only routing never chooses
+//!   it.
 //! - `ADVERTISED_NO_FREE_LEG`: a model name a free-only key's list
 //!   advertises that has no free leg for it. A name the key may serve on a
 //!   billed leg through `billed_allow` has supply and is not named.
@@ -501,8 +504,12 @@ billing = "billed"
 
     /// K: a leg marked `free` whose provider meter draws a prepaid balance is
     /// money, so free-only traffic cannot reach it. The doctor reads the same
-    /// answer routing does and reports the row blocked, instead of counting a
-    /// priced leg as free supply the operator only has to uncover.
+    /// answer routing does and reports the leg as unreachable free supply,
+    /// instead of counting a priced leg as free supply the operator only has
+    /// to uncover. The row's status keeps the precedence the report already
+    /// had: a balance marker on a `free` word is a billing disagreement
+    /// (`ConfigInventory::billing_disagreements`), which outranks the
+    /// reachability status and names the mislabel more precisely.
     #[test]
     fn a_metered_free_marker_is_not_free_only_supply() {
         let inventory = ConfigInventory::parse(
@@ -550,7 +557,11 @@ billing = "free"
             !row("metered").free_only_eligible,
             "a metered free marker is not reachable free supply"
         );
-        assert_eq!(row("metered").status, Status::Zero200BlockedBilled);
+        assert_eq!(
+            row("metered").status,
+            Status::BillingDisagreesWithProvider,
+            "the balance marker on a `free` word is a billing disagreement"
+        );
         assert!(
             row("plain").free_only_eligible,
             "an unmarked free leg stays reachable"
