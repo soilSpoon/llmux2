@@ -4029,15 +4029,16 @@ billing = "billed"
             ("nvidia-mistral-large-4", false),
             ("nvidia-glm-5.3-flash", true),
         ] {
-            let active_at_cutoff = parsed
+            let deployment = parsed
                 .deployments
                 .iter()
                 .find(|deployment| deployment.id.as_ref() == id)
-                .is_some_and(|deployment| {
-                    deployment
-                        .expires_at
-                        .is_none_or(|expires_at| audit_cutoff < expires_at)
+                .unwrap_or_else(|| {
+                    panic!("{id} should be present in the shipped free-provider example")
                 });
+            let active_at_cutoff = deployment
+                .expires_at
+                .is_none_or(|expires_at| audit_cutoff < expires_at);
             assert_eq!(
                 active_at_cutoff,
                 should_be_active,
