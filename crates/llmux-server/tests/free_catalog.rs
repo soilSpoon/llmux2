@@ -162,6 +162,9 @@ poll_interval_secs = 1
 /// anonymously, while the legs it generates carry the declared credential
 /// and dial `gateway` when the operator overrides the default one.
 fn orca_config(catalog_url: &str, gateway: Option<&str>) -> String {
+    // The credential must be an env: reference, and each test process resolves
+    // it on its own, so the helper declares the value it stands for.
+    std::env::set_var("LLMUX_FREE_CATALOG_UPSTREAM_KEY", "orca-upstream-key");
     let base_url = gateway
         .map(|url| format!("base_url = \"{url}\"\n"))
         .unwrap_or_default();
@@ -605,7 +608,6 @@ async fn orca_chat(
 #[tokio::test]
 async fn a_keyed_orcarouter_leg_sends_the_bearer_and_the_catalog_alias() {
     env();
-    std::env::set_var("LLMUX_FREE_CATALOG_UPSTREAM_KEY", "orca-upstream-key");
     let catalog = catalog_server(orca_payload()).await;
     let upstream = Arc::new(OrcaUpstream {
         authorization: Mutex::new(Vec::new()),

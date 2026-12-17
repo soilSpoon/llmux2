@@ -363,6 +363,8 @@ fn openrouter_is_rejected_through_case_trailing_dot_and_base_url() {
 
 #[test]
 fn orcarouter_public_package_resolves_its_own_defaults_for_a_keyed_catalog() {
+    // Each test process resolves the credential reference on its own.
+    std::env::set_var("LLMUX_FREE_CATALOG_TEST_KEY", "orca-test-key");
     let dir = write_dir();
     let path = write_config(
         &dir,
