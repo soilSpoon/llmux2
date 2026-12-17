@@ -218,6 +218,13 @@ pub enum ParkReason {
     /// The account has not checked in for the current day; the day's free
     /// allowance is closed until it does.
     CheckinRequired,
+    /// A free leg's successful answer named a model other than the upstream
+    /// id the leg is registered as: the alias now serves something else. The
+    /// buyer still got that answer; the leg parks until an operator reviews
+    /// it, because no timer and no provider signal revives an alias whose
+    /// meaning changed by hand.
+    #[serde(rename = "canonical_drift")]
+    CanonicalDrift,
     /// A USD allowance guard (not the free ledger) closed the leg.
     Allowance,
     /// An operator parked it by hand.
@@ -240,6 +247,7 @@ impl ParkReason {
         ParkReason::FreeTierRefused,
         ParkReason::Auth,
         ParkReason::CheckinRequired,
+        ParkReason::CanonicalDrift,
     ];
 
     /// Whether an older build would refuse the file for this `reason`.
@@ -289,6 +297,7 @@ impl ParkReason {
             Self::SubscriptionOnly => RecoverySignal::Operator,
             Self::Server5xx => RecoverySignal::ParkExpired,
             Self::CheckinRequired => RecoverySignal::CheckinConfirmed,
+            Self::CanonicalDrift => RecoverySignal::Operator,
             Self::Allowance => RecoverySignal::Operator,
             Self::Manual => RecoverySignal::Operator,
             // Candidates are not parked; nothing "revives" them, adoption
@@ -1319,6 +1328,7 @@ mod tests {
                 ParkReason::CheckinRequired,
                 RecoverySignal::CheckinConfirmed,
             ),
+            (ParkReason::CanonicalDrift, RecoverySignal::Operator),
             (ParkReason::Allowance, RecoverySignal::Operator),
             (ParkReason::Manual, RecoverySignal::Operator),
             (ParkReason::CorrectionToFree, RecoverySignal::Operator),
@@ -2029,6 +2039,80 @@ observed_at = 2026-12-04T00:00:00Z
             (LegState::Parked, Some(until))
         );
         assert_eq!(row.upstream_model.as_deref(), Some("kilo/model"));
+    }
+
+    /// A canonical-drift park as this build writes it (`state`, no end, the
+    /// cause in `park_cause`) loads in a build whose `ParkReason` has no
+    /// `canonical_drift`: the leg stays parked until the same recovery
+    /// signal (an operator review) instead of refusing the whole file.
+    #[test]
+    fn a_canonical_drift_row_loads_in_a_build_without_the_reason() {
+        // The copy is a build before this reason: the values it parses.
+        #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+        #[serde(rename_all = "snake_case")]
+        enum ReasonBeforeTheDrift {
+            Gone,
+            PaidNow,
+            #[serde(rename = "quota_90")]
+            Quota90,
+            Expired,
+            #[serde(rename = "balance_402")]
+            Balance402,
+            SubscriptionOnly,
+            #[serde(rename = "server_5xx")]
+            Server5xx,
+            Allowance,
+            Manual,
+            CorrectionToFree,
+            OutOfSubstitutionRange,
+        }
+        assert!(
+            serde_json::from_str::<ReasonBeforeTheDrift>("\"canonical_drift\"").is_err(),
+            "the older build must not name this reason"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let mut row = LegRow::parked("drift-dep", ParkReason::CanonicalDrift, None, t0);
+        row.upstream_model = Some("xplabs/model".into());
+        LegStateFile::extend_park(&path, row).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("\nreason = \"canonical_drift\""),
+            "the reason rides in park_cause: {text}"
+        );
+        assert!(text.contains("park_cause = \"canonical_drift\""), "{text}");
+
+        // The older build's read of the same file.
+        #[derive(Deserialize)]
+        struct OlderRow {
+            id: String,
+            state: LegState,
+            #[serde(default)]
+            reason: Option<ReasonBeforeTheDrift>,
+            #[serde(default, with = "rfc3339_opt")]
+            parked_until: Option<SystemTime>,
+        }
+        #[derive(Deserialize)]
+        struct OlderFile {
+            #[serde(default)]
+            leg: Vec<OlderRow>,
+        }
+        let older: OlderFile =
+            toml::from_str(&text).expect("a build without the reason must start on this file");
+        let park = older.leg.iter().find(|row| row.id == "drift-dep").unwrap();
+        assert_eq!(park.state, LegState::Parked);
+        assert_eq!(park.reason, None);
+        assert_eq!(
+            park.parked_until, None,
+            "no end: parked until an operator reviews it"
+        );
+
+        // This build reads the cause back.
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("drift-dep").unwrap();
+        assert_eq!(row.park_reason(), Some(ParkReason::CanonicalDrift));
     }
 
     /// An auth park as this build writes it (`state`, `parked_until`, no

@@ -9733,8 +9733,8 @@ async fn a_free_leg_that_answers_with_another_canonical_model_is_parked_fail_clo
         panic!("expected a complete response")
     };
     assert_eq!(
-        body.as_ref(),
-        answer_reporting_model("another-model").as_ref(),
+        body,
+        &answer_reporting_model("another-model"),
         "the buyer's answer is passed through unchanged"
     );
     // The park takes effect in memory at once: the next request for the
