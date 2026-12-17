@@ -510,13 +510,16 @@ impl Executor {
             } else if self.cfg.credential_disabled.contains(&dep.credential)
                 && !self.credential_admin_enabled(&dep.credential)
             {
-                "credential_disabled"
+                "disabled"
             } else if llmux_types::effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
             {
                 "expired"
             } else if !self.free_account_qualifies(idx) {
                 "free_account_unqualified"
             } else {
+                // The config offered this leg and the server still refused the
+                // name, so a config/server disagreement stays visible in the
+                // record instead of vanishing from the counts.
                 "not_offered"
             };
             *skip_reasons.entry(reason).or_insert(0) += 1;
