@@ -2633,7 +2633,9 @@ mod tests {
     }
 
     /// A cap, anchor or span that changed is a different window: the old
-    /// spend says nothing about the new allowance, so it starts empty.
+    /// spend says nothing about the new allowance, so it starts empty. The
+    /// unchanged rebuild in the middle is the control: without it, "starts
+    /// fresh" would be satisfied by an adoption that carries nothing at all.
     #[tokio::test(start_paused = true)]
     async fn a_fixed_window_whose_cap_or_phase_changed_starts_fresh() {
         let anchor = SystemTime::now();
@@ -2641,6 +2643,13 @@ mod tests {
         assert!(previous.admit(0).is_some());
         assert!(previous.admit(0).is_some());
         assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let unchanged = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        unchanged.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            unchanged.admit(0).is_none(),
+            "control: the identical rebuild did carry, so the cases below test the shape check"
+        );
 
         // Same phase, a wider cap: the whole new allowance is available.
         let raised = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 3, anchor)));
@@ -2676,6 +2685,15 @@ mod tests {
         assert!(previous.admit(0).is_some());
         assert!(previous.admit(0).is_none(), "the window budget is spent");
 
+        // Control: inside the same span the same rebuild must carry, or the
+        // boundary case below would pass on an adoption that carries nothing.
+        let inside = Arc::new(DeploymentLimits::new(fixed_requests_at(3_600, 2, anchor)));
+        inside.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            inside.admit(0).is_none(),
+            "control: the same-span rebuild carried the spent budget"
+        );
+
         tokio::time::advance(Duration::from_secs(3_601)).await;
         let rebuilt = Arc::new(DeploymentLimits::new(fixed_requests_at(3_600, 2, anchor)));
         rebuilt.adopt_fixed_usage(&previous, Instant::now());
@@ -2692,26 +2710,52 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn adoption_leaves_a_borrowed_window_fresh() {
         let anchor = SystemTime::now();
-        let key = Window::for_credential(fixed_requests_at(3_600, 1, anchor));
+        // The leg's own allowance binds first: its spend must carry.
+        let key = Window::for_credential(fixed_requests_at(3_600, 5, anchor));
         let previous = Arc::new(DeploymentLimits::with_shared(
-            fixed_requests_at(3_600, 5, anchor),
+            fixed_requests_at(3_600, 1, anchor),
             &key,
         ));
         assert!(previous.admit(0).is_some());
-        assert!(
-            previous.admit(0).is_none(),
-            "the borrowed credential window is spent"
-        );
+        assert!(previous.admit(0).is_none(), "the leg's own window is spent");
 
-        let rebuilt_key = Window::for_credential(fixed_requests_at(3_600, 1, anchor));
+        let rebuilt_key = Window::for_credential(fixed_requests_at(3_600, 5, anchor));
         let rebuilt = Arc::new(DeploymentLimits::with_shared(
-            fixed_requests_at(3_600, 5, anchor),
+            fixed_requests_at(3_600, 1, anchor),
             &rebuilt_key,
         ));
         rebuilt.adopt_fixed_usage(&previous, Instant::now());
         assert!(
-            rebuilt.admit(0).is_some(),
+            rebuilt.admit(0).is_none(),
+            "the leg's own window carried, so the borrowed case below is a scope test"
+        );
+
+        // The borrowed allowance binds instead: it belongs to the credential,
+        // which other legs draw on, so a rebuild must hand it back fresh.
+        let borrowed_key = Window::for_credential(fixed_requests_at(3_600, 1, anchor));
+        let shared_previous = Arc::new(DeploymentLimits::with_shared(
+            fixed_requests_at(3_600, 5, anchor),
+            &borrowed_key,
+        ));
+        assert!(shared_previous.admit(0).is_some());
+        assert!(
+            shared_previous.admit(0).is_none(),
+            "the borrowed credential window is spent"
+        );
+
+        let fresh_key = Window::for_credential(fixed_requests_at(3_600, 1, anchor));
+        let shared_rebuilt = Arc::new(DeploymentLimits::with_shared(
+            fixed_requests_at(3_600, 5, anchor),
+            &fresh_key,
+        ));
+        shared_rebuilt.adopt_fixed_usage(&shared_previous, Instant::now());
+        assert!(
+            shared_rebuilt.admit(0).is_some(),
             "a borrowed window must not carry across a rebuild"
+        );
+        assert!(
+            shared_rebuilt.admit(0).is_none(),
+            "and it is fresh, not unlimited: its one unit is now spent"
         );
     }
 
