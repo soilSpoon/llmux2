@@ -2941,7 +2941,12 @@ impl Executor {
 
         let response = match response {
             GatewayResponse::Complete { .. } if !req.stream => {
-                if let GatewayResponse::Complete { status, headers, body } = &response {
+                if let GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body,
+                } = &response
+                {
                     if status.is_success() {
                         self.note_reported_model(dep, reported_model(body));
                     }
