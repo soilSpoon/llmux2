@@ -597,8 +597,11 @@ impl ConfigInventory {
     ) -> bool {
         dep.base_url.parse::<Uri>().is_ok_and(|base_url| {
             !is_restricted_opencode_free_route(&dep.provider, dep.billing, &base_url)
-        }) && dep.billing.eligible(true, owned_subscription)
-            && !dep.fallback
+        }) && llmux_types::free_only_eligible(
+            dep.billing,
+            dep.balance_consuming,
+            owned_subscription,
+        ) && !dep.fallback
             && dep.upstream_model.as_ref() != "*"
             && self
                 .credentials
@@ -1101,7 +1104,11 @@ impl RuntimeConfig {
                 let dep = &self.deployments[idx.0 as usize];
                 !dep.fallback
                     && !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
-                    && dep.billing.eligible(true, owned_subscription)
+                    && llmux_types::free_only_eligible(
+                        dep.billing,
+                        dep.balance_consuming,
+                        owned_subscription,
+                    )
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)

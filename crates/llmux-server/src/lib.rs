@@ -911,7 +911,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
                 && !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
-                && dep.billing.eligible(true, owned_subscription)
+                && llmux_types::free_only_eligible(
+                    dep.billing,
+                    dep.balance_consuming,
+                    owned_subscription,
+                )
                 && active.executor.free_account_qualifies(idx)
                 && active.executor.deployment_available(
                     idx,
@@ -953,7 +957,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                         ) {
                             continue;
                         }
-                        if dep.billing.eligible(true, false) {
+                        if llmux_types::free_only_eligible(
+                            dep.billing,
+                            dep.balance_consuming,
+                            false,
+                        ) {
                             saw_usable_free = true;
                         } else {
                             all_free = false;
