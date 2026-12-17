@@ -493,6 +493,12 @@ billing = "billed"
             request_log: None,
             now: Some("1969-12-31T23:59:59Z".to_owned()),
         });
+        assert!(
+            report.is_err(),
+            "a time before 1970 is a usage error, not a panic: {report:?}"
+        );
+    }
+
     /// K: a leg marked `free` whose provider meter draws a prepaid balance is
     /// money, so free-only traffic cannot reach it. The doctor reads the same
     /// answer routing does and reports the row blocked, instead of counting a
