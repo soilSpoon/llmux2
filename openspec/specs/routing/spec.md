@@ -1029,7 +1029,7 @@ THEN the request fails without an upstream call.
 
 #### Scenario: Nested spend knobs never reach a free upstream
 
-WHEN a free or owned-subscription leg receives `route` or `extra_body` with
-client fallback models
+WHEN a free, included or owned-subscription leg receives `route` or
+`extra_body` with client fallback models
 THEN the upstream body carries neither field, while an identically configured
 billed leg keeps them.

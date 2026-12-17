@@ -169,26 +169,26 @@ fn require_data_array(body: &Value) -> Result<(), String> {
     }
 }
 
-/// One entry of the anonymous OrcaRouter free package: free only on an
-/// explicit `is_free_tier == true` and a usable `free_alias`. The package's
-/// own rotating `orcarouter/free` alias is never registered: it points back
-/// at the gateway's rotating pool, not at a pinned free model.
-fn orca_entry_free(entry: &Value) -> bool {
+/// The one usable free alias of an entry: `free_alias` trimmed, so a name
+/// padded with spaces registers under the name it actually dials. Free needs
+/// an explicit `is_free_tier == true`; the package's own rotating
+/// `orcarouter/free` alias is never registered, it points back at the
+/// gateway's rotating pool, not at a pinned free model.
+fn orca_free_alias(entry: &Value) -> Option<&str> {
     if entry.get("is_free_tier").and_then(Value::as_bool) != Some(true) {
-        return false;
+        return None;
     }
-    match entry.get("free_alias").and_then(Value::as_str) {
-        Some(alias) => !alias.is_empty() && alias != "orcarouter/free",
-        None => false,
-    }
+    let alias = entry.get("free_alias").and_then(Value::as_str)?.trim();
+    (!alias.is_empty() && alias != "orcarouter/free").then_some(alias)
 }
 
 /// The anonymous package answer to its free aliases, fail closed. Unlike the
 /// OpenCode and Kilo list shapes, `data` is an object: `success` must say the
 /// answer is a success, `active` must be stated (an inactive package is a
 /// well-formed empty set that drops lanes), and `models` must be a list.
-/// The payload states no context or end for these aliases, so none is
-/// invented: `max_context` and `expires_at` stay absent.
+/// Each alias registers once, under its trimmed name. The payload states no
+/// context or end for these aliases, so none is invented: `max_context` and
+/// `expires_at` stay absent.
 fn orca_models(body: &Value) -> Result<Vec<CachedFreeModel>, String> {
     if body.get("success").and_then(Value::as_bool) != Some(true) {
         return Err("free package answer is not a success".to_owned());
@@ -207,16 +207,15 @@ fn orca_models(body: &Value) -> Result<Vec<CachedFreeModel>, String> {
         .get("models")
         .and_then(Value::as_array)
         .ok_or_else(|| "free package answer has no models list".to_owned())?;
+    let mut seen = std::collections::HashSet::new();
     Ok(models
         .iter()
-        .filter(|entry| orca_entry_free(entry))
-        .filter_map(|entry| {
-            let alias = entry.get("free_alias").and_then(Value::as_str)?;
-            Some(CachedFreeModel {
-                upstream_id: alias.to_owned(),
-                max_context: None,
-                expires_at: None,
-            })
+        .filter_map(orca_free_alias)
+        .filter(|alias| seen.insert(*alias))
+        .map(|alias| CachedFreeModel {
+            upstream_id: alias.to_owned(),
+            max_context: None,
+            expires_at: None,
         })
         .collect())
 }

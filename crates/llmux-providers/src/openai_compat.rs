@@ -407,10 +407,11 @@ pub(crate) fn rewrite_model(body: &Bytes, model: &str) -> Result<Bytes, BuildErr
 /// addons (`plugins`, `web_search_options`), provider/tier overrides
 /// (`provider`, `service_tier`) and fallback routing (`route`, the whole
 /// nested `extra_body` object) — can cost money even when the rewritten
-/// `model` is free, so free and owned-subscription legs always drop them on
-/// top of the deployment's configured strips. An owned subscription is
-/// flat-rate capacity reached by free-only keys; these knobs would spend
-/// outside it.
+/// `model` is free, so every leg that spends no money (free, included and
+/// owned-subscription) drops them on top of the deployment's configured
+/// strips. An owned subscription is flat-rate capacity reached by free-only
+/// keys and an included leg is already paid for by its plan; these knobs
+/// would spend outside either.
 const FREE_STRIP_FIELDS: &[ChatRequestField] = &[
     ChatRequestField::Models,
     ChatRequestField::Plugins,
