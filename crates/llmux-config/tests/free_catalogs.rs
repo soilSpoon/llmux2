@@ -363,14 +363,30 @@ fn openrouter_is_rejected_through_case_trailing_dot_and_base_url() {
 
 #[test]
 fn orcarouter_public_package_resolves_its_own_defaults() {
-    let config = RuntimeConfig::parse(&base_config(
+    let dir = write_dir();
+    let path = write_config(
+        &dir,
         r#"[[free_catalogs]]
 id = "orca"
 kind = "orcarouter_free"
 shared_quota = "opencode-free"
 "#,
-    ))
-    .unwrap();
+    );
+    write_cache(
+        &dir,
+        serde_json::json!({
+            "catalogs": {
+                "orca": {
+                    "fetched_at": "2026-12-17T00:00:00Z",
+                    "models": [
+                        {"upstream_id": "deepseek/deepseek-v4.1-flash-1214-free",
+                         "max_context": null, "expires_at": null}
+                    ],
+                }
+            }
+        }),
+    );
+    let config = RuntimeConfig::load(&path).unwrap();
     let spec = config
         .free_catalogs
         .iter()
@@ -383,10 +399,15 @@ shared_quota = "opencode-free"
     );
     assert_eq!(spec.prefix.as_ref(), "orcarouter");
     assert_eq!(spec.provider.0.as_ref(), "openai_compat");
-    assert_eq!(
-        spec.base_url.as_deref(),
-        Some("https://api.orcarouter.ai/v1")
-    );
+    // The kind's own gateway is what the discovered leg dials, so an
+    // operator only declares the kind and the shared quota.
+    let index = *config
+        .model_names
+        .get("orcarouter-deepseek-deepseek-v4.1-flash-1214-free")
+        .expect("discovered model registered");
+    let deployment = &config.deployments[config.models[index].deployments[0].0 as usize];
+    assert_eq!(deployment.base_url.as_str(), "https://api.orcarouter.ai/v1");
+    assert_eq!(deployment.billing, llmux_types::Billing::Free);
 }
 
 #[test]
