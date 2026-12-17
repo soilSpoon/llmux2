@@ -246,6 +246,13 @@ pub enum FreeCatalogKind {
     /// `isFree == true`, minus entries whose `expiration_date` has passed.
     #[serde(rename = "kilo")]
     Kilo,
+    /// <https://api.orcarouter.ai/api/free-package/public>: the anonymous
+    /// free package; an entry is free only on an explicit `is_free_tier ==
+    /// true` with a non-empty `free_alias` under a `success == true`, active
+    /// package. The aggregator's own rotating `orcarouter/free` alias is
+    /// never registered.
+    #[serde(rename = "orcarouter_free")]
+    OrcaRouterFree,
 }
 
 impl FreeCatalogKind {
@@ -253,6 +260,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "opencode_zen",
             Self::Kilo => "kilo",
+            Self::OrcaRouterFree => "orcarouter_free",
         }
     }
 
@@ -260,6 +268,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "https://opencode.ai/inference/v1/models",
             Self::Kilo => "https://ai-gateway.kilo.ai/api/v1/models",
+            Self::OrcaRouterFree => "https://api.orcarouter.ai/api/free-package/public",
         }
     }
 
@@ -267,6 +276,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "opencode",
             Self::Kilo => "kilo",
+            Self::OrcaRouterFree => "orcarouter",
         }
     }
 
@@ -274,6 +284,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => provider::OPENCODE,
             Self::Kilo => provider::OPENAI_COMPAT,
+            Self::OrcaRouterFree => provider::OPENAI_COMPAT,
         }
     }
 
@@ -285,6 +296,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => Some(provider::OPENCODE_BASE_URL),
             Self::Kilo => Some("https://ai-gateway.kilo.ai/api/v1"),
+            Self::OrcaRouterFree => Some("https://api.orcarouter.ai/v1"),
         }
     }
 }
@@ -1217,6 +1229,7 @@ impl RawFreeCatalog {
         match self.kind.as_str() {
             "opencode_zen" => Some(FreeCatalogKind::OpenCodeZen),
             "kilo" => Some(FreeCatalogKind::Kilo),
+            "orcarouter_free" => Some(FreeCatalogKind::OrcaRouterFree),
             _ => None,
         }
     }
@@ -3364,9 +3377,10 @@ fn resolve_free_catalogs(
         let kind = match entry.kind.as_str() {
             "opencode_zen" => FreeCatalogKind::OpenCodeZen,
             "kilo" => FreeCatalogKind::Kilo,
+            "orcarouter_free" => FreeCatalogKind::OrcaRouterFree,
             other => {
                 return Err(invalid(&format!(
-                    "free catalog kind {other:?} is not a supported catalog; supported kinds: opencode_zen, kilo"
+                    "free catalog kind {other:?} is not a supported catalog; supported kinds: opencode_zen, kilo, orcarouter_free"
                 )))
             }
         };

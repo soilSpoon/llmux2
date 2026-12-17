@@ -158,13 +158,15 @@ on that credit — even when every free leg is exhausted.
 For a provider whose catalog marks its free models machine-readably, the
 gateway SHALL discover additions and removals at runtime from
 `[[free_catalogs]]` entries rather than operator-edited per-model config.
-Each entry names a `kind` whose parsing rule is fixed in code (OpenCode Zen
-first, Kilo second); a catalog URL is HTTPS or loopback HTTP and SHALL never
-be `openrouter.ai` or its subdomains. The fetcher SHALL fail closed: only a
+Each entry names a `kind` whose parsing rule is fixed in code (OpenCode Zen,
+Kilo, or OrcaRouter's anonymous free package); a catalog URL is HTTPS or
+loopback HTTP and SHALL never be `openrouter.ai` or its subdomains. The fetcher SHALL fail closed: only a
 model whose free signal is explicit in the provider's own metadata (Zen: chat
 type with an explicit zero input and output price, any stated cache price
-zero; Kilo: an explicit `isFree` true with no expiry at or before now) may be
-registered as a `billing = "free"` leg, and a missing, ambiguous or
+zero; Kilo: an explicit `isFree` true with no expiry at or before now;
+OrcaRouter: a `success` answer marking the package active, an explicit
+`is_free_tier` true, and a non-empty `free_alias` other than the package's own
+rotating `orcarouter/free`) may be registered as a `billing = "free"` leg, and a missing, ambiguous or
 unparseable signal SHALL never register. The last known good discovered set
 SHALL be persisted beside the config file and a failed or malformed fetch
 SHALL leave routing exactly as it was. Generated names SHALL yield to the
