@@ -9798,8 +9798,8 @@ async fn free_leg_discovered_as(
 async fn discovered_free_leg_from_state_file(
     path: std::path::PathBuf,
     upstream: &str,
-) -> (Executor, Arc<Adapter>) {
-    let (mut executor, adapter, _credential, _server) = fixture_with_models(
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_with_models(
         Vec::new(),
         false,
         [None; 3],
@@ -9820,9 +9820,9 @@ async fn discovered_free_leg_from_state_file(
     let adapter_port: Arc<dyn llmux_types::ProviderAdapter> = adapter.clone();
     registry.register(adapter_port);
     let credentials = test_credentials();
-    let executor =
-        Executor::with_leg_state(cfg, &registry, &credentials, None, None, None).unwrap();
-    (executor, adapter)
+    let executor = Executor::with_leg_state(cfg, &registry, &credentials, None, None, None)
+        .unwrap();
+    (executor, adapter, server)
 }
 
 /// One successful answer that reports `reported` for the free leg registered
@@ -10052,11 +10052,9 @@ async fn a_remembered_name_keeps_a_discovered_leg_across_a_restart() {
         "deepseek-v4-1-flash-261214",
     )
     .unwrap();
-    let (executor, adapter) = discovered_free_leg_from_state_file(
-        path.clone(),
-        "deepseek/deepseek-v4.1-flash-1214-free",
-    )
-    .await;
+    let (executor, adapter, _server) =
+        discovered_free_leg_from_state_file(path.clone(), "deepseek/deepseek-v4.1-flash-1214-free")
+            .await;
     *adapter.complete_body.lock().unwrap() =
         Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
     executor.execute(request()).await.unwrap();

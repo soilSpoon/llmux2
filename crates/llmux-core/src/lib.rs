@@ -551,9 +551,7 @@ fn auth_clear_pending(path: &std::path::Path, credential: &str) -> bool {
 /// The model names discovered legs answered under, read from the file beside
 /// the leg state file at `leg_state` (see `llmux_types::observed_models`).
 /// No path is no memory on disk; the names are then pinned per process.
-fn observed_models_from(
-    leg_state: Option<&std::path::Path>,
-) -> Mutex<HashMap<Arc<str>, Arc<str>>> {
+fn observed_models_from(leg_state: Option<&std::path::Path>) -> Mutex<HashMap<Arc<str>, Arc<str>>> {
     let remembered = leg_state.map(|path| {
         llmux_types::observed_models::read(&llmux_types::observed_models::path_for(path))
     });

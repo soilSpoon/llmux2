@@ -96,8 +96,8 @@ pub fn remember(path: &Path, id: &str, model: &str) -> io::Result<String> {
         id: id.to_owned(),
         model: model.to_owned(),
     });
-    let text = toml::to_string(&file)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let text =
+        toml::to_string(&file).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     crate::persist::atomic_write(path, text.as_bytes())?;
     Ok(model.to_owned())
 }
@@ -109,8 +109,14 @@ mod tests {
     #[test]
     fn the_file_lives_beside_the_leg_state_file() {
         for (leg_state, expected) in [
-            ("llmux-leg-state.toml", "llmux-leg-state.observed-models.toml"),
-            ("/etc/llmux/state.toml", "/etc/llmux/state.observed-models.toml"),
+            (
+                "llmux-leg-state.toml",
+                "llmux-leg-state.observed-models.toml",
+            ),
+            (
+                "/etc/llmux/state.toml",
+                "/etc/llmux/state.observed-models.toml",
+            ),
             ("leg-state", "leg-state.observed-models.toml"),
         ] {
             assert_eq!(path_for(Path::new(leg_state)), Path::new(expected));
