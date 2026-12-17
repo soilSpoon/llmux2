@@ -768,6 +768,8 @@ mod tests {
                     {"free_alias": "free/negative-cap", "is_free_tier": true, "minute_limit": -1},
                     {"free_alias": "free/fraction-cap", "is_free_tier": true, "daily_limit": 1.5},
                     {"free_alias": "free/bool-cap", "is_free_tier": true, "minute_limit": true},
+                    // An explicit null is the shape the cache itself uses for
+                    // "no cap", so it reads as unstated, not unreadable.
                     {"free_alias": "free/null-cap", "is_free_tier": true, "daily_limit": null},
                     {"free_alias": "free/ok", "is_free_tier": true, "minute_limit": 10, "daily_limit": 0},
                 ]),
@@ -780,12 +782,13 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["free/ok"],
+            ["free/null-cap", "free/ok"],
             "an unreadable cap excludes its entry, never a fallback to unlimited"
         );
-        assert_eq!(models[0].minute_limit, Some(10));
+        assert_eq!(models[0].minute_limit, None, "a null cap states no cap");
+        assert_eq!(models[1].minute_limit, Some(10));
         assert_eq!(
-            models[0].daily_limit, None,
+            models[1].daily_limit, None,
             "a sibling's stated zero is still no cap stated"
         );
     }
