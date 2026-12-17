@@ -3876,6 +3876,53 @@ fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
     }
 }
 
+/// Restores the response `model` to the requested SKU when the eco leg
+/// answered with its own name (see `llmux_config::restored_response_model`).
+/// Complete bodies and stream chunks are both rewritten; any other upstream
+/// answer is left untouched.
+fn restore_response_model(req: &GatewayRequest, response: GatewayResponse) -> GatewayResponse {
+    let request_model = req.model.to_string();
+    let restore = move |data: &str| -> Option<String> {
+        let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
+        let served = value.get("model")?.as_str()?.to_string();
+        let restored = llmux_config::restored_response_model(&request_model, &served)?;
+        value["model"] = serde_json::Value::String(restored.into());
+        Some(value.to_string())
+    };
+    match response {
+        GatewayResponse::Complete {
+            status,
+            headers,
+            body,
+        } => {
+            let rewritten = std::str::from_utf8(&body).ok().and_then(&restore);
+            match rewritten {
+                Some(body) => GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body: Bytes::from(body),
+                },
+                None => GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body,
+                },
+            }
+        }
+        GatewayResponse::Stream(events) => GatewayResponse::Stream(Box::pin(events.map(
+            move |event: Result<SseEvent, UpstreamError>| {
+                event.map(|event| match restore(&event.data) {
+                    Some(data) => SseEvent {
+                        event: event.event,
+                        data,
+                    },
+                    None => event,
+                })
+            },
+        ))),
+    }
+}
+
 /// The spent-balance writer does its file work off the caller's thread
 /// and gives up on a lock another writer holds within a bound.
 #[cfg(test)]
@@ -4317,49 +4364,3 @@ mod balance_spent_writer_tests {
     }
 }
 
-/// Restores the response `model` to the requested SKU when the eco leg
-/// answered with its own name (see `llmux_config::restored_response_model`).
-/// Complete bodies and stream chunks are both rewritten; any other upstream
-/// answer is left untouched.
-fn restore_response_model(req: &GatewayRequest, response: GatewayResponse) -> GatewayResponse {
-    let request_model = req.model.to_string();
-    let restore = move |data: &str| -> Option<String> {
-        let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
-        let served = value.get("model")?.as_str()?.to_string();
-        let restored = llmux_config::restored_response_model(&request_model, &served)?;
-        value["model"] = serde_json::Value::String(restored.into());
-        Some(value.to_string())
-    };
-    match response {
-        GatewayResponse::Complete {
-            status,
-            headers,
-            body,
-        } => {
-            let rewritten = std::str::from_utf8(&body).ok().and_then(&restore);
-            match rewritten {
-                Some(body) => GatewayResponse::Complete {
-                    status,
-                    headers,
-                    body: Bytes::from(body),
-                },
-                None => GatewayResponse::Complete {
-                    status,
-                    headers,
-                    body,
-                },
-            }
-        }
-        GatewayResponse::Stream(events) => GatewayResponse::Stream(Box::pin(events.map(
-            move |event: Result<SseEvent, UpstreamError>| {
-                event.map(|event| match restore(&event.data) {
-                    Some(data) => SseEvent {
-                        event: event.event,
-                        data,
-                    },
-                    None => event,
-                })
-            },
-        ))),
-    }
-}
