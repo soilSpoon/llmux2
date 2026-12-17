@@ -910,7 +910,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Some(&index) => active.config.deployment_candidates(index).any(|idx| {
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
-                && dep.billing.eligible(true, owned_subscription)
+                && llmux_types::free_only_eligible(
+                    dep.billing,
+                    dep.balance_consuming,
+                    owned_subscription,
+                )
                 && active.executor.free_account_qualifies(idx)
                 && active.executor.deployment_available(
                     idx,
@@ -945,7 +949,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                         if dep.fallback {
                             continue;
                         }
-                        if dep.billing.eligible(true, false) {
+                        if llmux_types::free_only_eligible(
+                            dep.billing,
+                            dep.balance_consuming,
+                            false,
+                        ) {
                             saw_usable_free = true;
                         } else {
                             all_free = false;

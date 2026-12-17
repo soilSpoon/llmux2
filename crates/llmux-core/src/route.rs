@@ -110,9 +110,21 @@ impl Plan<'_> {
         fits_output(dep, self.req.stream, self.req.max_output_tokens)
     }
 
-    fn billing_eligible(&self, billing: Billing) -> bool {
-        (billing.spends_money() && self.billed_allowed)
-            || billing.eligible(self.req.free_only, self.req.owned_subscription)
+    /// Whether this request may use the leg's billing. A billed leg opens
+    /// only through the key's billed exception; free-only traffic sees a
+    /// leg whose billing class passes the free gate, and never one marked
+    /// as drawing on a prepaid balance.
+    fn billing_eligible(&self, dep: &Deployment) -> bool {
+        (dep.billing.spends_money() && self.billed_allowed)
+            || if self.req.free_only {
+                llmux_types::free_only_eligible(
+                    dep.billing,
+                    dep.balance_consuming,
+                    self.req.owned_subscription,
+                )
+            } else {
+                dep.billing.eligible(false, self.req.owned_subscription)
+            }
     }
 
     /// Cooldown a non-fallback leg's quota error left on its credential or leg.
@@ -237,7 +249,7 @@ impl Executor {
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
                 || (middle_out && binding.quota_402_parked(now))
-                || !plan.billing_eligible(dep.billing)
+                || !plan.billing_eligible(dep)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || self
@@ -412,6 +424,75 @@ impl Executor {
 /// request-log key to record.
 struct Prefiltered(&'static str);
 
+/// The request-log key for a leg a free-only request may not use for
+/// billing: a leg the provider's meter prices although it is marked free
+/// draws on a prepaid balance, which is money, so it gets its own name.
+/// Every other billing refusal keeps the existing `free_only_billed`.
+pub(crate) fn free_only_skip_key(dep: &Deployment) -> &'static str {
+    if dep.balance_consuming && !dep.billing.spends_money() {
+        "free_only_balance_consuming"
+    } else {
+        "free_only_billed"
+    }
+}
+
+impl Executor {
+    /// Why a name the server would not route has no leg a free-only request
+    /// could use. One reason per candidate, in the same vocabulary as the
+    /// route's prefilter and the config's structural check, so statistics
+    /// can tell a structural free-only refusal from an unknown model.
+    /// `None` for a name the config does not know: no candidate exists to
+    /// explain, so the two cases stay apart.
+    pub(crate) fn refusal_selection(
+        &self,
+        req: &GatewayRequest,
+    ) -> Option<request_log::CandidateSelection> {
+        let model_idx = self.resolve_model(req).ok()?;
+        let mut skip_reasons: std::collections::BTreeMap<&'static str, u64> =
+            std::collections::BTreeMap::new();
+        let mut total = 0usize;
+        for idx in self.cfg.deployment_candidates(model_idx) {
+            total += 1;
+            let dep = &self.cfg.deployments[index(idx)];
+            let eligible = if req.free_only {
+                llmux_types::free_only_eligible(
+                    dep.billing,
+                    dep.balance_consuming,
+                    req.owned_subscription,
+                )
+            } else {
+                dep.billing.eligible(false, req.owned_subscription)
+            };
+            let reason = if !eligible {
+                free_only_skip_key(dep)
+            } else if dep.fallback {
+                "fallback_leg"
+            } else if self.cfg.credential_disabled.contains(&dep.credential)
+                && !self.credential_admin_enabled(&dep.credential)
+            {
+                "credential_disabled"
+            } else if llmux_types::effective_expiry(dep)
+                .is_some_and(|end| SystemTime::now() >= end)
+            {
+                "expired"
+            } else if !self.free_account_qualifies(idx) {
+                "free_account_unqualified"
+            } else {
+                "not_offered"
+            };
+            *skip_reasons.entry(reason).or_insert(0) += 1;
+        }
+        Some(request_log::CandidateSelection {
+            total,
+            considered: 0,
+            max_attempts: self.cfg.routing.max_attempts,
+            free_only: req.free_only,
+            retry_after_ms: None,
+            skip_reasons,
+        })
+    }
+}
+
 impl Executor {
     pub(super) async fn route(
         &self,
@@ -503,8 +584,8 @@ impl Executor {
         }
         // Skipping a leg for billing is not dead evidence: only an
         // upstream's own model-not-found counts.
-        if !plan.billing_eligible(dep.billing) {
-            return Some(Prefiltered("free_only_billed"));
+        if !plan.billing_eligible(dep) {
+            return Some(Prefiltered(free_only_skip_key(dep)));
         }
         // An unconfirmed or refused account requirement is not an unknown
         // allowance: the account has no confirmed free offer at all, so the
@@ -1407,7 +1488,7 @@ impl Executor {
             .filter(|idx| !state.incompatible.contains(idx))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[*idx];
-                plan.billing_eligible(dep.billing)
+                plan.billing_eligible(dep)
                     && plan.fits(dep)
                     && self
                         .leg_expiry(dep)

@@ -574,7 +574,7 @@ impl ConfigInventory {
         now: SystemTime,
         owned_subscription: bool,
     ) -> bool {
-        dep.billing.eligible(true, owned_subscription)
+        llmux_types::free_only_eligible(dep.billing, dep.balance_consuming, owned_subscription)
             && !dep.fallback
             && dep.upstream_model.as_ref() != "*"
             && self
@@ -1025,7 +1025,11 @@ impl RuntimeConfig {
             self.deployment_candidates(index).any(|idx| {
                 let dep = &self.deployments[idx.0 as usize];
                 !dep.fallback
-                    && dep.billing.eligible(true, owned_subscription)
+                    && llmux_types::free_only_eligible(
+                        dep.billing,
+                        dep.balance_consuming,
+                        owned_subscription,
+                    )
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
