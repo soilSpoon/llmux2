@@ -447,15 +447,20 @@ fn a_sidecar_variant_file_adopts_a_new_free_xplabs_model() {
 #[test]
 fn a_sidecar_variant_without_zero_cost_evidence_never_registers() {
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("out.toml");
-    for evidence in [
+    for (index, evidence) in [
         json!({"combo":"deepseek-flash-latest","upstream_id":"deepseek-flash-latest:free",
                "cost_basis":"unknown","measured_at":"2026-12-17"}),
         json!({"combo":"deepseek-flash-latest","upstream_id":"deepseek-flash-latest:free",
                "cost_basis":"measured_zero"}),
         json!({"combo":"","upstream_id":"deepseek-flash-latest:free",
                "cost_basis":"measured_zero","measured_at":"2026-12-17"}),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each import refuses to overwrite an existing output file, so every
+        // probe writes its own fresh path.
+        let out = dir.path().join(format!("out-{index}.toml"));
         std::fs::write(
             dir.path().join("xplabs-free-variants.json"),
             json!([evidence]).to_string(),
