@@ -620,10 +620,7 @@ async fn a_keyed_orcarouter_leg_sends_the_bearer_and_the_catalog_alias() {
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let server = start_app(
-        &orca_config(
-            &catalog.url,
-            Some(&format!("{}/v1", upstream_server.url())),
-        ),
+        &orca_config(&catalog.url, Some(&format!("{}/v1", upstream_server.url()))),
         dir.path(),
     )
     .await;
