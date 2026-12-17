@@ -405,3 +405,120 @@ async fn a_nonobject_cache_price_block_never_registers() {
         );
     }
 }
+
+/// The live `GET https://api.orcarouter.ai/api/free-package/public` answer
+/// recorded on 2026-12-17, byte for byte. Its `data` is an object (not the
+/// OpenCode/Kilo list shape) and its models carry `free_alias`/`is_free_tier`.
+const ORCA_PUBLIC_PACKAGE: &str = include_str!("fixtures/orcarouter-free-package-public.json");
+
+fn orca_payload() -> Value {
+    serde_json::from_str(ORCA_PUBLIC_PACKAGE).unwrap()
+}
+
+fn orca_names(prefix: &str) -> [String; 2] {
+    [
+        format!("{prefix}-deepseek-deepseek-v4.1-flash-1214-free"),
+        format!("{prefix}-z-ai-glm-5.3-flash-free"),
+    ]
+}
+
+#[tokio::test]
+async fn orcarouter_public_package_registers_only_flagged_free_aliases() {
+    env();
+    let mut payload = orca_payload();
+    let models = payload["data"]["models"].as_array_mut().unwrap();
+    // Entries the payload does not carry today but the parser must still
+    // reject: the aggregator's own rotating alias, a non-free tier and an
+    // empty alias are never free legs.
+    models.push(json!({"free_alias": "orcarouter/free", "is_free_tier": true}));
+    models.push(json!({
+        "free_alias": "venice/metered-free-looking",
+        "is_free_tier": false
+    }));
+    models.push(json!({"free_alias": "", "is_free_tier": true}));
+    let catalog = catalog_server(payload).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_app(&config("orcarouter_free", &catalog.url), dir.path()).await;
+    let http = client();
+    let expected = orca_names("orcarouter");
+    let names = until_models(&http, &server.url(), |names| {
+        expected.iter().all(|name| names.iter().any(|n| n == name))
+    })
+    .await;
+    for name in &expected {
+        assert!(
+            names.iter().any(|n| n == name),
+            "is_free_tier alias {name} must register: {names:?}"
+        );
+    }
+    for rejected in [
+        "orcarouter-orcarouter-free",
+        "orcarouter-venice-metered-free-looking",
+    ] {
+        assert!(
+            !names.iter().any(|name| name == rejected),
+            "{rejected} must never enter free routing: {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_closed_orcarouter_package_drops_the_discovered_lanes() {
+    env();
+    let catalog = catalog_server(orca_payload()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_app(&config("orcarouter_free", &catalog.url), dir.path()).await;
+    let http = client();
+    let expected = orca_names("orcarouter");
+    let names = until_models(&http, &server.url(), |names| {
+        expected.iter().all(|name| names.iter().any(|n| n == name))
+    })
+    .await;
+    assert!(
+        expected.iter().all(|name| names.iter().any(|n| n == name)),
+        "the open package must discover: {names:?}"
+    );
+    // The package closes: a well-formed answer that no longer offers the
+    // lanes drops them, while the static config keeps serving.
+    let mut closed = orca_payload();
+    closed["data"]["active"] = json!(false);
+    catalog.set(closed);
+    let names = until_models(&http, &server.url(), |names| {
+        expected.iter().all(|name| !names.iter().any(|n| n == name))
+    })
+    .await;
+    for name in &expected {
+        assert!(
+            !names.iter().any(|n| n == name),
+            "a closed package must drop {name}: {names:?}"
+        );
+    }
+    assert!(
+        names.iter().any(|name| name == "anchor"),
+        "static config must survive discovery rebuilds: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_orcarouter_answer_keeps_the_last_known_good_set() {
+    env();
+    let catalog = catalog_server(orca_payload()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_app(&config("orcarouter_free", &catalog.url), dir.path()).await;
+    let http = client();
+    let expected = orca_names("orcarouter");
+    let names = until_models(&http, &server.url(), |names| {
+        expected.iter().all(|name| names.iter().any(|n| n == name))
+    })
+    .await;
+    assert!(expected.iter().all(|name| names.iter().any(|n| n == name)));
+    // `success: false` is a failed fetch, not an empty package: routing stays.
+    let mut failed = orca_payload();
+    failed["success"] = json!(false);
+    catalog.set(failed);
+    let before = model_names(&http, &server.url()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let after = model_names(&http, &server.url()).await;
+    assert_eq!(before, after, "a failed answer must never change routing");
+    assert!(expected.iter().all(|name| after.iter().any(|n| n == name)));
+}

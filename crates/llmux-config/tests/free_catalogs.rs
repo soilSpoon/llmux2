@@ -362,6 +362,34 @@ fn openrouter_is_rejected_through_case_trailing_dot_and_base_url() {
 }
 
 #[test]
+fn orcarouter_public_package_resolves_its_own_defaults() {
+    let config = RuntimeConfig::parse(&base_config(
+        r#"[[free_catalogs]]
+id = "orca"
+kind = "orcarouter_free"
+shared_quota = "opencode-free"
+"#,
+    ))
+    .unwrap();
+    let spec = config
+        .free_catalogs
+        .iter()
+        .find(|spec| spec.id.as_ref() == "orca")
+        .expect("free catalog spec");
+    assert_eq!(spec.kind.as_str(), "orcarouter_free");
+    assert_eq!(
+        spec.catalog_url.as_str(),
+        "https://api.orcarouter.ai/api/free-package/public"
+    );
+    assert_eq!(spec.prefix.as_ref(), "orcarouter");
+    assert_eq!(spec.provider.0.as_ref(), "openai_compat");
+    assert_eq!(
+        spec.base_url.as_deref(),
+        Some("https://api.orcarouter.ai/v1")
+    );
+}
+
+#[test]
 fn a_free_catalog_base_url_on_openrouter_is_rejected() {
     let dir = write_dir();
     let extra = r#"[[free_catalogs]]
