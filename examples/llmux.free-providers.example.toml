@@ -177,9 +177,9 @@ timeout_ms = 60000
 # conservative expiry and let the daily scan extend it while it remains listed.
 expires_at = 2026-12-19T00:00:00Z
 
-# packet.ai's conservative one-month launch window ended at 2026-12-16
-# 00:00 UTC. The three packet legs stay as expired audit inventory rather than
-# risking billed traffic after the free window.
+# Packet currently bills per token; its 50% launch discount is not a free quota.
+# Keep the three previously configured Packet lanes expired at 2026-12-16
+# 00:00 UTC rather than risking billed traffic.
 [[models]]
 name = "deepseek-v4.1-flash"
 capabilities = { stream = true, max_context = 200000 }
