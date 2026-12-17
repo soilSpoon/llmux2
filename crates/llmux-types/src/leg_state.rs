@@ -801,6 +801,7 @@ impl LegStateFile {
             if keep_existing_reason {
                 row.reason = existing.reason;
                 row.park_cause = existing.park_cause;
+                row.drift_cause = existing.drift_cause;
                 // The credential belongs to the reason kept: an auth park
                 // kept over a new park of another reason keeps its name,
                 // and a new auth park over an older park names the
@@ -1841,6 +1842,57 @@ observed_at = 2026-12-04T00:00:00Z
             "the free window is a fact about the leg"
         );
         assert_eq!(row.free_until_source.as_deref(), Some("expiration_date"));
+    }
+
+    #[test]
+    fn a_shorter_park_keeps_the_drift_cause() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let mut existing = LegRow::parked("drift-dep", ParkReason::CanonicalDrift, None, t0);
+        existing.reason = None;
+        existing.drift_cause = Some(ParkReason::CanonicalDrift);
+        let mut file = LegStateFile {
+            leg: vec![existing],
+            auth: Vec::new(),
+            ledger: Vec::new(),
+        };
+        let mut shorter = LegRow::parked(
+            "drift-dep",
+            ParkReason::Server5xx,
+            Some(t0 + Duration::from_secs(3_600)),
+            t0,
+        );
+        shorter.reason = None;
+        LegStateFile::merge_park(&mut file, shorter);
+        let row = file.leg("drift-dep").unwrap();
+        assert_eq!(row.park_reason(), Some(ParkReason::CanonicalDrift));
+        assert_eq!(row.drift_cause, Some(ParkReason::CanonicalDrift));
+        assert_eq!(row.parked_until, None);
+    }
+
+    #[test]
+    fn extend_park_keeps_the_drift_cause_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        LegStateFile::extend_park(
+            &path,
+            LegRow::parked("drift-dep", ParkReason::CanonicalDrift, None, t0),
+        )
+        .unwrap();
+        let mut shorter = LegRow::parked(
+            "drift-dep",
+            ParkReason::Server5xx,
+            Some(t0 + Duration::from_secs(3_600)),
+            t0,
+        );
+        shorter.reason = None;
+        LegStateFile::extend_park(&path, shorter).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("drift-dep").unwrap();
+        assert_eq!(row.park_reason(), Some(ParkReason::CanonicalDrift));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("drift_cause = \"canonical_drift\""), "{text}");
+        assert!(!text.contains("reason = \"server_5xx\""), "{text}");
     }
 
     #[test]
