@@ -425,6 +425,12 @@ pub struct RuntimeConfig {
     pub model_allowed_keys: HashMap<usize, Box<[Arc<str>]>>,
     pub models: Box<[CanonicalModel]>,
     pub deployments: Box<[Deployment]>,
+    /// Deployment ids the free-catalog overlay appended, in catalog order.
+    /// Their registered `upstream_model` is a catalog alias: the name the
+    /// upstream actually answers under is evidence only from the leg's own
+    /// successful answers, so the runtime learns and remembers it instead of
+    /// judging the first one as drift.
+    pub discovered_legs: Box<[Arc<str>]>,
     /// Exact-model candidates first, then these explicitly approved upgrade
     /// supply deployments, keyed by the requested canonical model index.
     pub model_upgrade_deployments: std::collections::HashMap<usize, Box<[DeploymentIdx]>>,
@@ -869,6 +875,14 @@ pub struct AutoClawPortalCredential {
 }
 
 impl RuntimeConfig {
+    /// Whether this deployment was appended by the free-catalog overlay
+    /// rather than written in the config. A discovered leg's upstream
+    /// identity is what its answers report, so the drift check learns it
+    /// first (see `llmux_core`'s observed-model pins).
+    pub fn is_discovered_leg(&self, id: &str) -> bool {
+        self.discovered_legs.iter().any(|leg| leg.as_ref() == id)
+    }
+
     /// Where the runtime leg state file lives: `server.leg_state_path`, else
     /// `llmux-leg-state.toml` next to the active config file, else that name
     /// in the working directory. One rule for the server, `/admin/reload`
@@ -1100,6 +1114,10 @@ impl RawConfig {
                 }
                 model_names.insert(name.clone());
                 deployment_ids.insert(name.clone());
+                // The leg's upstream id is the catalog alias, not the name
+                // its answers report: the runtime learns that from its first
+                // success (see `llmux_types::observed_models`).
+                self.discovered_legs.push(name.clone());
                 self.models.push(RawModel {
                     name: name.clone(),
                     exclude: None,
@@ -1194,6 +1212,11 @@ struct RawConfig {
     /// themselves at runtime, fed by the discovery cache.
     #[serde(default)]
     free_catalogs: Vec<RawFreeCatalog>,
+    /// Deployment ids the overlay below appended. Not config input:
+    /// `skip` keeps the written config's surface unchanged, so an author
+    /// cannot mark a hand-written leg as discovered.
+    #[serde(skip)]
+    discovered_legs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1824,6 +1847,7 @@ impl RawConfig {
             model_upgrades: raw_model_upgrades,
             budget_guards: raw_budget_guards,
             free_catalogs: raw_free_catalogs,
+            discovered_legs,
         } = self;
         let request_timeout = timeout(server.request_timeout_ms)?;
         if server.max_request_bytes == 0 {
@@ -2814,6 +2838,7 @@ impl RawConfig {
         let mut config = RuntimeConfig {
             budget_guards,
             free_catalogs,
+            discovered_legs: discovered_legs.into_iter().map(Arc::from).collect(),
             free_allowance_unknown: Box::new([]),
             shared_quotas,
             credit_pools,

@@ -853,11 +853,12 @@ const PARK_LOCK_RETRY: Duration = Duration::from_millis(20);
 
 /// Take the exclusive lock that serializes writers of the leg state file
 /// at `path`: `<path>.lock`, next to it, created when missing, held by the
-/// returned file for as long as it lives. The lock is polled without
-/// blocking; when another writer holds it for longer than
-/// [`PARK_LOCK_WAIT`] this returns [`std::io::ErrorKind::TimedOut`] and the
-/// file is left alone.
-fn park_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+/// returned file for as long as it lives. Other writers of the same file
+/// family (the observed-model file beside it) use the same call on their
+/// own path. The lock is polled without blocking; when another writer holds
+/// it for longer than [`PARK_LOCK_WAIT`] this returns
+/// [`std::io::ErrorKind::TimedOut`] and the file is left alone.
+pub(crate) fn park_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     park_lock_within(path, PARK_LOCK_WAIT)
 }
 
