@@ -9817,7 +9817,7 @@ async fn discovered_free_leg_from_state_file(
     }
     let cfg = executor.cfg.clone();
     let mut registry = ProviderRegistry::default();
-    let adapter_port: Arc<dyn llmux_types::ProviderAdapter> = Arc::clone(&adapter);
+    let adapter_port: Arc<dyn llmux_types::ProviderAdapter> = adapter.clone();
     registry.register(adapter_port);
     let credentials = test_credentials();
     let executor =
