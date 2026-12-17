@@ -219,6 +219,38 @@ WHEN an upstream answers with a `model` string that is not the approved eco
 name, or the request canonical is outside the eco allowlist
 THEN the response `model` is that upstream string unchanged.
 
+### Requirement: A discovered free leg is judged by the model it answers under
+
+A free deployment the catalog overlay registered SHALL carry the catalog's
+`free_alias` as its `upstream_model`, because that alias is what the upstream
+is asked for and no catalog publishes the name it answers under. For such a
+leg the drift rule SHALL judge what the leg's own successful answers report,
+not the alias: the first readable answer SHALL be remembered as the leg's
+identity, in the process and in a file beside the leg state file that older
+builds never read, and a later answer that does not name that model under the
+identity rules that compare a written leg's registered id SHALL park the leg
+with `canonical_drift` until an operator reviews it. A remembered name SHALL
+NOT be replaced by a later answer, so a changed name is judged rather than
+adopted, and a restart SHALL keep the remembered name. A leg written in the
+config, a billed or included leg, and a catch-all SHALL keep the existing
+rule: an answer that reports another model is explicit evidence that the
+alias now serves it. An absent, empty, or unparseable report SHALL judge
+nothing. The buyer's answer SHALL pass through unchanged in every case.
+
+#### Scenario: A discovered leg's first answer pins its name
+
+WHEN a leg the free-catalog overlay registered answers successfully with a
+model name that differs from the catalog alias
+THEN the leg stays active, the name is remembered beside the leg state file,
+and the leg state file gains no row.
+
+#### Scenario: A changed name parks a discovered leg
+
+WHEN a discovered leg whose remembered name is X answers with a model other
+than X
+THEN the leg is parked with `canonical_drift` until an operator reviews it,
+and the remembered name stays X.
+
 ### Requirement: Explicit same-line upgrade substitution
 
 The gateway MAY serve a lower-version canonical request from a higher-version

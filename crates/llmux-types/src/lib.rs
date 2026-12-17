@@ -11,6 +11,7 @@ pub use known_tiers::CatalogVerdict;
 pub mod leg_state;
 mod model;
 mod nous;
+pub mod observed_models;
 mod persist;
 pub mod provider;
 mod request;

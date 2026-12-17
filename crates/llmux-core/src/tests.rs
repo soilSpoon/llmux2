@@ -450,6 +450,7 @@ async fn fixture_full_billing_cooldown(
         .collect();
     let cfg = RuntimeConfig {
         free_catalogs: Box::new([]),
+        discovered_legs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
@@ -2590,6 +2591,7 @@ async fn fixture_shared_group_credit(
         .collect();
     let cfg = RuntimeConfig {
         free_catalogs: Box::new([]),
+        discovered_legs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
@@ -3496,6 +3498,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
     leg.shared_quota = Some("coding".into());
     let config = |pools: HashMap<Arc<str>, llmux_config::CreditPool>| RuntimeConfig {
         free_catalogs: Box::new([]),
+        discovered_legs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
@@ -7894,6 +7897,13 @@ async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Execut
     let cfg = executor.cfg.clone();
     let mut registry = ProviderRegistry::default();
     registry.register(adapter);
+    let credentials = test_credentials();
+    Executor::with_leg_state(cfg, &registry, &credentials, None, None, None)
+}
+
+/// The two credentials the fixtures declare, for a build outside
+/// `fixture_full`.
+fn test_credentials() -> HashMap<Arc<str>, Arc<dyn CredentialSource>> {
     let credential = || {
         Arc::new(Credential {
             refreshes: AtomicUsize::new(0),
@@ -7903,11 +7913,10 @@ async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Execut
             label: std::sync::OnceLock::new(),
         }) as Arc<dyn CredentialSource>
     };
-    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
+    HashMap::from([
         (Arc::from("first"), credential()),
         (Arc::from("second"), credential()),
-    ]);
-    Executor::with_leg_state(cfg, &registry, &credentials, None, None, None)
+    ])
 }
 
 #[tokio::test]
@@ -9749,7 +9758,15 @@ async fn free_leg_registered_as(
     .await;
     let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
     cfg.deployments[0].billing = Billing::Free;
-    cfg.deployments[0].quota = llmux_types::QuotaSpec {
+    cfg.deployments[0].quota = stated_free_allowance();
+    cfg.deployments[0].upstream_model = upstream.into();
+    (executor, adapter, server)
+}
+
+/// One day of a million free tokens: a stated allowance, so a request
+/// routes to the free leg and its quota does not skip it.
+fn stated_free_allowance() -> llmux_types::QuotaSpec {
+    llmux_types::QuotaSpec {
         fixed: vec![llmux_types::FixedWindowSpec {
             unit: llmux_types::FixedUnit::Tokens,
             max: 1_000_000,
@@ -9758,9 +9775,53 @@ async fn free_leg_registered_as(
             price: None,
         }],
         ..Default::default()
-    };
-    cfg.deployments[0].upstream_model = upstream.into();
+    }
+}
+
+/// The same free leg, registered the way the free-catalog overlay does: the
+/// `upstream` is the catalog's `free_alias`, and the leg is marked discovered
+/// so the drift check learns the name its own answers report instead of
+/// judging the alias.
+async fn free_leg_discovered_as(
+    canonical: &str,
+    upstream: &str,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, server) = free_leg_registered_as(canonical, upstream).await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.discovered_legs = Box::new([Arc::from("dep0")]);
     (executor, adapter, server)
+}
+
+/// The same discovered free leg as `free_leg_discovered_as`, built from a
+/// leg state path the way the server starts, and handing back the adapter
+/// so an answer can be set: `dep0` alone serves the canonical `model`.
+async fn discovered_free_leg_from_state_file(
+    path: std::path::PathBuf,
+    upstream: &str,
+) -> (Executor, Arc<Adapter>) {
+    let (mut executor, adapter, _credential, _server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.server.leg_state_path = Some(path);
+        cfg.deployments[0].billing = Billing::Free;
+        cfg.deployments[0].quota = stated_free_allowance();
+        cfg.deployments[0].upstream_model = upstream.into();
+        cfg.discovered_legs = Box::new([Arc::from("dep0")]);
+    }
+    let cfg = executor.cfg.clone();
+    let mut registry = ProviderRegistry::default();
+    registry.register(Arc::clone(&adapter));
+    let credentials = test_credentials();
+    let executor =
+        Executor::with_leg_state(cfg, &registry, &credentials, None, None, None).unwrap();
+    (executor, adapter)
 }
 
 /// One successful answer that reports `reported` for the free leg registered
@@ -9881,6 +9942,166 @@ async fn another_canonical_version_still_parks_the_free_leg() {
     assert_eq!(
         row.park_reason(),
         Some(llmux_types::ParkReason::CanonicalDrift)
+    );
+}
+
+// --- A discovered free leg names itself -----------------------------------
+//
+// The free-catalog overlay registers a leg under the catalog's `free_alias`
+// and cannot know the name the upstream answers under: no catalog publishes
+// it. The leg's own first successful answer is that evidence, so it pins the
+// name and only a later change is the drift. A written leg is judged by the
+// id its config names, exactly as before.
+
+/// The observed-model file beside a leg state path.
+fn observed_models_file(leg_state: &std::path::Path) -> std::path::PathBuf {
+    llmux_types::observed_models::path_for(leg_state)
+}
+
+/// The name the observed-model file beside `leg_state` remembers for `id`.
+fn remembered_model(leg_state: &std::path::Path, id: &str) -> Option<String> {
+    llmux_types::observed_models::read(&observed_models_file(leg_state))
+        .get(id)
+        .cloned()
+}
+
+/// A leg the overlay discovered answers under the aggregator's own name,
+/// not the catalog alias: that first answer pins the name, the leg stays
+/// active, and no leg row is written (an `active` row in the leg state file
+/// would clear a park a reviewer has not released).
+#[tokio::test]
+async fn a_discovered_free_leg_pins_the_model_its_first_answer_reports() {
+    let (mut executor, adapter, _server) = free_leg_discovered_as(
+        "deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214-free",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() =
+        Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap_or_default();
+    assert!(
+        file.leg.is_empty(),
+        "a pin is not a park: the leg state file gains no row"
+    );
+    assert_eq!(
+        remembered_model(&path, "dep0").as_deref(),
+        Some("deepseek-v4-1-flash-261214"),
+        "the name the leg answered under is remembered beside the state file"
+    );
+}
+
+/// The pin is the baseline, not a pass: a later answer that names another
+/// model parks the leg until an operator reviews it.
+#[tokio::test]
+async fn a_discovered_free_leg_parks_when_a_later_answer_names_another_model() {
+    let (mut executor, adapter, _server) = free_leg_discovered_as(
+        "deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214-free",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() =
+        Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("glm-4.6"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the changed name");
+    assert_eq!(
+        row.park_reason(),
+        Some(llmux_types::ParkReason::CanonicalDrift)
+    );
+    assert_eq!(
+        remembered_model(&path, "dep0").as_deref(),
+        Some("deepseek-v4-1-flash-261214"),
+        "a changed name is judged, never re-pinned"
+    );
+}
+
+/// The pin outlives the process: a build that reads the state file also
+/// reads the remembered name, so the first answer after a restart is judged
+/// against what the last process learned instead of being pinned again.
+#[tokio::test]
+async fn a_remembered_name_keeps_a_discovered_leg_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    llmux_types::observed_models::remember(
+        &observed_models_file(&path),
+        "dep0",
+        "deepseek-v4-1-flash-261214",
+    )
+    .unwrap();
+    let (mut executor, adapter) = discovered_free_leg_from_state_file(
+        path.clone(),
+        "deepseek/deepseek-v4.1-flash-1214-free",
+    )
+    .await;
+    *adapter.complete_body.lock().unwrap() =
+        Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
+    executor.execute(request()).await.unwrap();
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "the remembered name is the leg's identity, so the same name keeps it"
+    );
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("glm-4.6"));
+    executor.execute(request()).await.unwrap();
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a name that differs from the remembered one is the drift"
+    );
+}
+
+/// A leg written in the config keeps its judgement: the alias-vs-answer rule
+/// does not learn anything on its behalf, so the name a discovered leg would
+/// pin still parks a written one.
+#[tokio::test]
+async fn a_written_free_leg_is_judged_by_the_model_it_is_registered_as() {
+    let (mut executor, adapter, _server) = free_leg_registered_as(
+        "deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214-free",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() =
+        Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert_eq!(
+        file.leg("dep0").and_then(|row| row.park_reason()),
+        Some(llmux_types::ParkReason::CanonicalDrift)
+    );
+    assert!(
+        remembered_model(&path, "dep0").is_none(),
+        "a written leg pins nothing"
     );
 }
 

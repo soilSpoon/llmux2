@@ -729,6 +729,31 @@ WHEN a poll reads an `[[auth]]` row and the operator re-enables the
 credential, whose clear commits, before the poll applies its read
 THEN the leg stays open, and the poll does not put the park back.
 
+### Requirement: Discovered-leg names are remembered beside the leg state file
+
+The gateway SHALL remember the model name each discovered free leg's answers
+report in a file beside the leg state file: `leg-state.toml` SHALL become
+`leg-state.observed-models.toml`. The file SHALL be kept apart from the leg
+state file, because a `[[leg]]` row with `state = "active"` means "no park" to
+every reader. Writers SHALL use the leg state writers' lock convention
+(`<path>.lock`, bounded wait) and an atomic replace. A missing file SHALL
+remember nothing. A file that does not parse SHALL remember nothing, SHALL be
+reported on stderr, and SHALL never be replaced. An operator reviewing a
+`canonical_drift` park of a discovered leg releases it by removing that leg's
+row from the leg state file and that leg's entry from the observed-model file,
+so the next successful answer pins the name now served.
+
+#### Scenario: A restart keeps the remembered name
+
+WHEN the gateway starts with an observed-model file that names a leg's model
+THEN the leg's first answer after the restart is judged against that name
+instead of being pinned again.
+
+#### Scenario: A discovered leg's name is not written into the leg state file
+
+WHEN a discovered leg's first successful answer pins its name
+THEN the leg state file gains no `[[leg]]` row for that leg.
+
 #### Scenario: A poll that cannot confirm the file applies nothing
 
 WHEN an outside writer holds the state file lock beyond the apply's bounded wait

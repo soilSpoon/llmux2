@@ -450,6 +450,12 @@ pub struct Executor {
     /// balance): the resolved leg state file, or `None` when the build was
     /// given the state directly and names no path, so nothing is written.
     leg_state_path: Option<std::path::PathBuf>,
+    /// The model name each discovered leg's own answers stand for, keyed by
+    /// deployment id: pinned from the leg's first readable successful answer
+    /// and read back from the file beside the leg state file at build. A
+    /// written leg is not here; its registered `upstream_model` is its
+    /// identity.
+    observed_models: Mutex<HashMap<Arc<str>, Arc<str>>>,
     /// Free-limit ledgers (G6), one per `[[ledger]]` row of the state file,
     /// in file order. A deployment is covered by the row whose `id` is its
     /// own id, else its `shared_quota` family, else its credential.
@@ -540,6 +546,24 @@ fn auth_write_pending(path: &std::path::Path, key: &str) -> bool {
 fn auth_clear_pending(path: &std::path::Path, credential: &str) -> bool {
     let key = auth_pending_key("", Some(credential));
     park_lanes().lane(path).auth_clear_pending(&key)
+}
+
+/// The model names discovered legs answered under, read from the file beside
+/// the leg state file at `leg_state` (see `llmux_types::observed_models`).
+/// No path is no memory on disk; the names are then pinned per process.
+fn observed_models_from(
+    leg_state: Option<&std::path::Path>,
+) -> Mutex<HashMap<Arc<str>, Arc<str>>> {
+    let remembered = leg_state.map(|path| {
+        llmux_types::observed_models::read(&llmux_types::observed_models::path_for(path))
+    });
+    Mutex::new(
+        remembered
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, model)| (Arc::from(id.as_str()), Arc::from(model.as_str())))
+            .collect(),
+    )
 }
 
 /// A queued park row with the number of writes it has lost. A row gets
@@ -1654,6 +1678,7 @@ impl Executor {
             .pool_idle_timeout(Duration::from_secs(30))
             .retry_canceled_requests(false);
         let leg_state_path = cfg.server.leg_state_path.clone();
+        let observed_models = observed_models_from(leg_state_path.as_deref());
         // Read before `cfg` moves into the struct.
         let ledger_recheck = cfg.server.ledger_recheck;
         Ok(Self {
@@ -1669,6 +1694,7 @@ impl Executor {
             request_log: request_log.map(Arc::new),
             leg_state_file: Arc::new(ArcSwap::from_pointee(leg_state_file)),
             leg_state_path,
+            observed_models,
             ledgers,
             ledger_index: ledger_of,
             ledger_recheck,
@@ -1684,8 +1710,10 @@ impl Executor {
 
     /// The resolved leg state file the gateway writes runtime park rows to.
     /// The server sets it because it owns the default (next to the config
-    /// file); `None` writes nothing.
+    /// file); `None` writes nothing. The names discovered legs answered
+    /// under are remembered beside it, so setting the path re-reads them.
     pub fn set_leg_state_path(&mut self, path: std::path::PathBuf) {
+        self.observed_models = observed_models_from(Some(&path));
         self.leg_state_path = Some(path);
     }
 
@@ -1789,7 +1817,18 @@ impl Executor {
         let Some(reported) = reported else {
             return;
         };
-        if names_registered_model(dep.upstream_model.as_ref(), reported) {
+        // A discovered leg is registered under a catalog alias, and no
+        // catalog publishes the name the upstream answers under: its own
+        // first success is that evidence. The name is remembered (on disk
+        // too) and every later answer is judged against it, so the first
+        // success cannot park the leg while a name that changes later still
+        // does. A written leg keeps the id in its config as its identity.
+        let discovered = self
+            .cfg
+            .is_discovered_leg(dep.id.as_ref())
+            .then(|| self.pin_observed_model(dep.id.as_ref(), reported));
+        let registered = discovered.as_deref().unwrap_or(dep.upstream_model.as_ref());
+        if names_registered_model(registered, reported) {
             return;
         }
         self.record_operator_park(
@@ -1797,6 +1836,50 @@ impl Executor {
             dep.upstream_model.as_ref(),
             ParkReason::CanonicalDrift,
         );
+    }
+
+    /// The name a discovered leg's answers stand for: the remembered one
+    /// when the leg was seen before, else the name this answer reports,
+    /// remembered now. The file beside the leg state file is the memory that
+    /// outlives the process; one bounded read-and-write per leg, once, on
+    /// its first readable answer. A file that cannot be written falls back
+    /// to the process's own memory and says so, never parking the leg for
+    /// it: the next run pins again.
+    fn pin_observed_model(&self, id: &str, reported: &str) -> Arc<str> {
+        {
+            let pins = self
+                .observed_models
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(pin) = pins.get(id) {
+                return Arc::clone(pin);
+            }
+        }
+        let model = match self
+            .leg_state_path
+            .as_deref()
+            .map(llmux_types::observed_models::path_for)
+        {
+            Some(path) => match llmux_types::observed_models::remember(&path, id, reported) {
+                Ok(model) => model,
+                Err(err) => {
+                    eprintln!(
+                        "llmux: could not remember the model {id} answered under in {} ({err})",
+                        path.display()
+                    );
+                    reported.to_owned()
+                }
+            },
+            None => reported.to_owned(),
+        };
+        let mut pins = self
+            .observed_models
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        Arc::clone(
+            pins.entry(Arc::from(id))
+                .or_insert_with(|| Arc::from(model.as_str())),
+        )
     }
 
     /// The writer for a spent balance, owned by a stream that outlives the
