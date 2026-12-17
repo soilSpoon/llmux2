@@ -9820,8 +9820,8 @@ async fn discovered_free_leg_from_state_file(
     let adapter_port: Arc<dyn llmux_types::ProviderAdapter> = adapter.clone();
     registry.register(adapter_port);
     let credentials = test_credentials();
-    let executor = Executor::with_leg_state(cfg, &registry, &credentials, None, None, None)
-        .unwrap();
+    let executor =
+        Executor::with_leg_state(cfg, &registry, &credentials, None, None, None).unwrap();
     (executor, adapter, server)
 }
 
