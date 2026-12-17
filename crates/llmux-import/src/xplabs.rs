@@ -1,6 +1,13 @@
-use crate::{array, morph, string, upstream::ProviderIdentity, Connection};
+use crate::{
+    array,
+    discovery::{ProbeVerdict, ScanRow},
+    morph, string,
+    upstream::ProviderIdentity,
+    Connection,
+};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::SystemTime;
 
 pub(super) const BASE_URL: &str = "https://api.experientiallabs.ai/v1";
 const PREFIX: &str = "experlabs";
@@ -64,6 +71,66 @@ pub(super) fn sidecar_variants(output: &Path) -> Result<Vec<(String, String)>, S
         out.push((combo.to_owned(), model.to_owned()));
     }
     Ok(out)
+}
+
+/// A row this run's probe proved costs nothing, as the `(combo, upstream id)`
+/// a sidecar entry carries: only a `:free` variant the reviewed table does
+/// not already name, and only on a `usage.cost == 0` answer. A positive cost,
+/// a quota answer, an unavailable model or an unprobed row contributes
+/// nothing, so a fresh scan can never widen the free set by guessing.
+fn probed_variant(row: &ScanRow) -> Option<(String, String)> {
+    if row.listed || row.verdict != Some(ProbeVerdict::Free) {
+        return None;
+    }
+    let combo = row.id.strip_suffix(":free")?;
+    if combo.is_empty() || FREE.iter().any(|(known, _)| *known == combo) {
+        return None;
+    }
+    Some((combo.to_owned(), row.id.clone()))
+}
+
+/// Writes the sidecar beside the emitted config from this scan's own probes,
+/// so a newly published free variant needs no hand-written evidence. The
+/// file is rebuilt from this run: an entry this run did not prove free
+/// disappears, and a run whose catalog could not be read never reaches here.
+/// Returns the number of entries written.
+pub(super) fn write_free_variant_evidence(
+    path: &Path,
+    rows: &[ScanRow],
+    measured_at: SystemTime,
+) -> Result<usize, String> {
+    let stamp = crate::verify_free::rfc3339(measured_at);
+    let mut entries: Vec<Value> = Vec::new();
+    for row in rows {
+        let Some((combo, id)) = probed_variant(row) else {
+            continue;
+        };
+        if entries
+            .iter()
+            .any(|entry| entry["combo"] == combo || entry["upstream_id"] == id)
+        {
+            continue;
+        }
+        // `probe` keeps the raw answer beside the verdict for audit; the
+        // reader ignores keys it does not check.
+        entries.push(json!({
+            "combo": combo,
+            "upstream_id": id,
+            "cost_basis": "measured_zero",
+            "measured_at": stamp,
+            "probe": row.evidence,
+        }));
+    }
+    let mut text = serde_json::to_string_pretty(&entries)
+        .map_err(|_| "could not encode the XPLabs free-variant evidence".to_owned())?;
+    text.push('\n');
+    std::fs::write(path, text).map_err(|_| {
+        format!(
+            "could not write the XPLabs free-variant evidence to {}",
+            path.display()
+        )
+    })?;
+    Ok(entries.len())
 }
 
 /// The reviewed model for `combo`, then any sidecar variant.

@@ -31,6 +31,19 @@ pub fn xplabs_free_ids() -> impl Iterator<Item = &'static str> {
     xplabs::FREE.iter().map(|(_, id)| *id)
 }
 
+/// Records the zero-cost evidence a `--scan-free experlabs` probe produced:
+/// one sidecar entry per `:free` variant this run measured at
+/// `usage.cost == 0`, so a newly published free model needs no hand-written
+/// file and no Rust edit. The file is rebuilt from this run, and anything
+/// the probe did not prove free contributes nothing.
+pub fn write_xplabs_free_variant_evidence(
+    path: &std::path::Path,
+    rows: &[discovery::ScanRow],
+    measured_at: std::time::SystemTime,
+) -> Result<usize, String> {
+    xplabs::write_free_variant_evidence(path, rows, measured_at)
+}
+
 use llmux_config::{model_identity_conflict, snapshot_retarget};
 
 /// Removes every leg whose upstream is not the model it is filed under, and

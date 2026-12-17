@@ -40,6 +40,7 @@ fn run() -> Result<(), String> {
     let mut scan_min_interval: Option<u64> = None;
     let mut scan_last_read: Option<PathBuf> = None;
     let mut scan_outcome_file = None;
+    let mut scan_evidence_file = None;
     let mut verify_free = None;
     let mut verify_free_request_log = None;
     let mut verify_free_probe_budget: Option<u32> = None;
@@ -147,10 +148,11 @@ fn run() -> Result<(), String> {
             Some("--scan-config") => &mut scan_config,
             Some("--scan-last-read") => &mut scan_last_read,
             Some("--scan-outcome-file") => &mut scan_outcome_file,
+            Some("--scan-evidence-file") => &mut scan_evidence_file,
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import [--input export.json (otherwise set LLMUX_IMPORT_SNAPSHOT)] --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--retire-omniroute-fallback] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
+                "usage: llmux-import [--input export.json (otherwise set LLMUX_IMPORT_SNAPSHOT)] --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--retire-omniroute-fallback] [--exclude-models PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] [--scan-evidence-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N]"
                     .into(),
             ),
         };
@@ -178,6 +180,7 @@ fn run() -> Result<(), String> {
                         last_read: path,
                     }),
                 outcome_file: scan_outcome_file,
+                evidence_file: scan_evidence_file,
             },
         );
     }
@@ -270,6 +273,10 @@ struct ScanFreeOptions {
     metadata_only: bool,
     interval: Option<ScanInterval>,
     outcome_file: Option<PathBuf>,
+    /// Where a probing Experlabs scan records the zero-cost evidence it
+    /// measured, so a newly published `:free` variant needs no hand-written
+    /// sidecar.
+    evidence_file: Option<PathBuf>,
 }
 
 /// The one machine-readable result a scheduled scan leaves for its caller.
@@ -298,6 +305,21 @@ fn scan_free_candidates(
             provider.display()
         ));
     }
+    // Only the probing Experlabs scan measures `usage.cost`: a metadata
+    // read measures nothing, and no other provider's catalog is XPLabs.
+    if options.evidence_file.is_some() {
+        if provider != std::path::Path::new("experlabs") {
+            return Err(format!(
+                "--scan-evidence-file is only valid with --scan-free experlabs, not {}",
+                provider.display()
+            ));
+        }
+        if options.metadata_only {
+            return Err(
+                "--scan-evidence-file needs the probing scan, not --scan-metadata-only".into(),
+            );
+        }
+    }
     let ScanFreeOptions {
         page_url,
         probe_base,
@@ -309,6 +331,7 @@ fn scan_free_candidates(
         metadata_only,
         interval,
         outcome_file,
+        evidence_file,
     } = options;
     let credential = credential
         .as_deref()
@@ -556,6 +579,13 @@ fn scan_free_candidates(
             "--scan-free {provider} needs --scan-key-file or a configured api_key credential: its catalog is not public"
         ));
     }
+    // Without a key no candidate is probed, and an empty evidence file would
+    // quietly withdraw the free set: fail instead of writing unproven rows.
+    if evidence_file.is_some() && key.is_none() {
+        return Err(
+            "--scan-evidence-file needs --scan-key-file: no probe, no zero-cost evidence".into(),
+        );
+    }
     // The leg state file when it was read and parsed; kept so the unmatched
     // park rows can be named after the scan.
     let mut leg_state: Option<llmux_types::LegStateFile> = None;
@@ -711,6 +741,19 @@ fn scan_free_candidates(
         println!(
             "candidate {}\tlisted={}\tverdict={}{park}\tfree_until={}{rate}\tevidence={}",
             row.id, row.listed, verdict, free_until, row.evidence
+        );
+    }
+    // A probing scan writes its own admission evidence here: only a
+    // `usage.cost == 0` answer becomes a sidecar entry, so a newly published
+    // `:free` variant is adopted without a hand-written file. The write
+    // happens before the completion outcome: a failure fails this run.
+    if let Some(path) = evidence_file.as_deref() {
+        let written =
+            llmux_import::write_xplabs_free_variant_evidence(path, &rows, SystemTime::now())
+                .map_err(|e| format!("--scan-evidence-file: {e}"))?;
+        eprintln!(
+            "scan evidence: wrote {written} measured-zero XPLabs free variant(s) to {}",
+            path.display()
         );
     }
     // Close the loop: with the gateway's config and the effective leg state

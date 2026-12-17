@@ -1285,6 +1285,21 @@ A quota or rate-limit class answer — status 429 or a quota/rate-limit
 code in any error field — SHALL be `unknown` (a parked leg), never
 `billed` or `unavailable`, so temporary caps never remove a model.
 
+`--scan-evidence-file PATH` SHALL be valid only with the probing Experiential
+scan: the flag SHALL be rejected with any other provider, with
+`--scan-metadata-only`, and without a key, because none of those measures a
+candidate's cost. After the probes and before the completion outcome, the
+scan SHALL write `PATH` from this run's answers only: one entry per `:free`
+candidate the probe measured at `usage.cost` zero or less, naming the combo
+(the upstream id without its `:free` suffix), the upstream id, `cost_basis`
+`measured_zero`, this run's `measured_at` and the raw probe answer. A
+positive, quota, unavailable or unprobed answer SHALL produce no entry, and
+neither SHALL an id or combo the reviewed table already carries. The file
+SHALL be rebuilt from this run, so an entry this run did not prove free
+disappears; a run that fails its provider read SHALL leave the file
+untouched, and a write failure SHALL fail the run before `completed` is
+published. The file SHALL NOT carry a credential or any synthetic key value.
+
 `--scan-metadata-only` is valid only with `--scan-free experlabs`. In
 that mode the scan SHALL NOT read the promotion-marker page and SHALL
 NOT make a probe or chat-completion call. It SHALL read the authenticated

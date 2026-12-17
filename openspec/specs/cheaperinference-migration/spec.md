@@ -342,6 +342,33 @@ be inferred here.
 - **WHEN** the sidecar is not a JSON array
 - **THEN** the import fails and no configuration is written
 
+### Requirement: Probe scans record their own zero-cost evidence
+
+The evidence above SHALL be producible by the system itself, without a
+hand-written file: `llmux-import --scan-free experlabs --scan-key-file PATH`
+with `--scan-evidence-file PATH` SHALL write the sidecar from this run's own
+one-token probes. Each entry SHALL name the combo (the probed upstream id
+without its `:free` suffix), that upstream id, `cost_basis` `measured_zero`,
+this run's `measured_at` and the raw probe answer. A candidate answered with
+a positive cost, a quota answer, an unavailable model or no probe at all
+SHALL NOT become an entry, and neither SHALL an id or combo the reviewed
+table already carries. The file SHALL be rebuilt from this run, so a variant
+this run no longer proved free disappears; a scan that could not read its
+catalog SHALL leave the file untouched. `--scan-evidence-file` SHALL be
+rejected with any provider other than `experlabs`, with
+`--scan-metadata-only`, and without a key: unproven rows SHALL never be
+written as evidence.
+
+#### Scenario: Probe measured zero cost
+- **WHEN** the scan probes a newly published `:free` variant and the answer
+  carries `usage.cost == 0`
+- **THEN** the sidecar names that variant and the import places its leg first
+
+#### Scenario: Probe measured a positive cost
+- **WHEN** the probe answer carries a positive `usage.cost`
+- **THEN** the sidecar carries no entry for that variant and the import never
+  registers it as free
+
 ### Requirement: Reviewed secondary routes
 With `--openrouter-replacements`, for the existing source combo `gpt-6-luna`, the importer SHALL append the
 ordered upstream IDs `gpt-6-luna`, `openai/gpt-6-luna`, and
