@@ -6361,7 +6361,7 @@ billing = "free"
         assert!(glm.balance_consuming);
         assert!(
             !glm.billing.spends_money(),
-            "a marker only: still free to routing"
+            "still free in its billing class: the marker is read by the gate"
         );
         let deepseek = inventory
             .models
@@ -6450,6 +6450,60 @@ billing = "free"
         let advertised = inventory.advertised_without_free_leg();
         let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(names, ["no-allowance"]);
+    }
+
+    /// K: a `free` marker on a leg whose provider meter draws a prepaid
+    /// balance is money, so a free-only key has no structural free leg for
+    /// it — the server's 404 gate and the doctor's advertisement both read
+    /// this. An unmarked free leg keeps the name offered.
+    #[test]
+    fn balance_gate_a_metered_free_leg_is_no_structural_free_leg() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["metered", "plain"]
+free_only = true
+
+[[models]]
+name = "metered"
+[[models.deployments]]
+id = "metered-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "metered-upstream"
+billing = "free"
+balance_consuming = true
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "plain"
+[[models.deployments]]
+id = "plain-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "plain-upstream"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let now = SystemTime::now();
+        let qualifiable = |_: llmux_types::DeploymentIdx| true;
+        assert!(
+            !inventory.has_offered_leg_with_account("metered", now, |_| true, false, qualifiable),
+            "a leg that spends a prepaid balance is no structural free leg"
+        );
+        assert!(
+            inventory.has_offered_leg_with_account("plain", now, |_| true, false, qualifiable),
+            "an unmarked free leg stays free supply"
+        );
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(names, ["metered"]);
     }
 
     /// A leg the provider table knows no class for is never a disagreement:
