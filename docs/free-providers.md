@@ -988,16 +988,19 @@ PASS free-cohere-eval: 1 model, 1 deployment(s), openai_compat
 Validated 7 documentation snippets with RuntimeConfig::load (placeholder env secrets; no upstream calls).
 ```
 
-The current temporary-offer example (36 scan deployments plus three Morph Ultra
-allowance legs) is covered by the
+The current temporary-offer example is covered by the
 `shipped_examples_keep_the_free_offers_out_of_the_quickstart` parser test. It
-loads the TOML with placeholder environment values and checks the static
-inventory, `billing = "free"`, quota bindings, OpenCode and Kilo catalog sources,
-Packet expiry, and the shared NIM quota and RPM. It leaves OpenCode and Kilo
-runtime inventories unpinned. At a fixed `2026-12-17T12:00:00Z` cutoff, it also
-requires Qwen4 and Mistral Large 4 entries to be present and expired and GLM
-5.3 Flash to remain active; these are dated eligibility guards, not a frozen
-NIM model inventory.
+loads the TOML with placeholder environment values and checks structure and
+generic rules only: every free deployment states `billing = "free"` and a
+defined shared quota, plus the OpenCode and Kilo catalog sources and the
+configured quota guards. It does not pin deployment IDs, expiry dates, or exact
+route counts, so a rotated temporary offer or a changed dated inventory does not
+flip the permanent check. Alias resolution and multiple legs are covered by a
+fixed synthetic-input test instead.
+
+The 2026-12-17 status above (which NIM lanes were active, expired, or absent,
+including Qwen4 and Mistral Large 4) is a dated audit record, not an automated
+guarantee. No permanent test asserts that dated NIM inventory.
 Fixed catalog fixtures test explicit free signals and reject priced, unmarked,
 malformed, or expired entries. No live upstream calls are made.
 
