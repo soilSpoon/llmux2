@@ -2907,6 +2907,7 @@ impl Executor {
             }
         };
 
+        let response = restore_response_model(req, response);
         let response = match response {
             GatewayResponse::Complete { .. } if !req.stream => {
                 if let GatewayResponse::Complete { headers, body, .. } = &response {
@@ -3872,6 +3873,77 @@ fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
                     .is_ok_and(|left| left <= DRAIN_BEFORE_EXPIRY)
         }
         None => false,
+    }
+}
+
+/// The `model` field an event reports, and the slot that holds it. An
+/// upstream chat event carries `model` at the root; an event translated for
+/// `/v1/messages` nests it under `message`, and one translated for
+/// `/v1/responses` nests it under `response`. Only a string value counts, so
+/// a content object that happens to have a `model` key is never treated as
+/// the served name.
+fn event_model_slot(value: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
+    if value.get("model").is_some_and(serde_json::Value::is_string) {
+        return value.get_mut("model");
+    }
+    for parent in ["message", "response"] {
+        let nested = value
+            .get(parent)
+            .and_then(|body| body.get("model"))
+            .is_some_and(serde_json::Value::is_string);
+        if nested {
+            return value.get_mut(parent).and_then(|body| body.get_mut("model"));
+        }
+    }
+    None
+}
+
+/// Restores the response `model` to the requested SKU when the eco leg
+/// answered with its own name (see `llmux_config::restored_response_model`).
+/// Complete bodies and stream events are both rewritten, including the
+/// envelopes `/v1/messages` and `/v1/responses` streams translate the
+/// upstream chat event into; any other upstream answer is left untouched.
+fn restore_response_model(req: &GatewayRequest, response: GatewayResponse) -> GatewayResponse {
+    let request_model = req.model.to_string();
+    let restore = move |data: &str| -> Option<String> {
+        let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
+        let served = event_model_slot(&mut value)?.as_str()?.to_string();
+        let restored = llmux_config::restored_response_model(&request_model, &served)?;
+        let slot = event_model_slot(&mut value)?;
+        *slot = serde_json::Value::String(restored.into());
+        Some(value.to_string())
+    };
+    match response {
+        GatewayResponse::Complete {
+            status,
+            headers,
+            body,
+        } => {
+            let rewritten = std::str::from_utf8(&body).ok().and_then(&restore);
+            match rewritten {
+                Some(body) => GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body: Bytes::from(body),
+                },
+                None => GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body,
+                },
+            }
+        }
+        GatewayResponse::Stream(events) => GatewayResponse::Stream(Box::pin(events.map(
+            move |event: Result<SseEvent, UpstreamError>| {
+                event.map(|event| match restore(&event.data) {
+                    Some(data) => SseEvent {
+                        event: event.event,
+                        data,
+                    },
+                    None => event,
+                })
+            },
+        ))),
     }
 }
 

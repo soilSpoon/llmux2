@@ -179,6 +179,46 @@ upgrade supply deployment is ineligible
 THEN the gateway returns the exhausted error and does not route the request to
 a different canonical model.
 
+### Requirement: Response model reports the requested SKU
+
+The gateway SHALL report the requested canonical name as the response `model`
+when an approved eco deployment answers with `deepseek-v4.1-flash-eco` for a
+request whose canonical name is one of the four allowlisted SKUs. The restore
+SHALL cover complete responses and every stream event that carries the model:
+the root `model` of an OpenAI Chat body or chunk, the `message.model` of an
+`/v1/messages` `message_start` event, and the `response.model` of the
+`/v1/responses` `response.created`, `response.in_progress`, and
+`response.completed` events. It SHALL apply only to the exact approved
+(request, served) pairs. Any other upstream `model` string — a non-eco
+upstream name, or a request canonical outside the allowlist — SHALL pass
+through unchanged so a mis-served response stays visible. The restore SHALL
+NOT change the request, routing, billing, or the model identities recorded
+for the call.
+
+#### Scenario: Complete body reports the requested SKU
+
+WHEN a request for `deepseek-v4.1-flash` is answered by a deployment whose
+upstream ID is `deepseek-v4.1-flash-eco`
+THEN the complete response body's `model` is `deepseek-v4.1-flash`.
+
+#### Scenario: Chat stream reports the requested SKU per chunk
+
+WHEN the same request streams from the eco deployment
+THEN every OpenAI Chat chunk that carries `model` names
+`deepseek-v4.1-flash`.
+
+#### Scenario: Translated stream envelopes report the requested SKU
+
+WHEN the same request streams through `/v1/messages` or `/v1/responses`
+THEN `message_start.message.model` and each `response.*` event's
+`response.model` name `deepseek-v4.1-flash`.
+
+#### Scenario: Unapproved served name passes through
+
+WHEN an upstream answers with a `model` string that is not the approved eco
+name, or the request canonical is outside the eco allowlist
+THEN the response `model` is that upstream string unchanged.
+
 ### Requirement: Explicit same-line upgrade substitution
 
 The gateway MAY serve a lower-version canonical request from a higher-version

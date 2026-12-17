@@ -7,8 +7,8 @@ use model_identity::{eco_upstream_identity_exception, is_eco_upstream_model};
 
 pub use model_identity::{
     approved_upgrade_shape_exception, exact_first_upgrade_shape_exception,
-    known_variant_upstream_mismatch, model_identity_conflict, snapshot_retarget,
-    upgrade_substitution_conflict, variant_substitution_pair, IdentityConflict,
+    known_variant_upstream_mismatch, model_identity_conflict, restored_response_model,
+    snapshot_retarget, upgrade_substitution_conflict, variant_substitution_pair, IdentityConflict,
     UpgradeSubstitutionConflict, ECO_UPSTREAM_IDENTITY_EXCEPTIONS, ECO_UPSTREAM_MODEL,
     SERVING_VARIANTS, SKU_TOKENS,
 };
