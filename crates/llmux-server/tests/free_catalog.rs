@@ -560,8 +560,13 @@ async fn an_unreadable_orcarouter_answer_keeps_the_last_known_good_set() {
     .await;
     assert!(expected.iter().all(|name| names.iter().any(|n| n == name)));
     // `success: false` is a failed fetch, not an empty package: routing stays.
+    // The failed body carries a *different* model set on purpose: an answer
+    // that keeps the same set would leave routing unchanged even if the
+    // parser stopped reading `success`, so it could not tell the two apart.
     let mut failed = orca_payload();
     failed["success"] = json!(false);
+    failed["data"]["models"] =
+        json!([{"free_alias": "venice/unreadable-answer", "is_free_tier": true}]);
     catalog.set(failed);
     let before = model_names(&http, &server.url()).await;
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;

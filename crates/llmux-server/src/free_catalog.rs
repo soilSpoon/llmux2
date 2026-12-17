@@ -604,6 +604,34 @@ mod tests {
     }
 
     #[test]
+    fn orcarouter_aliases_are_trimmed_and_deduplicated() {
+        // A padded alias would register as an unusable lane: the generated
+        // name keeps the padding, and the request model becomes that padded
+        // string. A repeated alias is the same lane twice.
+        let body = serde_json::json!({"success": true, "data": {"active": true, "models": [
+            {"free_alias": "  free/one  ", "is_free_tier": true},
+            {"free_alias": "   ", "is_free_tier": true},
+            {"free_alias": "free/two", "is_free_tier": true},
+            {"free_alias": "free/two", "is_free_tier": true},
+        ]}});
+        let models = parse_catalog(
+            FreeCatalogKind::OrcaRouterFree,
+            &serde_json::to_vec(&body).unwrap(),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+        let ids: Vec<&str> = models
+            .iter()
+            .map(|model| model.upstream_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["free/one", "free/two"],
+            "a padded or repeated alias must register once, under its trimmed name"
+        );
+    }
+
+    #[test]
     fn a_closed_orcarouter_package_parses_to_no_models() {
         let body = serde_json::json!({"success": true, "data": {"active": false, "models": [
             {"free_alias": "free/one", "is_free_tier": true}
