@@ -2263,3 +2263,283 @@ headers = {{ x-llmux-project = "synthetic-project" }}
     assert_eq!(payload["choices"][0]["message"]["content"], "ok");
     assert_eq!(payload["usage"]["total_tokens"], 4);
 }
+
+// The eco upstream answers with its own `model` string. A buyer who requested
+// an operator-approved SKU must get that SKU back in the response `model`
+// (MODEL-IDENTITY-RULES §11: the response `model` is what ties a call to a
+// SKU). Any other upstream `model` passes through untouched so a mis-served
+// response stays visible.
+async fn eco_response_model_server(
+    upstream_body: &'static str,
+    content_type: &'static str,
+) -> (TestServer, TestServer, tempfile::TempDir) {
+    let upstream = TestServer::start(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |State(body): State<&'static str>| async move {
+                    ([(header::CONTENT_TYPE, content_type)], body.to_string())
+                }),
+            )
+            .with_state(upstream_body),
+    )
+    .await
+    .unwrap();
+    let secrets = tempfile::tempdir().unwrap();
+    for key in ["test-eco", "test-client"] {
+        fs::write(secrets.path().join(key), format!("{key}\n")).unwrap();
+    }
+    let base = secrets.path().display();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{base}/test-client"]
+request_timeout_ms = 4000
+[[credentials]]
+id = "eco"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{base}/test-eco"
+[[models]]
+name = "deepseek-v4.1-flash"
+aliases = ["deepseek-v4.1-flash-1017"]
+capabilities = {{ stream = true, max_context = 100000 }}
+[[models.deployments]]
+id = "eco"
+credential = "eco"
+base_url = "{}/v1"
+upstream_model = "deepseek-v4.1-flash-eco"
+priority = 0
+"#,
+        upstream.url()
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    (gateway, upstream, secrets)
+}
+
+#[tokio::test]
+async fn eco_response_model_is_restored_to_the_requested_sku() {
+    let (gateway, _upstream, _secrets) = eco_response_model_server(
+        r#"{"id":"c","object":"chat.completion","model":"deepseek-v4.1-flash-eco","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}"#,
+        "application/json",
+    )
+    .await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer test-client")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(payload["model"], "deepseek-v4.1-flash");
+    assert_eq!(payload["choices"][0]["message"]["content"], "Hi");
+}
+
+#[tokio::test]
+async fn eco_response_model_is_restored_in_every_stream_chunk() {
+    let chunk = |model: &str| {
+        format!(
+            "data: {{\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Hi\"}},\"finish_reason\":null}}]}}\n\n"
+        )
+    };
+    let tail = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash-eco\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let body: &'static str =
+        Box::leak(format!("{}{}", chunk("deepseek-v4.1-flash-eco"), tail).into_boxed_str());
+    let (gateway, _upstream, _secrets) = eco_response_model_server(body, "text/event-stream").await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer test-client")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"deepseek-v4.1-flash-1017","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let models: Vec<String> = text
+        .lines()
+        .filter(|line| line.starts_with("data: {"))
+        .map(|line| {
+            let value: Value = serde_json::from_str(&line["data: ".len()..]).unwrap();
+            value["model"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        models,
+        ["deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1017"]
+    );
+}
+
+// Chat streams translate into the `/v1/messages` and `/v1/responses`
+// envelopes, which nest the upstream `model` under `message`/`response`.
+// The restore must reach those events too, or the same endpoint reports the
+// requested SKU for a complete answer and the eco name for a stream.
+async fn eco_stream_events(
+    path: &str,
+    request_body: &'static str,
+    upstream_body: &'static str,
+) -> (StatusCode, Vec<Value>) {
+    let (gateway, _upstream, _secrets) =
+        eco_response_model_server(upstream_body, "text/event-stream").await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = Request::post(format!("{}{path}", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer test-client")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(request_body.as_bytes())))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    let status = response.status();
+    let text = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let events = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    (status, events)
+}
+
+fn streamed_envelope_models(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| {
+            event
+                .get("message")
+                .and_then(|message| message.get("model"))
+                .or_else(|| {
+                    event
+                        .get("response")
+                        .and_then(|response| response.get("model"))
+                })
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn eco_response_model_is_restored_in_messages_stream() {
+    let upstream: &'static str = concat!(
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash-eco\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash-eco\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (status, events) = eco_stream_events(
+        "/v1/messages",
+        r#"{"model":"deepseek-v4.1-flash","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        upstream,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        events.iter().any(|event| event["type"] == "message_start"),
+        "expected a message_start event"
+    );
+    assert_eq!(streamed_envelope_models(&events), ["deepseek-v4.1-flash"]);
+}
+
+#[tokio::test]
+async fn eco_response_model_is_restored_in_responses_stream() {
+    let upstream: &'static str = concat!(
+        "data: {\"id\":\"c\",\"created\":1,\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash-eco\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"created\":1,\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash-eco\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (status, events) = eco_stream_events(
+        "/v1/responses",
+        r#"{"model":"deepseek-v4.1-flash-1017","stream":true,"input":"hi"}"#,
+        upstream,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        streamed_envelope_models(&events),
+        [
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1017"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn non_eco_response_model_passes_through_in_translated_streams() {
+    let upstream: &'static str = concat!(
+        "data: {\"id\":\"c\",\"created\":1,\"object\":\"chat.completion.chunk\",\"model\":\"someone-elses-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c\",\"created\":1,\"object\":\"chat.completion.chunk\",\"model\":\"someone-elses-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    for (path, body) in [
+        (
+            "/v1/messages",
+            r#"{"model":"deepseek-v4.1-flash","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"deepseek-v4.1-flash","stream":true,"input":"hi"}"#,
+        ),
+    ] {
+        let (status, events) = eco_stream_events(path, body, upstream).await;
+        assert_eq!(status, StatusCode::OK);
+        let models = streamed_envelope_models(&events);
+        assert!(!models.is_empty(), "{path} produced no model envelope");
+        assert!(
+            models
+                .iter()
+                .all(|model| model.as_str() == "someone-elses-model"),
+            "{path}: {models:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_eco_response_model_passes_through_unchanged() {
+    let (gateway, _upstream, _secrets) = eco_response_model_server(
+        r#"{"id":"c","object":"chat.completion","model":"someone-elses-model","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}"#,
+        "application/json",
+    )
+    .await;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer test-client")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"deepseek-v4.1-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let payload: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(payload["model"], "someone-elses-model");
+}

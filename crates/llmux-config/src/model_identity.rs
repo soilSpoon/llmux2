@@ -245,6 +245,17 @@ pub(crate) fn eco_upstream_identity_exception(canonical: &str, upstream: &str) -
         .any(|request| canonical_tokens == normalized_tokens(request))
 }
 
+/// The `model` a client is told it was served by, given the request SKU and
+/// the `model` string the upstream actually answered with. The eco leg
+/// answers with its own name; for the operator-approved pairs
+/// ([`ECO_UPSTREAM_IDENTITY_EXCEPTIONS`]) the response `model` is restored
+/// to the requested SKU so the call stays tied to the SKU the buyer asked
+/// for. Any other upstream answer is passed through unchanged so a
+/// mis-served response stays visible (MODEL-IDENTITY-RULES §11).
+pub fn restored_response_model<'a>(request: &'a str, served: &'a str) -> Option<&'a str> {
+    eco_upstream_identity_exception(request, served).then_some(request)
+}
+
 pub fn approved_upgrade_shape_exception(request: &str, supply: &str) -> bool {
     APPROVED_UPGRADE_SHAPE_EXCEPTIONS
         .iter()
@@ -1012,5 +1023,33 @@ mod tests {
             Some(IdentityConflict::Family)
         );
         assert_eq!(model_identity_conflict("big-pickle", "big-pickle"), None);
+    }
+}
+
+#[cfg(test)]
+mod restored_response_model_tests {
+    use super::*;
+
+    #[test]
+    fn eco_answers_are_restored_for_every_approved_request() {
+        for request in ECO_UPSTREAM_IDENTITY_EXCEPTIONS {
+            assert_eq!(
+                restored_response_model(request, ECO_UPSTREAM_MODEL),
+                Some(request)
+            );
+        }
+    }
+
+    #[test]
+    fn other_upstream_answers_pass_through() {
+        assert_eq!(
+            restored_response_model("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+            None
+        );
+        assert_eq!(
+            restored_response_model("kimi-k2.7-code", ECO_UPSTREAM_MODEL),
+            None
+        );
+        assert_eq!(restored_response_model("deepseek-v4.1-flash", ""), None);
     }
 }

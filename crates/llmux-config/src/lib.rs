@@ -7,10 +7,10 @@ use model_identity::{eco_upstream_identity_exception, is_eco_upstream_model};
 
 pub use model_identity::{
     approved_upgrade_shape_exception, exact_first_upgrade_shape_exception,
-    known_variant_upstream_mismatch, model_identity_conflict, same_serving_model,
-    snapshot_retarget, upgrade_substitution_conflict, variant_substitution_pair, IdentityConflict,
-    UpgradeSubstitutionConflict, ECO_UPSTREAM_IDENTITY_EXCEPTIONS, ECO_UPSTREAM_MODEL,
-    SERVING_VARIANTS, SKU_TOKENS,
+    known_variant_upstream_mismatch, model_identity_conflict, restored_response_model,
+    same_serving_model, snapshot_retarget, upgrade_substitution_conflict,
+    variant_substitution_pair, IdentityConflict, UpgradeSubstitutionConflict,
+    ECO_UPSTREAM_IDENTITY_EXCEPTIONS, ECO_UPSTREAM_MODEL, SERVING_VARIANTS, SKU_TOKENS,
 };
 
 use http::{HeaderName, Uri};
@@ -4042,81 +4042,34 @@ billing = "billed"
                 .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
             "the shipped free-provider example must not route through OpenRouter"
         );
-        let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-        let expected = [
-            "explabs-gpt-6-luna",
-            "explabs-deepseek-v4.1-flash",
-            "explabs-deepseek-v4.1-flash-1214-uncensored",
-            "packet-deepseek-v4.1-flash",
-            "packet-minimax-m3.1-flash",
-            "packet-qwen2.5-1.5b-instruct",
-            "opencode-big-pickle",
-            "opencode-iceman-free",
-            "opencode-deepseek-v4.1-flash-free",
-            "opencode-hy4-flash-free",
-            "opencode-mimo-v2.6-flash-free",
-            "opencode-nemotron-3.5-lightning-free",
-            "opencode-nemotron-3.5-super-vl-free",
-            "opencode-flint-v1.1-free",
-            "opencode-subq-savant-1.4-free",
-            "opencode-muse-ember-1.1-free",
-            "nvidia-kimi-k3.1-pro",
-            "nvidia-mistral-large-4",
-            "nvidia-nemotron-3.5-bolt-e4b",
-            "nvidia-minimax-m3.1-flash",
-            "nvidia-nemotron-3.5-super-vl",
-            "nvidia-step-5-preview",
-            "nvidia-qwen4-35b-a3b",
-            "nvidia-glm-5.3-flash",
-            "nvidia-nemotron-3.5-lightning",
-            "nvidia-laguna-xs-2.1",
-            "nvidia-nemotron-3-ultra",
-            "nvidia-nemotron-3-nano-omni",
-            "nvidia-inkling-2-small",
-            "nvidia-inkling-2-mini",
-            "freemodel-gpt-6.2-astra",
-            "freemodel-gpt-6-luna",
-            "freemodel-grok-4.7",
-            "freemodel-claude-haiku-5.5",
-            "freemodel-glm-5.3-flash",
-            "freemodel-deepseek-v4.1-flash-1017",
-            "morph-kimik31",
-            "morph-dsv41flash",
-            "morph-dsv41flash-1017",
-            "cf-gpt-oss-120b",
-            "cf-gpt-oss-20b",
-            "cf-llama-3.3-70b-instruct-fp8-fast",
-            "cf-llama-4-scout-17b",
-            "cf-gemma-4-26b-a4b-it",
-            "cf-qwen3.8-27b",
-            "cf-qwen2.5-coder-32b-instruct",
-            "cf-glm-4.7-flash",
-            "cf-mistral-small-3.1-24b-instruct",
-            "cf-gemma-sea-lion-v4-27b-it",
-            "cf-granite-4.0-h-micro",
-            "cf-phonellm-mini-alpha-2",
-            "kilo-auto-free",
-            "kilo-glm-5.3-free",
-            "kilo-flint-v1.1-free",
-            "kilo-nemotron-3.5-lightning-free",
-            "kilo-nemotron-3.5-super-vl-free",
-            "kilo-nemotron-3-ultra-free",
-            "kilo-nemotron-3-nano-omni-free",
-        ];
-        assert_eq!(parsed.deployments.len(), expected.len());
-        assert_eq!(
-            parsed
-                .deployments
-                .iter()
-                .filter(|dep| {
-                    !dep.id.starts_with("morph-")
-                        && !dep.id.starts_with("cf-")
-                        && !dep.id.starts_with("kilo-")
-                })
-                .count(),
-            36,
-            "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
-        );
+        // Structure and generic rules only. Temporary offers rotate, so this
+        // permanent check must not pin deployment IDs, expiry dates, or exact
+        // route counts; aliases and multiple legs are covered by the synthetic
+        // test below. The dated 2026-12-17 NIM status is audit evidence in
+        // docs/free-providers.md, not an automated guarantee.
+        for dep in parsed.deployments.iter() {
+            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
+            let family = dep
+                .shared_quota
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} must name a shared quota family", dep.id));
+            assert!(
+                parsed.shared_quotas.contains_key(family),
+                "{} references undefined shared quota {family}",
+                dep.id
+            );
+            assert_ne!(dep.base_url.host(), Some("openrouter.ai"), "{}", dep.id);
+            // A keyless OpenCode leg never carries a credential.
+            if dep.provider.0.as_ref() == provider::OPENCODE {
+                assert!(dep.credential.is_empty(), "{}", dep.id);
+                assert_eq!(
+                    dep.base_url.to_string(),
+                    provider::OPENCODE_BASE_URL,
+                    "{}",
+                    dep.id
+                );
+            }
+        }
         // Morph Ultra: three free legs on one plan allowance. The USD guard
         // reads the account's `ultraDailyAllowance`; the abliterated model
         // is metered and must not appear as a free leg.
@@ -4137,71 +4090,26 @@ billing = "billed"
                 .all(|dep| !dep.id.contains("abliterated")),
             "a metered Morph model is never a free leg"
         );
-        let mut seen = HashSet::new();
-        for dep in parsed.deployments.iter() {
-            seen.insert(dep.id.to_string());
-            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
-            assert!(dep.shared_quota.is_some(), "{}", dep.id);
-            match dep.id.as_ref() {
-                // The XPLabs free launch has no provider end date; use the
-                // scan tracker's short conservative expiry instead of an
-                // open-ended promotional lane.
-                "explabs-deepseek-v4.1-flash-1214-uncensored" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_638_400)), "{}", dep.id)
-                }
-                // NVIDIA announced deprecation on 2026-12-14 and shutdown at
-                // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
-                "nvidia-mistral-large-4" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_321_600)), "{}", dep.id)
-                }
-                // Parked 2026-12-09: the build.nvidia.com page no longer resolves
-                // to a model page with a Free Endpoint marker.
-                "nvidia-glm-5.3-flash" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_796_774_400)), "{}", dep.id)
-                }
-                "packet-deepseek-v4.1-flash"
-                | "packet-minimax-m3.1-flash"
-                | "packet-qwen2.5-1.5b-instruct" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
-                }
-                id if id.starts_with("opencode-") => {
-                    assert_eq!(dep.expires_at, None, "{}", dep.id);
-                    assert_eq!(dep.provider.0.as_ref(), provider::OPENCODE);
-                    assert!(dep.credential.is_empty());
-                    assert_eq!(dep.base_url.to_string(), provider::OPENCODE_BASE_URL);
-                    if dep.id.as_ref() == "opencode-big-pickle" {
-                        assert_eq!(dep.max_context, Some(200_000));
-                    }
-                }
-                // The account's 3-parallel cap lives on the credential, shared
-                // by every freemodel leg, not on each deployment.
-                id if id.starts_with("freemodel-") => assert_eq!(dep.quota.concurrent, None),
-                // Kilo lanes are documented anonymous access: no credential,
-                // per-IP allowance shared through one rpm family [K2].
-                id if id.starts_with("kilo-") => {
-                    assert!(dep.credential.is_empty(), "{}", dep.id);
-                    assert_eq!(dep.shared_quota.as_deref(), Some("kilo-anonymous"));
-                    assert_eq!(dep.base_url.host(), Some("ai-gateway.kilo.ai"));
-                }
-                id if id.starts_with("cf-") => {
-                    assert_eq!(dep.credential.as_ref(), "cloudflare-key");
-                    assert_eq!(dep.shared_quota.as_deref(), Some("cloudflare-free"));
-                }
-                _ => assert_eq!(dep.expires_at, None, "{}", dep.id),
-            }
-        }
-        for id in expected {
-            assert!(seen.contains(id), "example config is missing {id}");
-        }
-        assert_eq!(
-            parsed
-                .deployments
+        for (kind, catalog_url, shared_quota) in [
+            (
+                super::FreeCatalogKind::OpenCodeZen,
+                "https://opencode.ai/inference/v1/models",
+                "opencode-free",
+            ),
+            (
+                super::FreeCatalogKind::Kilo,
+                "https://ai-gateway.kilo.ai/api/v1/models",
+                "kilo-anonymous",
+            ),
+        ] {
+            let spec = parsed
+                .free_catalogs
                 .iter()
-                .filter(|dep| dep.id.starts_with("opencode-"))
-                .count(),
-            10,
-            "every zero-priced chat lane in the OpenCode catalog is configured"
-        );
+                .find(|spec| spec.kind == kind)
+                .expect("runtime free-catalog source");
+            assert_eq!(spec.catalog_url, catalog_url);
+            assert_eq!(spec.shared_quota.as_deref(), Some(shared_quota));
+        }
         assert_eq!(
             parsed.credential_quotas["freemodel-key"].concurrent,
             Some(3)
@@ -4212,22 +4120,10 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        // 12 live-verified Workers AI chat lanes plus 7 documented Kilo
-        // anonymous free lanes join the scan inventory.
-        for (prefix, count) in [("cf-", 12), ("kilo-", 7)] {
-            assert_eq!(
-                parsed
-                    .deployments
-                    .iter()
-                    .filter(|dep| dep.id.starts_with(prefix))
-                    .count(),
-                count,
-                "{prefix}"
-            );
-        }
         // Kilo anonymous: 200 requests/hour/IP [K2]; rpm=3 admits at most
         // 180/hour — the closest bound that never exceeds the real cap.
         assert_eq!(parsed.shared_quotas["kilo-anonymous"].rpm, Some(3));
+        assert_eq!(parsed.shared_quotas["nvidia-free"].rpm, Some(20));
         // Cloudflare free allocation: 10,000 neurons/day resetting 00:00 UTC
         // [CF1]. The most expensive configured lane charges ~0.291 neurons
         // per output token (qwen3.8-27b), so 30,000 tokens/day can never
@@ -4235,29 +4131,59 @@ billing = "billed"
         let cf = &parsed.shared_quotas["cloudflare-free"];
         assert_eq!(cf.fixed[0].max, 30_000);
         assert_eq!(cf.fixed[0].span_secs, 86_400);
-        for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
-            assert!(
-                parsed.model_names.contains_key(name),
-                "legacy request name {name} must stay routable"
-            );
+    }
+
+    #[test]
+    fn synthetic_alias_and_multiple_legs_share_one_free_quota() {
+        std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret");
+        let text = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "free-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[shared_quotas]]
+name = "shared-family"
+rpm = 3
+tpm = 400000
+
+[[models]]
+name = "canonical-model"
+aliases = ["legacy-name", "other-alias"]
+
+[[models.deployments]]
+id = "leg-a"
+credential = "free-key"
+base_url = "https://example.invalid/v1"
+upstream_model = "up-a"
+billing = "free"
+shared_quota = "shared-family"
+
+[[models.deployments]]
+id = "leg-b"
+credential = "free-key"
+base_url = "https://example.invalid/v1"
+upstream_model = "up-b"
+billing = "free"
+shared_quota = "shared-family"
+"#;
+        let parsed = RuntimeConfig::parse(text).expect("fixed synthetic alias config must load");
+        let canonical = parsed.model_names["canonical-model"];
+        for alias in ["canonical-model", "legacy-name", "other-alias"] {
+            assert_eq!(parsed.model_names[alias], canonical, "{alias}");
         }
-        let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
-        assert_eq!(deepseek.deployments.len(), 2);
-        assert!(seen.contains("freemodel-gpt-6-luna"));
-        for (id, upstream) in [
-            ("nvidia-inkling-2-small", "thinkingmachines/inkling-2-small"),
-            ("freemodel-gpt-6-luna", "gpt-6-luna"),
-            ("freemodel-grok-4.7", "grok-4.7"),
-            ("explabs-gpt-6-luna", "gpt-6-luna:free"),
-            ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
-        ] {
-            let dep = parsed
-                .deployments
-                .iter()
-                .find(|dep| dep.id.as_ref() == id)
-                .unwrap();
-            assert_eq!(dep.upstream_model.as_ref(), upstream);
+        let model = &parsed.models[canonical];
+        assert_eq!(model.deployments.len(), 2, "both legs serve the alias");
+        for leg in model.deployments.iter() {
+            let dep = &parsed.deployments[leg.0 as usize];
+            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
+            assert_eq!(dep.shared_quota.as_deref(), Some("shared-family"));
         }
+        assert_eq!(parsed.shared_quotas["shared-family"].rpm, Some(3));
     }
 
     #[test]
