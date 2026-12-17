@@ -665,8 +665,5 @@ async fn a_keyed_orcarouter_leg_sends_the_bearer_and_the_catalog_alias() {
     let sent = upstream.authorization.lock().unwrap().clone();
     assert_eq!(sent, vec!["Bearer orca-upstream-key".to_owned()]);
     let bodies = upstream.bodies.lock().unwrap().clone();
-    assert_eq!(
-        bodies[0]["model"],
-        "deepseek/deepseek-v4.1-flash-1214-free"
-    );
+    assert_eq!(bodies[0]["model"], "deepseek/deepseek-v4.1-flash-1214-free");
 }
