@@ -238,16 +238,19 @@ pub enum ParkReason {
 }
 
 impl ParkReason {
-    /// The reasons a build without them refuses the whole state file for:
-    /// main d056690's `ParkReason` has every other value this build
-    /// writes. A park row must not name one of these in `reason`; the
-    /// writer moves it to `park_cause` (see [`LegStateFile::to_toml`]).
+    /// The reasons the oldest reader this file supports (main `d056690`,
+    /// before `park_cause` existed) would refuse in `reason`: it has every
+    /// other value this build writes. A park row must not name one of these
+    /// in `reason`; the writer moves it to `park_cause`, which `d056690`
+    /// ignores and the current base/main (`0e80104`/`352c14b0`) reads as the
+    /// same closed list, because that list has all four. `canonical_drift`
+    /// is newer than both lists, so it goes in [`LegRow::drift_cause`]
+    /// instead (see [`LegStateFile::to_toml`]).
     pub const REFUSED_BY_OLDER_BUILD: &'static [ParkReason] = &[
         ParkReason::HourlyCap,
         ParkReason::FreeTierRefused,
         ParkReason::Auth,
         ParkReason::CheckinRequired,
-        ParkReason::CanonicalDrift,
     ];
 
     /// Whether an older build would refuse the file for this `reason`.
@@ -324,6 +327,15 @@ pub struct LegRow {
     /// the park for either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub park_cause: Option<ParkReason>,
+    /// A park newer than the `park_cause` list: the current base/main
+    /// reads `park_cause` as the same closed enum and refuses a value it
+    /// does not know there, but ignores a key it does not know with a
+    /// warning and parks the leg by `state` alone. Written in place of
+    /// `reason` by [`LegStateFile::to_toml`] for
+    /// [`ParkReason::CanonicalDrift`]; a row read back keeps the value
+    /// here and [`LegRow::park_reason`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_cause: Option<ParkReason>,
     /// When the park ends by itself; omitted means "until the recovery
     /// signal" (see [`crate::leg_state`]'s runtime counterpart, which
     /// stores that as a far-future instant).
@@ -357,11 +369,12 @@ pub struct LegRow {
 
 impl LegRow {
     /// The reason of this row's park as this build names it. A row this
-    /// build wrote for a reason an older build refuses carries that
-    /// reason in `park_cause` and leaves `reason` empty, so the two are
-    /// never both set.
+    /// build wrote for a reason an older build refuses carries that reason
+    /// in `park_cause`, or in `drift_cause` for the reason the base build
+    /// cannot parse there, and leaves `reason` empty, so they are never
+    /// both set.
     pub fn park_reason(&self) -> Option<ParkReason> {
-        self.reason.or(self.park_cause)
+        self.reason.or(self.park_cause).or(self.drift_cause)
     }
 
     /// A parked leg is not selected; `parked_until = None` parks it until
@@ -377,6 +390,7 @@ impl LegRow {
             state: LegState::Parked,
             reason: Some(reason),
             park_cause: None,
+            drift_cause: None,
             parked_until: until,
             free_until: None,
             free_until_source: None,
@@ -393,6 +407,7 @@ impl LegRow {
             state: LegState::Candidate,
             reason: Some(reason),
             park_cause: None,
+            drift_cause: None,
             parked_until: None,
             free_until: None,
             free_until_source: None,
@@ -574,7 +589,15 @@ impl LegStateFile {
             let Some(reason) = row.reason else {
                 continue;
             };
-            if reason.refused_by_older_build() {
+            if reason == ParkReason::CanonicalDrift {
+                // The base/main reader parses `park_cause` as the same
+                // closed enum and has no `canonical_drift`, so the value
+                // there refuses the whole file after a rollback. A key the
+                // base does not know is ignored with a warning, and the
+                // row still parks the leg by `state` alone.
+                row.reason = None;
+                row.drift_cause = Some(reason);
+            } else if reason.refused_by_older_build() {
                 // An older build refuses the whole file for a `reason`
                 // value it cannot parse and does not start after a
                 // rollback. The row parks the leg by its `state` and
@@ -1105,6 +1128,7 @@ const LEG_ROW_KEYS: &[&str] = &[
     "state",
     "reason",
     "park_cause",
+    "drift_cause",
     "parked_until",
     "free_until",
     "free_until_source",
@@ -2042,34 +2066,109 @@ observed_at = 2026-12-04T00:00:00Z
     }
 
     /// A canonical-drift park as this build writes it (`state`, no end, the
-    /// cause in `park_cause`) loads in a build whose `ParkReason` has no
-    /// `canonical_drift`: the leg stays parked until the same recovery
-    /// signal (an operator review) instead of refusing the whole file.
+    /// cause in a key the base build does not know) loads in the base build
+    /// `0e80104` (main `352c14b0`'s byte-identical copy): the typed read
+    /// ignores the unknown key, the row parks by `state` alone, and the
+    /// unknown-key pass names the key in one warning. The copy's `park_cause`
+    /// is the same closed `ParkReason` enum the base reads, so the same
+    /// `canonical_drift` value there refuses the whole file.
     #[test]
-    fn a_canonical_drift_row_loads_in_a_build_without_the_reason() {
-        // The copy is a build before this reason: the values it parses.
+    fn a_canonical_drift_row_loads_in_the_base_build() {
+        // The base copy: `ParkReason` without `CanonicalDrift`, and the row
+        // fields the base reads, `park_cause` as the same closed enum.
         #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
         #[serde(rename_all = "snake_case")]
-        enum ReasonBeforeTheDrift {
+        enum ReasonInTheBaseBuild {
             Gone,
             PaidNow,
             #[serde(rename = "quota_90")]
             Quota90,
+            #[serde(rename = "hourly_cap")]
+            HourlyCap,
             Expired,
             #[serde(rename = "balance_402")]
             Balance402,
+            #[serde(rename = "free_tier_refused")]
+            FreeTierRefused,
             SubscriptionOnly,
             #[serde(rename = "server_5xx")]
             Server5xx,
+            Auth,
+            CheckinRequired,
             Allowance,
             Manual,
             CorrectionToFree,
             OutOfSubstitutionRange,
         }
-        assert!(
-            serde_json::from_str::<ReasonBeforeTheDrift>("\"canonical_drift\"").is_err(),
-            "the older build must not name this reason"
-        );
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        struct RowInTheBaseBuild {
+            id: String,
+            state: LegState,
+            #[serde(default)]
+            reason: Option<ReasonInTheBaseBuild>,
+            #[serde(default)]
+            park_cause: Option<ReasonInTheBaseBuild>,
+            #[serde(default, with = "rfc3339_opt")]
+            parked_until: Option<SystemTime>,
+            #[serde(default, with = "rfc3339_opt")]
+            free_until: Option<SystemTime>,
+            #[serde(default)]
+            free_until_source: Option<String>,
+            #[serde(default)]
+            upstream_model: Option<String>,
+            #[serde(default)]
+            credential: Option<String>,
+            #[serde(with = "rfc3339")]
+            observed_at: SystemTime,
+        }
+        #[derive(Deserialize)]
+        struct FileInTheBaseBuild {
+            #[serde(default)]
+            leg: Vec<RowInTheBaseBuild>,
+        }
+        // The base's unknown-key pass (leg_state.rs `:1131-1166`): the row
+        // keys it reads, one warning per row, keys in a stable order.
+        const BASE_LEG_ROW_KEYS: &[&str] = &[
+            "id",
+            "state",
+            "reason",
+            "park_cause",
+            "parked_until",
+            "free_until",
+            "free_until_source",
+            "upstream_model",
+            "credential",
+            "observed_at",
+        ];
+        fn base_warnings(text: &str) -> Vec<String> {
+            let toml::Value::Table(table) = toml::from_str(text).unwrap() else {
+                return Vec::new();
+            };
+            let Some(rows) = table.get("leg").and_then(toml::Value::as_array) else {
+                return Vec::new();
+            };
+            let mut warnings = Vec::new();
+            for row in rows.iter().filter_map(toml::Value::as_table) {
+                let keys: Vec<String> = row
+                    .keys()
+                    .filter(|key| !BASE_LEG_ROW_KEYS.contains(&key.as_str()))
+                    .cloned()
+                    .collect();
+                if keys.is_empty() {
+                    continue;
+                }
+                let id = row.get("id").and_then(toml::Value::as_str).unwrap_or("?");
+                let (plural, keys) = match keys.as_slice() {
+                    [one] => ("key", one.clone()),
+                    _ => ("keys", keys.join(", ")),
+                };
+                warnings.push(format!(
+                    "leg state file: [[leg]] row \"{id}\" has unknown {plural} {keys} (ignored)"
+                ));
+            }
+            warnings
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("llmux-leg-state.toml");
@@ -2080,33 +2179,42 @@ observed_at = 2026-12-04T00:00:00Z
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains("\nreason = \"canonical_drift\""),
-            "the reason rides in park_cause: {text}"
+            "the reason never rides in `reason`: {text}"
         );
-        assert!(text.contains("park_cause = \"canonical_drift\""), "{text}");
+        assert!(
+            !text.contains("park_cause = \"canonical_drift\""),
+            "the base reads `park_cause` as the same closed enum: {text}"
+        );
 
-        // The older build's read of the same file.
-        #[derive(Deserialize)]
-        struct OlderRow {
-            id: String,
-            state: LegState,
-            #[serde(default)]
-            reason: Option<ReasonBeforeTheDrift>,
-            #[serde(default, with = "rfc3339_opt")]
-            parked_until: Option<SystemTime>,
-        }
-        #[derive(Deserialize)]
-        struct OlderFile {
-            #[serde(default)]
-            leg: Vec<OlderRow>,
-        }
-        let older: OlderFile =
-            toml::from_str(&text).expect("a build without the reason must start on this file");
-        let park = older.leg.iter().find(|row| row.id == "drift-dep").unwrap();
+        // The base build's typed read of the same file.
+        let base: FileInTheBaseBuild =
+            toml::from_str(&text).expect("the base build must start on this file");
+        let park = base.leg.iter().find(|row| row.id == "drift-dep").unwrap();
         assert_eq!(park.state, LegState::Parked);
         assert_eq!(park.reason, None);
+        assert_eq!(park.park_cause, None);
         assert_eq!(
             park.parked_until, None,
             "no end: parked until an operator reviews it"
+        );
+        assert_eq!(park.upstream_model.as_deref(), Some("xplabs/model"));
+        assert_eq!(
+            base_warnings(&text),
+            [r#"leg state file: [[leg]] row "drift-dep" has unknown key drift_cause (ignored)"#],
+            "the base ignores the unknown key and only warns"
+        );
+
+        // Negative control: the same cause in `park_cause`, the key the base
+        // knows as the same closed enum, refuses the whole file.
+        let wrong_key = text.replace("drift_cause", "park_cause");
+        let err = match toml::from_str::<FileInTheBaseBuild>(&wrong_key) {
+            Err(err) => err,
+            Ok(_) => panic!("the base must refuse canonical_drift in park_cause"),
+        };
+        assert!(
+            err.to_string()
+                .contains("unknown variant `canonical_drift`"),
+            "{err}"
         );
 
         // This build reads the cause back.

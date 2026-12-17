@@ -2939,6 +2939,18 @@ impl Executor {
             }
         };
 
+        // The model the upstream reported, read before any rewrite of the
+        // response: main's `restore_response_model` runs just before the
+        // `match` below and would otherwise hide what the leg actually
+        // served. The judgement is about the upstream's model, not the SKU
+        // the buyer asked for.
+        let reported_before_rewrite = match &response {
+            GatewayResponse::Complete { status, body, .. } if status.is_success() => {
+                reported_model(body)
+            }
+            _ => None,
+        };
+
         let response = match response {
             GatewayResponse::Complete { .. } if !req.stream => {
                 if let GatewayResponse::Complete {
@@ -2948,7 +2960,7 @@ impl Executor {
                 } = &response
                 {
                     if status.is_success() {
-                        self.note_reported_model(dep, reported_model(body));
+                        self.note_reported_model(dep, reported_before_rewrite.as_deref());
                     }
                     if let Some(id) = binding.adapter.upstream_request_id(headers, Some(body)) {
                         trace.upstream_request_id = Some(id);
@@ -3242,21 +3254,13 @@ fn reported_model(body: &[u8]) -> Option<&str> {
         .filter(|model| !model.is_empty())
 }
 
-/// Whether `reported` names the registered `upstream` model: the same id, the
-/// provider-qualified form (`vendor/<id>`) of it, or either with the free
-/// price suffix `:free`. Any other difference is a different model. This is
-/// the probe classifier's identity rule, widened to the `:free` combo suffix
-/// the importer registers.
+/// Whether `reported` names the registered `upstream` model under the config's
+/// identity rules: another case or separator, the provider-qualified form, the
+/// `:free` price suffix, a `-fast`-style serving variant, and the approved eco
+/// pair all name one model. The normalization lives in `llmux-config` so the
+/// probe classifier, the config and this judgement cannot drift apart.
 fn names_registered_model(upstream: &str, reported: &str) -> bool {
-    fn unprice(id: &str) -> &str {
-        id.strip_suffix(":free").unwrap_or(id)
-    }
-    fn terminal(id: &str) -> &str {
-        id.rsplit('/').next().unwrap_or(id)
-    }
-    let upstream = unprice(upstream);
-    let reported = unprice(reported);
-    upstream == reported || terminal(upstream) == terminal(reported)
+    llmux_config::same_serving_model(upstream, reported)
 }
 
 /// A refused admission is a cooldown when the deployment is cooling — even

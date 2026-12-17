@@ -1364,6 +1364,7 @@ fn a_billed_leg_with_a_prior_row_priced_at_zero_is_a_correction_candidate() {
         state: LegState::Active,
         reason: None,
         park_cause: None,
+        drift_cause: None,
         parked_until: None,
         free_until: None,
         free_until_source: None,

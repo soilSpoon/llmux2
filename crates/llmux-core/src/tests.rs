@@ -7409,6 +7409,7 @@ fn leg_state_cfg() -> llmux_types::LegStateFile {
                 state: LegState::Active,
                 reason: None,
                 park_cause: None,
+                drift_cause: None,
                 parked_until: None,
                 free_until: None,
                 free_until_source: None,
@@ -7696,6 +7697,7 @@ async fn removing_a_file_park_keeps_a_live_park_from_another_cause() {
         state: LegState::Active,
         reason: None,
         park_cause: None,
+        drift_cause: None,
         parked_until: None,
         free_until: None,
         free_until_source: None,
@@ -8182,6 +8184,7 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
             state: LegState::Active,
             reason: None,
             park_cause: None,
+            drift_cause: None,
             parked_until: None,
             free_until: None,
             free_until_source: None,
@@ -9716,6 +9719,171 @@ fn answer_reporting_model(model: &str) -> Bytes {
     ))
 }
 
+/// A request for one canonical model, the rest as `request()`.
+fn request_for(model: &str) -> GatewayRequest {
+    GatewayRequest {
+        model: model.into(),
+        ..request()
+    }
+}
+
+/// One canonical model served by `dep0` under `upstream`, with a stated
+/// allowance so a request routes to that free leg. The upstream answer is
+/// the test's.
+async fn free_leg_registered_as(
+    canonical: &str,
+    upstream: &str,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[(canonical, &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.deployments[0].billing = Billing::Free;
+    cfg.deployments[0].quota = llmux_types::QuotaSpec {
+        fixed: vec![llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Tokens,
+            max: 1_000_000,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        }],
+        ..Default::default()
+    };
+    cfg.deployments[0].upstream_model = upstream.into();
+    (executor, adapter, server)
+}
+
+/// One successful answer that reports `reported` for the free leg registered
+/// as `upstream` leaves it active and writes no row.
+async fn one_free_answer_named(canonical: &str, upstream: &str, reported: &str) {
+    let (mut executor, adapter, _server) = free_leg_registered_as(canonical, upstream).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model(reported));
+    executor.execute(request_for(canonical)).await.unwrap();
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "{reported} names the registered {upstream}"
+    );
+    super::park_writes_idle(&path).await;
+    assert!(
+        !path.exists(),
+        "{reported} writes no park row for {upstream}"
+    );
+}
+
+/// The judgement reuses the config's canonical-model identity rules
+/// (`normalized_tokens`, `model_identity_conflict`, `variant_substitution_pair`)
+/// instead of a second comparison: another case, a `-fast` serving variant,
+/// the vendor-qualified and `:free` forms, and the approved eco pair in either
+/// direction all name one model; a different version, family or opaque name
+/// is a different one.
+#[test]
+fn the_canonical_model_identity_rules_judge_a_reported_model() {
+    for (registered, reported) in [
+        ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-fast"),
+        ("deepseek-v4.1-flash", "vendor/deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
+        ("deepseek-v4.1-flash-eco", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-eco"),
+        ("deepseek-v4.1-flash-eco", "deepseek-v4-flash"),
+    ] {
+        assert!(
+            names_registered_model(registered, reported),
+            "{registered} and {reported} are one model"
+        );
+    }
+    for (registered, reported) in [
+        ("deepseek-v4.1-flash", "DeepSeek-V4.2-Flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+        ("deepseek-v4.1-flash", "another-model"),
+        ("upstream", "other"),
+        ("upstream", "upstream-pro"),
+    ] {
+        assert!(
+            !names_registered_model(registered, reported),
+            "{registered} and {reported} differ"
+        );
+    }
+}
+
+/// A successful answer that reports the registered model in another case is
+/// the same model: the config's identity normalization lowercases it.
+#[tokio::test]
+async fn a_reported_canonical_model_in_another_case_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash",
+        "DeepSeek-V4.1-Flash",
+    )
+    .await;
+}
+
+/// A successful answer that reports a `-fast` serving variant of the
+/// registered model is the same model: the config treats `-fast` as a
+/// serving variant of the same name, not another model.
+#[tokio::test]
+async fn a_reported_serving_variant_of_the_canonical_model_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+    )
+    .await;
+}
+
+/// The chain main merges in: a free eco leg (`deepseek-v4.1-flash-eco`)
+/// answers with its own id, main's `restore_response_model` rewrites the
+/// response `model` to the requested SKU (`deepseek-v4.1-flash`), and the
+/// drift hook judges that rewritten value. The approved eco pair is one
+/// model, so a success must not park the leg.
+#[tokio::test]
+async fn an_eco_canonical_answer_restored_to_the_request_sku_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-eco",
+        "deepseek-v4.1-flash",
+    )
+    .await;
+}
+
+/// The widened identity rules are not a blanket pass: another version or
+/// family still parks the free leg, with the drift cause in the file.
+#[tokio::test]
+async fn another_canonical_version_still_parks_the_free_leg() {
+    let (mut executor, adapter, _server) =
+        free_leg_registered_as("deepseek-v4.1-flash", "deepseek-v4.1-flash").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("DeepSeek-V4.2-Flash"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the drifted leg");
+    assert_eq!(
+        row.park_reason(),
+        Some(llmux_types::ParkReason::CanonicalDrift)
+    );
+}
+
 #[tokio::test]
 async fn a_free_leg_that_answers_with_another_canonical_model_is_parked_fail_closed() {
     let (mut executor, adapter, _server) = free_leg_fixture().await;
@@ -9753,11 +9921,15 @@ async fn a_free_leg_that_answers_with_another_canonical_model_is_parked_fail_clo
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
         !text.contains("\nreason = \"canonical_drift\""),
-        "the new reason rides in park_cause for a rollback: {text}"
+        "the reason never rides in `reason`: {text}"
     );
     assert!(
-        text.contains("park_cause = \"canonical_drift\""),
-        "the row names what drifted: {text}"
+        !text.contains("park_cause = \"canonical_drift\""),
+        "the base reads `park_cause` as the same closed enum: {text}"
+    );
+    assert!(
+        text.contains("drift_cause = \"canonical_drift\""),
+        "the row names what drifted in the base-ignored key: {text}"
     );
 }
 
@@ -9942,9 +10114,17 @@ async fn an_answer_without_a_readable_canonical_model_never_parks_a_free_leg() {
 
 #[tokio::test]
 async fn an_answer_that_names_the_registered_canonical_model_never_parks_a_free_leg() {
-    // Exact, provider-qualified and price-suffixed forms all name the
-    // registered model: the alias did not change.
-    for reported in ["upstream", "vendor/upstream", "upstream:free"] {
+    // Exact, provider-qualified, price-suffixed, another case and a
+    // `-fast` serving variant all name the registered model: the alias did
+    // not change.
+    for reported in [
+        "upstream",
+        "vendor/upstream",
+        "upstream:free",
+        "UPSTREAM",
+        "Vendor/UpStream",
+        "upstream-fast",
+    ] {
         let (mut executor, adapter, _server) = free_leg_fixture().await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("llmux-leg-state.toml");
@@ -11319,6 +11499,7 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             state: LegState::Active,
             reason: None,
             park_cause: None,
+            drift_cause: None,
             parked_until: None,
             free_until: Some(now - Duration::from_secs(1)),
             free_until_source: Some("expiration_date".into()),
