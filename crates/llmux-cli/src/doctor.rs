@@ -10,7 +10,8 @@
 //! - `SERVING_200`: at least one 200 in the window.
 //! - `ZERO_200_BLOCKED_BILLED`: no 200, and a free-declared leg that
 //!   free-only traffic cannot reach structurally (fallback, catch-all,
-//!   disabled credential, expired) — supply that is connected but hidden.
+//!   disabled credential, expired, or a provider meter that prices it) —
+//!   supply that is connected but hidden.
 //! - `MANUALLY_DISABLED`: a leg whose credential is `disabled = true` in
 //!   config. A person switched it off; the runtime never switches it back
 //!   on, and it is not a runtime park. When `free_only_eligible` is true
@@ -147,7 +148,8 @@ pub struct Row {
     pub error_count_24h: u64,
     /// Whether free-only traffic can structurally reach this supply: a free
     /// billing marker on a non-fallback, non-catch-all leg whose credential
-    /// is enabled and not expired.
+    /// is enabled, that is not expired and that its provider's meter does
+    /// not price as drawing a prepaid balance.
     pub free_only_eligible: bool,
     /// Last error kind seen in the window, oldest to newest by log order.
     pub last_error_class: Option<String>,
@@ -286,8 +288,11 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                     .map(|error| error.class.clone());
                 // A free marker reaches free-only traffic from a regular
                 // leg whose credential is enabled and that is unexpired at
-                // the report's reference time. An unstated allowance lowers
-                // its rank; it no longer hides the leg.
+                // the report's reference time, and whose provider meter does
+                // not draw a prepaid balance: a marked leg the meter prices
+                // is money to the same gate routing uses, so the doctor must
+                // not call it reachable. An unstated allowance lowers its
+                // rank; it no longer hides the leg.
                 // Switched off by hand: every leg's credential is disabled
                 // in config. Checked before the traffic statuses because a
                 // leg that cannot run always has no traffic.
@@ -305,6 +310,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                 // state is left out of the test for that row alone.
                 let free_only_eligible = deployments.iter().any(|dep| {
                     dep.billing == Billing::Free
+                        && !dep.balance_consuming
                         && !dep.fallback
                         && dep.upstream_model.as_ref() != "*"
                         && (manually_disabled
