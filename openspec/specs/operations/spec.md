@@ -1292,7 +1292,7 @@ candidate's cost. After the probes and before the completion outcome, the
 scan SHALL write `PATH` from this run's answers only: one entry per `:free`
 candidate the probe measured at `usage.cost` zero or less, naming the combo
 (the upstream id without its `:free` suffix), the upstream id, `cost_basis`
-`measured_zero`, this run's `measured_at` and the raw probe answer. A
+`measured_zero` and this run's `measured_at`, and carrying no other key. A
 positive, quota, unavailable or unprobed answer SHALL produce no entry, and
 neither SHALL an id or combo the reviewed table already carries. The file
 SHALL be rebuilt from this run, so an entry this run did not prove free

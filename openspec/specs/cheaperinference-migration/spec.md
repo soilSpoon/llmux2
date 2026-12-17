@@ -348,8 +348,9 @@ The evidence above SHALL be producible by the system itself, without a
 hand-written file: `llmux-import --scan-free experlabs --scan-key-file PATH`
 with `--scan-evidence-file PATH` SHALL write the sidecar from this run's own
 one-token probes. Each entry SHALL name the combo (the probed upstream id
-without its `:free` suffix), that upstream id, `cost_basis` `measured_zero`,
-this run's `measured_at` and the raw probe answer. A candidate answered with
+without its `:free` suffix), that upstream id, `cost_basis` `measured_zero`
+and this run's `measured_at`, and SHALL carry no other key, so neither the
+probe text nor a credential rides along. A candidate answered with
 a positive cost, a quota answer, an unavailable model or no probe at all
 SHALL NOT become an entry, and neither SHALL an id or combo the reviewed
 table already carries. The file SHALL be rebuilt from this run, so a variant

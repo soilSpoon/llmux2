@@ -111,14 +111,13 @@ pub(super) fn write_free_variant_evidence(
         {
             continue;
         }
-        // `probe` keeps the raw answer beside the verdict for audit; the
-        // reader ignores keys it does not check.
+        // Only the four keys the reader admits: this run's verdict is the
+        // evidence, and no credential or page text rides along.
         entries.push(json!({
             "combo": combo,
             "upstream_id": id,
             "cost_basis": "measured_zero",
             "measured_at": stamp,
-            "probe": row.evidence,
         }));
     }
     let mut text = serde_json::to_string_pretty(&entries)

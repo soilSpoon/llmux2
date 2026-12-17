@@ -110,9 +110,16 @@ async fn a_probe_scan_writes_zero_cost_evidence_and_the_import_adopts_the_varian
         !measured_at.is_empty() && measured_at.starts_with("2026-"),
         "measurement time must be this run's, got {measured_at:?}"
     );
-    assert!(
-        rows[0]["probe"].as_str().unwrap().contains("usage.cost=0"),
-        "the probe answer stays as audit evidence"
+    let keys: Vec<&str> = rows[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["combo", "cost_basis", "measured_at", "upstream_id"],
+        "evidence carries only the admitted keys, never the probe or a key value"
     );
 
     // The import reads the sidecar the scan wrote beside the output, with no
