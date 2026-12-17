@@ -183,6 +183,34 @@ The legacy `opencode_zen` kind SHALL remain accepted for config compatibility,
 but SHALL NOT be polled or overlaid from cache: OpenCode's zero-price catalog
 does not grant external clients free-chat eligibility.
 
+A discovered lane SHALL carry the limits its catalog states, so a catalog edit
+can cap or end an offer with no code edit. For OrcaRouter's free package, the
+package-level `claim_end` SHALL become the lane's `expires_at` (a positive
+epoch second, rendered as RFC 3339): an absent, null or zero value SHALL mean
+"no end stated", and a value at or before now, negative, fractional or of a
+type the parser does not expect SHALL register nothing rather than keep an
+expired lane. A positive per-alias `minute_limit` SHALL become the leg's
+`quota.rpm`, and a positive `daily_limit` SHALL become one fixed `requests`
+window of 86,400 seconds anchored at the epoch so every reset falls on UTC
+midnight, with the default parking level. A zero cap SHALL mean "no cap stated"
+and register exactly as an uncapped lane did before, and a negative,
+fractional, string, bool or otherwise unreadable cap SHALL skip that entry,
+never fall back to unlimited and never invent a zero budget.
+
+#### Scenario: A catalog edit caps a discovered lane
+
+WHEN the free package states `minute_limit` 10 and `daily_limit` 500 for an
+alias
+THEN the next rebuild registers that lane with `rpm = 10` and one daily
+`requests` window of 500 that resets at UTC midnight, with no config edit.
+
+#### Scenario: A catalog end removes a discovered lane
+
+WHEN the free package states a `claim_end` that has passed, or a value the
+parser cannot read
+THEN that package registers no lanes and routing drops them at the next poll,
+instead of keeping a lane the catalog no longer backs.
+
 #### Scenario: A catalog addition appears without a config edit
 
 WHEN a provider catalog gains an explicitly free chat model

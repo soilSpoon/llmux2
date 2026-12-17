@@ -118,14 +118,53 @@ fn orca_free_alias(entry: &Value) -> Option<&str> {
     (!alias.is_empty() && alias != "orcarouter/free").then_some(alias)
 }
 
+/// A counter the package states for one lane, fail closed: absent and an
+/// explicit null are "unstated", 0 is "unstated" too (the live 2026-12-17
+/// answer states 0 for both caps), a positive integer is the stated value, and
+/// any other shape — negative, fractional, string, bool, object, a value
+/// outside `u32` — is unreadable, so the caller drops that entry rather than
+/// inventing a cap.
+fn orca_stated_cap(value: Option<&Value>) -> Option<Option<u32>> {
+    match value {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(0) => Some(None),
+            Some(count) => u32::try_from(count).ok().map(Some),
+            None => None,
+        },
+        Some(_) => None,
+    }
+}
+
+/// The package's `claim_end` as the instant the offer ends, fail closed:
+/// absent, null and 0 state no end (the live answer says 0 today), a positive
+/// epoch second is that instant, and a past, negative, fractional or wrongly
+/// typed value is unreadable — the package then registers nothing, so an
+/// expired or ambiguous offer never keeps serving. `None` means unreadable.
+fn orca_claim_end(data: &Value, now: OffsetDateTime) -> Option<Option<OffsetDateTime>> {
+    match data.get("claim_end") {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Number(number)) => {
+            let epoch = number.as_i64()?;
+            if epoch == 0 {
+                return Some(None);
+            }
+            let end = OffsetDateTime::from_unix_timestamp(epoch).ok()?;
+            (end > now).then_some(Some(end))
+        }
+        Some(_) => None,
+    }
+}
+
 /// The anonymous package answer to its free aliases, fail closed. Unlike the
 /// OpenCode and Kilo list shapes, `data` is an object: `success` must say the
 /// answer is a success, `active` must be stated (an inactive package is a
 /// well-formed empty set that drops lanes), and `models` must be a list.
-/// Each alias registers once, under its trimmed name. The payload states no
-/// context or end for these aliases, so none is invented: `max_context` and
-/// `expires_at` stay absent.
-fn orca_models(body: &Value) -> Result<Vec<CachedFreeModel>, String> {
+/// Each alias registers once, under its trimmed name, carrying what the
+/// package states for it: the package's `claim_end` as the lane's end and
+/// each lane's own `daily_limit`/`minute_limit` as its caps. The payload
+/// states no context for these aliases, so `max_context` stays absent.
+fn orca_models(body: &Value, now: OffsetDateTime) -> Result<Vec<CachedFreeModel>, String> {
     if body.get("success").and_then(Value::as_bool) != Some(true) {
         return Err("free package answer is not a success".to_owned());
     }
@@ -143,17 +182,30 @@ fn orca_models(body: &Value) -> Result<Vec<CachedFreeModel>, String> {
         .get("models")
         .and_then(Value::as_array)
         .ok_or_else(|| "free package answer has no models list".to_owned())?;
+    let Some(claim_end) = orca_claim_end(data, now) else {
+        // An end that cannot be read, or one already passed, leaves nothing
+        // the package still backs: registering nothing drops those lanes.
+        return Ok(Vec::new());
+    };
+    let expires_at = claim_end.and_then(|end| end.format(&Rfc3339).ok());
     let mut seen = std::collections::HashSet::new();
     Ok(models
         .iter()
-        .filter_map(orca_free_alias)
-        .filter(|alias| seen.insert(*alias))
-        .map(|alias| CachedFreeModel {
+        .filter_map(|entry| {
+            let alias = orca_free_alias(entry)?;
+            // An unreadable cap excludes this entry only; its siblings' own
+            // stated caps are unaffected, and nothing falls back to unlimited.
+            let minute_limit = orca_stated_cap(entry.get("minute_limit"))?;
+            let daily_limit = orca_stated_cap(entry.get("daily_limit"))?;
+            seen.insert(alias.to_owned())
+                .then_some((alias, minute_limit, daily_limit))
+        })
+        .map(|(alias, minute_limit, daily_limit)| CachedFreeModel {
             upstream_id: alias.to_owned(),
             max_context: None,
-            expires_at: None,
-            minute_limit: None,
-            daily_limit: None,
+            expires_at: expires_at.clone(),
+            minute_limit,
+            daily_limit,
         })
         .collect())
 }
@@ -178,7 +230,7 @@ pub(crate) fn parse_catalog(
             require_data_array(&body)?;
             kilo_models(&body, now)
         }
-        FreeCatalogKind::OrcaRouterFree => orca_models(&body)?,
+        FreeCatalogKind::OrcaRouterFree => orca_models(&body, now)?,
     };
     models.sort_by(|a, b| a.upstream_id.cmp(&b.upstream_id));
     Ok(models)

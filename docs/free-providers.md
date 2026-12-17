@@ -78,6 +78,15 @@ poll_interval_secs = 3600      # default; how often the catalog is re-read
   `orcarouter/free` alias is never registered. This catalog needs a
   `credential` when it keeps the default gateway, because its legs dial
   `https://api.orcarouter.ai/v1`; Kilo's anonymous lanes need none.
+- **The catalog's limits ride on the lane.** A discovered leg carries what the
+  provider's catalog states for it, so a catalog edit caps or ends an offer
+  without a code edit: `kind = "orcarouter_free"` turns the package-level
+  `claim_end` into the lane's `expires_at` (0, null or absent means "no end
+  stated"; a value already past or unreadable registers nothing), a positive
+  `minute_limit` into `rpm`, and a positive `daily_limit` into one daily
+  `requests` window that resets at UTC midnight. A stated 0 means "no cap"
+  and registers exactly as an uncapped lane did, and an unreadable cap skips
+  that entry instead of falling back to unlimited.
 - **Last known good.** The discovered set is persisted to
   `llmux-free-catalogs.json` beside the config file. A failed, timed-out or
   malformed fetch changes nothing: the cached set keeps serving, and a

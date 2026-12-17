@@ -17,8 +17,8 @@ use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
     CatalogVerdict, ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
-    FixedUnit, NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
-    DEFAULT_TRIP_429S,
+    FixedUnit, FixedWindowSpec, NousState, ProviderKind, QuotaSpec, SubscriptionGuard,
+    TrafficClass, DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -1148,6 +1148,29 @@ fn load_raw(path: impl AsRef<Path>) -> Result<RawConfig, ConfigError> {
     Ok(raw)
 }
 
+/// The quota a discovered entry states: the catalog's minute cap as the leg's
+/// sliding `rpm` window and its daily cap as one fixed `requests` window whose
+/// boundaries are whole days from the epoch, so every reset falls on UTC
+/// midnight. An entry that states neither keeps the default quota, exactly as
+/// every discovered lane did before the catalog carried caps; a stated 0 is
+/// still "no cap stated" and never becomes a zero budget.
+fn discovered_quota(entry: &CachedFreeModel) -> QuotaSpec {
+    let mut quota = QuotaSpec::default();
+    if let Some(rpm) = entry.minute_limit.filter(|rpm| *rpm > 0) {
+        quota.rpm = Some(rpm);
+    }
+    if let Some(max) = entry.daily_limit.filter(|max| *max > 0) {
+        quota.fixed.push(FixedWindowSpec {
+            unit: FixedUnit::Requests,
+            max,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        });
+    }
+    quota
+}
+
 impl RawConfig {
     /// Append one canonical model with one free deployment per cached
     /// catalog entry. A name the static config (or an earlier catalog)
@@ -1272,7 +1295,10 @@ impl RawConfig {
                         upstream_model: entry.upstream_id.clone(),
                         strip_request_fields: Box::default(),
                         priority: catalog.priority.unwrap_or(0),
-                        quota: QuotaSpec::default(),
+                        // The catalog's stated caps ride on the leg, so a
+                        // catalog edit that caps or narrows an offer takes
+                        // effect on the next rebuild with no code edit.
+                        quota: discovered_quota(entry),
                         shared_quota: catalog.shared_quota.clone(),
                         timeout_ms: catalog.timeout_ms,
                         max_context: entry.max_context,
