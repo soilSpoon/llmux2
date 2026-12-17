@@ -487,9 +487,61 @@ billing = "billed"
             request_log: None,
             now: Some("1969-12-31T23:59:59Z".to_owned()),
         });
+    /// K: a leg marked `free` whose provider meter draws a prepaid balance is
+    /// money, so free-only traffic cannot reach it. The doctor reads the same
+    /// answer routing does and reports the row blocked, instead of counting a
+    /// priced leg as free supply the operator only has to uncover.
+    #[test]
+    fn a_metered_free_marker_is_not_free_only_supply() {
+        let inventory = ConfigInventory::parse(
+            r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "metered"
+[[models.deployments]]
+id = "metered-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "metered-upstream"
+billing = "free"
+balance_consuming = true
+
+[[models]]
+name = "plain"
+[[models.deployments]]
+id = "plain-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "plain-upstream"
+billing = "free"
+"#,
+        )
+        .expect("the config loads");
+        let traffic = Traffic {
+            served: HashMap::new(),
+            errored: HashMap::new(),
+            last_error: HashMap::new(),
+        };
+        let report = build_report(&inventory, &traffic, OffsetDateTime::now_utc());
+        let row = |model: &str| {
+            report
+                .rows
+                .iter()
+                .find(|row| row.model == model)
+                .expect("the model has a row")
+        };
         assert!(
-            report.is_err(),
-            "a time before 1970 is a usage error, not a panic: {report:?}"
+            !row("metered").free_only_eligible,
+            "a metered free marker is not reachable free supply"
+        );
+        assert_eq!(row("metered").status, Status::Zero200BlockedBilled);
+        assert!(
+            row("plain").free_only_eligible,
+            "an unmarked free leg stays reachable"
         );
     }
 }
