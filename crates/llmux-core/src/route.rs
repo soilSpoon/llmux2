@@ -511,8 +511,7 @@ impl Executor {
                 && !self.credential_admin_enabled(&dep.credential)
             {
                 "credential_disabled"
-            } else if llmux_types::effective_expiry(dep)
-                .is_some_and(|end| SystemTime::now() >= end)
+            } else if llmux_types::effective_expiry(dep).is_some_and(|end| SystemTime::now() >= end)
             {
                 "expired"
             } else if !self.free_account_qualifies(idx) {

@@ -5524,7 +5524,10 @@ async fn balance_gate_a_free_only_request_never_uses_a_leg_that_spends_a_balance
         .err()
         .expect("a free-only request must not spend a prepaid balance");
     assert!(
-        matches!(&error, GatewayError::AllCandidatesExhausted { attempts: 0, .. }),
+        matches!(
+            &error,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
         "{error:?}"
     );
     let calls = adapter.calls.lock().unwrap().clone();
