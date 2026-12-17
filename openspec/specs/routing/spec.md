@@ -935,7 +935,14 @@ chat, and able to admit the shared minimum-cost OpenAI chat request when the
 list is built: its credential is not disabled, it is not expired or parked as
 not-provisioned, its upstream id is not absent from a loaded live catalog,
 its context window fits that minimum-cost request, and it is not held out by
-cooldown, quota, or concurrency state. A model
+cooldown, quota, or concurrency state. Zero cost is read from the leg's
+`billing` class together with its `balance_consuming` marker: a leg marked
+`free` whose marker says the provider's meter draws a prepaid balance is
+money, not allowance, so it SHALL NOT be advertised to such a key, SHALL
+NOT count as structural free supply for its admission, and SHALL NOT be
+selected for its request. The advertisement, the pre-routing unknown-model
+gate and the routing prefilter SHALL ask that one question, so no
+deployment name is listed by hand. A model
 whose every leg is billed, or whose free legs are all unusable by that rule,
 SHALL NOT appear in that key's `/v1/models` list, while a model shared
 between free and billed legs stays listed as long as a usable free leg
@@ -1040,6 +1047,16 @@ the billed legs are narrower.
 WHEN every deployment of a model is billed and the key has no exception for it
 THEN a free-only key's `/v1/models` omits it and its requests get 404
 `model_not_found` without an upstream call.
+
+#### Scenario: A leg marked free that the meter prices is no free supply
+
+WHEN a name has one leg marked `free` with `balance_consuming = true` and one
+unmarked free leg
+THEN a free-only key's `/v1/models` lists the name with only the unmarked leg
+usable, its request never reaches the metered leg and the routing prefilter
+records `free_only_balance_consuming` for it, and when the metered leg is the
+name's only free leg the key gets 404 `model_not_found` whose record names the
+candidate, while `billing = "included"` capacity still serves the key.
 
 #### Scenario: Parked free leg keeps admission
 
