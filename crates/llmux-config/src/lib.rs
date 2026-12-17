@@ -6462,12 +6462,17 @@ billing = "free"
     /// this. An unmarked free leg keeps the name offered.
     #[test]
     fn balance_gate_a_metered_free_leg_is_no_structural_free_leg() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            std::env::set_var("LLMUX_CONFIG_BALANCE_GATE_KEY", "test-key");
+        });
         let config = r#"
 [server]
 listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_BALANCE_GATE_KEY"]
 
 [[server.key_policies]]
-key = "env:LLMUX_TEST_KEY"
+key = "env:LLMUX_CONFIG_BALANCE_GATE_KEY"
 models = ["metered", "plain"]
 free_only = true
 
@@ -6494,20 +6499,24 @@ upstream_model = "plain-upstream"
 billing = "free"
 quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
 "#;
+        // The catalog and doctor report path counts a name advertised with
+        // no usable supply.
         let inventory = ConfigInventory::parse(config).expect("the config loads");
-        let now = SystemTime::now();
-        let qualifiable = |_: llmux_types::DeploymentIdx| true;
-        assert!(
-            !inventory.has_offered_leg_with_account("metered", now, |_| true, false, qualifiable),
-            "a leg that spends a prepaid balance is no structural free leg"
-        );
-        assert!(
-            inventory.has_offered_leg_with_account("plain", now, |_| true, false, qualifiable),
-            "an unmarked free leg stays free supply"
-        );
         let advertised = inventory.advertised_without_free_leg();
         let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(names, ["metered"]);
+
+        // The server's 404 gate reads the same rule.
+        let runtime = RuntimeConfig::parse(config).expect("the runtime config loads");
+        let now = SystemTime::now();
+        assert!(
+            !runtime.has_structural_offered_leg("metered", now, |_| true, false),
+            "a leg that spends a prepaid balance is no structural free leg"
+        );
+        assert!(
+            runtime.has_structural_offered_leg("plain", now, |_| true, false),
+            "an unmarked free leg stays free supply"
+        );
     }
 
     /// A leg the provider table knows no class for is never a disagreement:
