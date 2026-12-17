@@ -1,7 +1,7 @@
 # Official free API providers
 
 Research snapshot: **2026-11-20** for the standing provider comparison; the
-temporary-offer scan was refreshed **2026-12-16** and is configured in
+temporary-offer scan was refreshed **2026-12-17** and is configured in
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml),
 a separate sample because it needs five extra provider keys the quickstart does
 not. Official pages were
@@ -83,17 +83,17 @@ poll_interval_secs = 3600      # default; how often the catalog is re-read
   candidates once their catalogs carry an explicit machine-readable free
   marker.
 
-### Offers tracked on 2026-12-16
+### Offers tracked on 2026-12-17
 
-The scan checked six sources and configured **36 temporary/free deployments**
-across five (31 live, plus five ended or parked legs), and the 2026-12-16
+The 2026-12-17 reconciliation rechecked the five configured suppliers and kept
+OpenRouter excluded. The example contains **36 temporary/free deployments**
+across those providers (31 live, plus five ended or parked legs). The 2026-12-16
 audit added **19 standing free-tier lanes** across two more: 12 Cloudflare
 Workers AI chat models live-verified with the operator's token, and 7 Kilo
-anonymous free lanes from the official catalog (three packet.ai launch
-promotions whose window has passed, and two NVIDIA legs without current free
-endpoint evidence). OpenRouter was checked but is
-deliberately unconfigured under the no-OpenRouter routing rule. They
-ship as `[[models.deployments]]` in
+anonymous free lanes from the official catalog. The parked temporary legs are
+three expired Packet promotions, NVIDIA Mistral Large 4 after shutdown, and
+NVIDIA Qwen4, whose model page says `Free Endpoint: Not available` [N4].
+The providers ship as `[[models.deployments]]` in
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml),
 not in the quickstart example: the loader resolves every credential at startup, so
 mixing them into `examples/llmux.example.toml` would make the llama-70b quickstart
@@ -107,9 +107,9 @@ guard rather than a verified entitlement.
 | Source | Live deployments in the example | Free window and configured guard |
 | --- | --- | --- |
 | XPLabs / Experiential free core and launch promos | `explabs-gpt-6-luna`, `explabs-deepseek-v4.1-flash`, `explabs-deepseek-v4.1-flash-1214-uncensored` | Recurring free plan for card/payment-verified organizations: 10 RPM / 250K input TPM per model and 1M tokens/day per account [XE1]. Shared core guard `rpm = 10`, `tpm = 250000`, `tpd = 900000`; no expiry. The upstream uses the documented `<slug>:free` spelling so the provider stops at the free allowance instead of continuing on credits. A new DeepSeek V4.1 Flash 1214 Uncensored free-launch lane is served only as `deepseek-v4.1-flash-1214-uncensored:free`, with provider cost caps but no published end date or request rate; it uses a separate conservative `rpm = 10` guard and the scan tracker's short `2026-12-19T00:00:00Z` expiry. The old `platform.xplabs.ai` host now redirects to `platform.experientiallabs.ai/models`, and the Experiential docs host is live. The directory still lists `gpt-6-luna-decisions:free`, but that model serves only `POST /v1/decisions` — "not a chat or streaming model" — so it is not configured. |
-| packet.ai Token Factory | Ended/parked: `packet-deepseek-v4.1-flash`, `packet-minimax-m3.1-flash`, `packet-qwen2.5-1.5b-instruct` | The page still reads "Free at launch (one month), then billed per 1M tokens"; the conservative one-month end was `2026-12-16T00:00:00Z`, which has now passed, so all three deployments remain in the example only as expired lanes rather than risking paid traffic [P1]. No rate limit is published; the shared `rpm = 20` guard is moot while every packet lane is expired. |
-| OpenCode free pool | `opencode-big-pickle`, `opencode-iceman-free`, `opencode-deepseek-v4.1-flash-free`, `opencode-hy4-flash-free`, `opencode-mimo-v2.6-flash-free`, `opencode-nemotron-3.5-lightning-free`, `opencode-nemotron-3.5-super-vl-free`, `opencode-flint-v1.1-free`, `opencode-subq-savant-1.4-free`, `opencode-muse-ember-1.1-free` | Live free-priced chat IDs in the 2026-12-16 catalog, “for a limited time” with no provider end date [Z1]. No `expires_at` is configured: the scan's next recheck is only a horizon, while `expires_at` would hard-stop the route. They use the native keyless `opencode` adapter and share `rpm = 5`. Tidepool is documented but absent from the live catalog, so it is not configured. `jev-1.13-free` still appears at zero price in the catalog but is typed `decision`, not chat, so it is not configured either. `flint-40b-free` disappeared earlier and `seaglass-alpha-free` disappeared in the 2026-12-13 scan, so their legacy deployments were removed; the new `flint-v1.1-free` plus `subq-savant-1.4-free` and `muse-ember-1.1-free` are now configured: the operator settled on 2026-12-15 that OpenCode Zen free models stay enabled whenever they actually work for free. All ten zero-priced chat lanes in the catalog are configured. |
-| NVIDIA NIM free endpoints | Live: `nvidia-kimi-k3.1-pro`, `nvidia-nemotron-3.5-bolt-e4b`, `nvidia-minimax-m3.1-flash`, `nvidia-nemotron-3.5-super-vl`, `nvidia-step-5-preview`, `nvidia-qwen4-35b-a3b`, `nvidia-nemotron-3.5-lightning`, `nvidia-laguna-xs-2.1`, `nvidia-nemotron-3-ultra`, `nvidia-nemotron-3-nano-omni`, `nvidia-inkling-2-small`, `nvidia-inkling-2-mini`. Ended/parked: `nvidia-mistral-large-4` (shutdown passed and the upstream ID is absent from the integrate catalog) and `nvidia-glm-5.3-flash` (its build.nvidia.com page still does not resolve to a model page with a Free Endpoint marker, so it carries `expires_at = 2026-12-09T00:00:00Z` instead of serving possibly billed traffic). | Each live checked model page says “Start building with a free API endpoint” / Free Endpoint Available [N4]. Mistral Large 4's announced shutdown at 2026-12-15 09:00 UTC has passed and the deployment remains expired from one hour earlier. No numerical official limit is published for the live endpoints; shared conservative guard `rpm = 20`. Special-purpose or non-chat free endpoints seen in the same pass (embed, translate, safety, starcoder2, cosmos, gliner, ising, nvclip) are not configured. Gemma 3 chat IDs are in the integrate catalog but their pages carry no free-endpoint marker, so they are not configured. |
+| packet.ai Token Factory | Ended/parked: `packet-deepseek-v4.1-flash`, `packet-minimax-m3.1-flash`, `packet-qwen2.5-1.5b-instruct` | The current page says models are billed per 1M tokens from a Packet balance and that launch prices are 50% off for a limited time; it no longer documents a free month [P1]. The conservative one-month end was `2026-12-16T00:00:00Z`, so all three example lanes remain expired. No rate limit is published; the shared `rpm = 20` guard is moot while every Packet lane is expired. |
+| OpenCode free pool | `opencode-big-pickle`, `opencode-iceman-free`, `opencode-deepseek-v4.1-flash-free`, `opencode-hy4-flash-free`, `opencode-mimo-v2.6-flash-free`, `opencode-nemotron-3.5-lightning-free`, `opencode-nemotron-3.5-super-vl-free`, `opencode-flint-v1.1-free`, `opencode-subq-savant-1.4-free`, `opencode-muse-ember-1.1-free` | The 2026-12-17 catalog lists ten chat IDs with explicit zero input and output prices; the docs say “for a limited time” and publish no end date [Z1]. No `expires_at` is configured: the scan's next recheck is only a horizon, while `expires_at` would hard-stop the route. The native keyless `opencode` adapter discovers catalog entries and shares `rpm = 5`. Tidepool is documented but absent from the live catalog; `jev-1.13-free` is zero-priced but typed `decision`, not chat. All ten zero-priced chat lanes are configured. |
+| NVIDIA NIM free endpoints | Live: `nvidia-kimi-k3.1-pro`, `nvidia-nemotron-3.5-bolt-e4b`, `nvidia-minimax-m3.1-flash`, `nvidia-nemotron-3.5-super-vl`, `nvidia-step-5-preview`, `nvidia-glm-5.3-flash`, `nvidia-nemotron-3.5-lightning`, `nvidia-laguna-xs-2.1`, `nvidia-nemotron-3-ultra`, `nvidia-nemotron-3-nano-omni`, `nvidia-inkling-2-small`, `nvidia-inkling-2-mini`. Ended/parked: `nvidia-mistral-large-4` (shutdown passed and its upstream ID is absent from the integrate catalog) and `nvidia-qwen4-35b-a3b` (its page says `Free Endpoint: Not available`, so its lane is scan-expired). | NVIDIA's `/v1/models` catalog lists models but has no free, price, or availability field [N3]. The GLM page's labeled field says `Free Endpoint: Available`; Qwen4's says `Free Endpoint: Not available` [N4]. Mistral Large 4's announced shutdown at 2026-12-15 09:00 UTC has passed. No numerical official limit is published for the live endpoints; shared conservative guard `rpm = 20`. Special-purpose or non-chat endpoints (embed, translate, safety, starcoder2, cosmos, gliner, ising, nvclip) are not configured. Gemma chat IDs have no Free Endpoint marker, so they are not configured. |
 | freemodel.in Free plan | `freemodel-gpt-6.2-astra`, `freemodel-gpt-6-luna`, `freemodel-grok-4.7`, `freemodel-claude-haiku-5.5`, `freemodel-glm-5.3-flash`, `freemodel-deepseek-v4.1-flash-1017` | Free plan: 1M tokens per 30-day cycle, 30 RPM, 400K TPM, 3 parallel requests [F2]. Shared guard `rpm = 30`, `tpm = 400000`, fixed 1M-token 30-day window, and `concurrent = 3` shared on the credential. `gpt-6.2-astra` counts at 1.5× per the plan page, so its effective window is ~667K model tokens. The fixed-window anchor is account-specific; edit it to the cycle start shown in the freemodel dashboard. |
 | Cloudflare Workers AI free allocation | `cf-gpt-oss-120b`, `cf-gpt-oss-20b`, `cf-llama-3.3-70b-instruct-fp8-fast`, `cf-llama-4-scout-17b`, `cf-gemma-4-26b-a4b-it`, `cf-qwen3.8-27b`, `cf-qwen2.5-coder-32b-instruct`, `cf-glm-4.7-flash`, `cf-mistral-small-3.1-24b-instruct`, `cf-gemma-sea-lion-v4-27b-it`, `cf-granite-4.0-h-micro`, `cf-phonellm-mini-alpha-2` | Recurring free allocation: 10,000 neurons/day resetting 00:00 UTC [CF1]. Every lane answered a live chat generation with the operator's token on 2026-12-16 and has a per-model neuron rate in the official pricing table. The shared guard is a fixed 30,000 tokens/day window anchored at midnight UTC plus `rpm = 20`: at the most expensive configured lane's output rate (~0.291 neurons/token for qwen3.8-27b), admitted usage within that budget cannot exceed the neuron allowance under any input/output mix. The lanes require a Workers Free account — see the caveat below. |
 | Kilo anonymous free lanes | `kilo-auto-free`, `kilo-glm-5.3-free`, `kilo-flint-v1.1-free`, `kilo-nemotron-3.5-lightning-free`, `kilo-nemotron-3.5-super-vl-free`, `kilo-nemotron-3-ultra-free`, `kilo-nemotron-3-nano-omni-free` | Documented unauthenticated access for free models at 200 requests/hour/IP [K2]; shared guard `rpm = 3` admits at most 180/hour, the closest sliding bound. Six lanes answered a live anonymous generation on 2026-12-16; `z-ai/glm-5.3:free` was upstream-429 at probe time but stays `isFree` in the official catalog. `meta/muse-ember-1.1:free` expired 2026-12-16 per the catalog's `expiration_date`, the scaledown toolcall lanes refuse chat without tools, and `~z-ai/glm-latest:free` is priced despite its suffix, so none are configured. |
@@ -134,9 +134,10 @@ Caveats that decide whether you can send real prompts to each one:
   has no adapter for, so it stays unconfigured like Clef.
 - **packet.ai Token Factory** requires account signup [P1]. Its model IDs are
   now taken from the official docs/catalog surface, but keyless unauthenticated
-  API probing is blocked, so live serving was
-  not tested. Its pricing page bills GPU rentals from a prepaid wallet; whether an
-  empty wallet blocks Token Factory after the free window is **unverified**.
+  API probing is blocked, so live serving was not tested. The current page bills
+  per 1M tokens from a Packet balance and advertises 50% launch pricing; it does
+  not document a free allowance. Whether an empty wallet blocks Token Factory
+  after the previous free window is **unverified**.
   Nothing on the page states a rate limit or a data-retention policy — both
   **unverified**.
 - **OpenCode** says “Free-tier chat models require OpenCode; use paid models or Go
@@ -157,14 +158,15 @@ Caveats that decide whether you can send real prompts to each one:
   work for free, so the entitlement boundary no longer keeps them out.
   `tinsel-alpha-free`, first seen on 2026-12-08, `flint-40b-free`, and
   `seaglass-alpha-free` are already gone from the zero-priced chat catalog.
-- **NVIDIA NIM** marks free endpoints per model, not account-wide [N4]. Some model
-  pages are trial/evaluation surfaces; do not send confidential prompts. The scan
-  checked model-page availability metadata and the official integrate catalog, not
-  successful generation with an account key. Ended markers are parked with a past
-  `expires_at` rather than deleted, so the evidence rows stay readable and the
-  legs cannot serve possibly billed traffic. Page-advertised models that the
-  integrate catalog does not serve (Deprecated flag, absent ID) are excluded
-  outright instead.
+- **NVIDIA NIM** marks free endpoints per model, not account-wide [N4]. The
+  `/v1/models` catalog lists IDs but no free, price, or availability field [N3].
+  The model pages expose a labeled `Free Endpoint` field; only that field's
+  value is treated as free-status evidence. Some pages are trial/evaluation
+  surfaces; do not send confidential prompts. The scan checked model-page
+  metadata, not successful generation with an account key. Ended, explicitly
+  not-available, or unmarked lanes are parked with a past `expires_at` rather
+  than deleted, so their evidence remains readable and they cannot serve
+  possibly billed traffic.
 - **freemodel.in** is a third-party aggregator. Its own plan page is the only
   clear entitlement; upstream provider logging, training and resale terms are
   **unverified**. The 1M cap counts prompt and reply together and requests pause
@@ -262,14 +264,14 @@ or live catalog, not a guarantee that they remain free or available.
 | Conditional: Groq | `https://api.groq.com/openai/v1`; API key [R2] | Current free-plan entitlement is account state (needs `--free-providers` evidence); the rate-limit page lists Free Plan per-model limits, e.g. `qwen/qwen3.8-27b` 10 RPM / 100 RPD / 8K TPM / 200K TPD [R1]. `openai/gpt-oss-20b`, `openai/gpt-oss-120b` [R2–3] | Do not copy historical 30 RPM/14,400 RPD into config. Organization-scoped limits [R1]; default no retention with exceptions [R4]. Resale/multi-account terms **unverified**. Chat compatible [R2]. |
 | Trial only: Cerebras | `https://api.cerebras.ai/v1`; API key [B2] | $5 credits, verified payment method, expires 30 days; explicitly no permanently free tier [B1]. `gpt-oss-120b`: 5 RPM, 30K uncached TPM, 90K total TPM, 1M TPH/TPD | Not recurring free. `qwen-3.8-27b` also listed; do not infer its separate limits from GPT-OSS. Training/resale/multi-account terms **unverified**. Chat yes. |
 | Trial only: Scaleway | Console endpoint; current base URL/auth details **unverified** in fetched quickstart [SC2] | New customers get 1,000,000 tokens, then paid [SC1]; `glm-5.3` listed | Not verified as recurring monthly. OpenAI-compatible per official product page; billing/retention/resale/multi-account details **unverified**. No ready-to-enable config until endpoint/key confirmed. |
-| Conditional: NVIDIA NIM / build.nvidia.com | `https://integrate.api.nvidia.com/v1`; Developer API key [N1, N3] | Twelve current chat model pages report **Free Endpoint Available** [N4]; Mistral Large 4's announced shutdown passed on 2026-12-15 and its upstream ID is no longer in the integrate catalog. Numerical limit **unverified**: the quickstart gives none, third parties report roughly 40 RPM for some models [N1] | Trial/evaluation use only; availability is per model. `google/gemma-4-31b-it` is now deprecated, while the Llama 3.1 8B page still says **Free Endpoint Deprecated** [N2]. Do not copy the old 1,000-credit figure into config. Terms **unverified**. Chat yes; configured with a shared `rpm = 20` guard in the example, and ended or unmarked lanes stay expired. |
+| Conditional: NVIDIA NIM / build.nvidia.com | `https://integrate.api.nvidia.com/v1`; Developer API key [N1, N3] | The model pages expose a labeled **Free Endpoint** field: GLM 5.3 Flash says **Available** and Qwen4 says **Not available**. The `/v1/models` catalog has no free, price, or availability field [N3–4]. Mistral Large 4's announced shutdown passed on 2026-12-15 and its upstream ID is absent. Numerical limit **unverified**: the quickstart gives none, third parties report roughly 40 RPM for some models [N1] | Trial/evaluation use only; availability is per model. `google/gemma-4-31b-it` is now deprecated, while the Llama 3.1 8B page still says **Free Endpoint Deprecated** [N2]. Do not copy the old 1,000-credit figure into config. Terms **unverified**. Chat yes; configured with a shared `rpm = 20` guard in the example, and ended or unmarked lanes stay expired. |
 | Hold: Mistral La Plateforme / AI Studio | `https://api.mistral.ai/v1`; API key [M1] | Current Experiment/free allowance **unverified**. `mistral-small-latest` official example | Old tier URL returned 404. Current quickstart requires a plan with API access and points to adding a payment method; limits in Admin [M1–2]. Training, resale and multi-account rules **unverified**. Chat yes, but not established free. |
 | Exclude: Hugging Face Inference Providers | `https://router.huggingface.co/v1`; HF token | Current free-user credits **None**; paid PRO $2/month [F1]. Example `deepseek-ai/DeepSeek-V3-0324` | Purchasing credits/PRO is not free. Underlying provider/model terms apply; training/resale/multi-account details **unverified**. Chat yes technically. |
 | Exclude: Chutes | Current API base/auth/model catalog **unverified** | “We do not offer a free tier at this time.” [CH1] | Pay-as-you-go, not a free replacement. Compatibility, data and resale terms **unverified** in fetched pricing page. |
 | Exclude: GitHub Models | No active endpoint/auth | Official docs say fully retired July 30, 2026 [GH1]; no current free models/limits | Do not configure legacy `models.github.ai/inference` or PAT examples. No. |
 | Hold: LLM7 | `https://api.llm7.io/v1`; dashboard API token; `default`, `fast`, `pro` selectors [L1] | No current free allowance or limits verified. Homepage advertises lower prices, not free access | First-party docs establish keyed OpenAI client support, not underlying provider authorization. Training/resale/multi-account terms and provenance **unverified**. Technically Chat yes; do not recommend until those are established. |
-| Temporary: packet.ai Token Factory | `https://api.packet.ai/v1`; account API key after signup; verification requirements unverified [P1] | The page says free at launch for one month, then billed per 1M tokens; the conservative end was the start of 2026-12-16 UTC and has passed [P1]. DeepSeek V4.1 Flash, MiniMax M3.1 Flash and Qwen2.5 1.5B remain listed, but all three example lanes are expired. Rate limit **unverified** | Ended promo, not recurring. Retention policy unstated. Chat with streaming, JSON mode and tool calling per the page. |
-| Conditional: OpenCode free pool | keyless native `opencode` adapter [Z1] | Ten free-priced chat IDs in the 2026-12-16 catalog, all “for a limited time”, no dates [Z1] | “Free-tier chat models require OpenCode”; use in llmux2 reproduces the documented client shape but does not prove outside entitlement. Privacy terms now vary by free model: several stealth lanes retain or train, and NVIDIA free endpoints use trial logging. |
+| Temporary: packet.ai Token Factory | `https://api.packet.ai/v1`; account API key after signup; verification requirements unverified [P1] | The current page bills per 1M tokens and advertises 50% launch pricing, not a free allowance. The previous conservative one-month cutoff was `2026-12-16T00:00:00Z`; all three example lanes are expired [P1]. Rate limit **unverified** | Ended promo, not recurring. Retention policy unstated. Chat with streaming, JSON mode and tool calling per the page. |
+| Conditional: OpenCode free pool | keyless native `opencode` adapter [Z1] | Ten free-priced chat IDs in the 2026-12-17 catalog, all “for a limited time”, no dates [Z1] | “Free-tier chat models require OpenCode”; use in llmux2 reproduces the documented client shape but does not prove outside entitlement. Privacy terms now vary by free model: several stealth lanes retain or train, and NVIDIA free endpoints use trial logging. |
 | Conditional: freemodel.in Free plan | `https://freemodel.in/v1`; account key [F2] | 1M tokens per 30-day cycle, prompt and reply combined, 30 RPM, 400K TPM, 3 parallel requests; `402` when spent [F2]. Six chat models are free-plan-enabled on the current free-plan page | Third-party aggregator reselling other providers' models; upstream training/resale terms are **unverified**. Not an expiry: the allowance recurs. The account-specific cycle anchor must be edited in the example's fixed quota window. |
 | Exclude: OpenRouter | `https://openrouter.ai/api/v1`; API key | Free variants exist [O1–O2], but they are not usable in llmux2 | Excluded by operator policy: route nothing through `openrouter.ai`, regardless of zero price. |
 
@@ -397,8 +399,9 @@ page only exposes account-specific limits, no number is invented.
   “If you already have an NVIDIA Developer API Key, skip to step 4.” No free quota verified there.
 - **N2** [NVIDIA Llama model](https://build.nvidia.com/meta/llama-3_1-8b-instruct):
   “Model Availability Free Endpoint Deprecated Partner Endpoint Available Download Available”.
-- **N3** [NVIDIA models](https://integrate.api.nvidia.com/v1/models): returned HTTP 200
-  model catalog; listing is not a free-generation entitlement.
+- **N3** [NVIDIA models](https://integrate.api.nvidia.com/v1/models) (retrieved
+  2026-12-17): returned 33 model entries with no `free`, `price`, or `availability`
+  field. Model-list membership is not a free-generation entitlement.
 - **M1** [Mistral API key quickstart](https://docs.mistral.ai/getting-started/quickstarts/studio/activate-and-generate-api-key):
   Requires a Mistral account “on a plan with API access — see Set up billing to add a payment method.”
   curl uses `https://api.mistral.ai/v1/chat/completions`, Bearer key, `mistral-small-latest`.
@@ -440,7 +443,7 @@ page only exposes account-specific limits, no number is invented.
   tiers are “based on total revenue received through prepaid credit purchases or successfully fulfilled invoices.”
   No current free-credit entitlement verified. Do not assume old promotions still apply.
 - **XE1** [Experiential free-models guide](https://docs.experientiallabs.ai/kb/free-models) and
-  [free directory](https://api.experientiallabs.ai/api/models?free=true) (retrieved 2026-12-16):
+  [free directory](https://api.experientiallabs.ai/api/models?free=true) (retrieved 2026-12-17):
   Free core requires a verified card or payment and covers
   `gpt-6-luna`, `deepseek-v4.1-flash` and `clef`: 10 requests and 250,000
   input tokens per minute each, plus 1 million input+output tokens per day
@@ -468,12 +471,14 @@ page only exposes account-specific limits, no number is invented.
   `tokenharbor`, `freellm:*`) marked `serving: "external"` — unverified and
   out of this scan's scope.
 - **P1** [packet.ai Token Factory](https://packet.ai/token-factory) (retrieved
-  2026-12-16): “Token Factory serves open-weight models behind an OpenAI-compatible
+  2026-12-17): “Token Factory serves open-weight models behind an OpenAI-compatible
   API.” The 2026-11-30 copy said “Every token, input and output, is free until
-  December 16, 2026”; the current page instead reads “Free at launch (one month),
-  then billed per 1M tokens”. The launch banner dates to mid-November, so
-  `2026-12-16T00:00:00Z` was the conservative expiry and has now passed. “Set
-  base_url to api.packet.ai/v1 and reuse your existing OpenAI client and prompts.”
+  December 16, 2026”; a 2026-12-16 capture said “Free at launch (one month), then
+  billed per 1M tokens”. The current page says models are “billed per 1M tokens
+  from your Packet balance” and “Launch prices are 50% off for a limited time”;
+  the discount does not establish a free allowance. The conservative cutoff,
+  `2026-12-16T00:00:00Z`, has passed. “Set base_url to api.packet.ai/v1 and reuse
+  your existing OpenAI client and prompts.”
   The model table lists `DeepSeek-V4.1-Flash-NVFP4`,
   `MiniMax-M3.1-Flash` and `Qwen2.5-1.5B-Instruct`; the detailed page carries the
   upstream IDs `nvidia/DeepSeek-V4.1-Flash-NVFP4`,
@@ -483,7 +488,7 @@ page only exposes account-specific limits, no number is invented.
   are behind a browser challenge for direct curl.
 - **Z1** [OpenCode Zen](https://opencode.ai/docs/zen/) and
   [live model catalog](https://opencode.ai/inference/v1/models) (retrieved
-  2026-12-16): “Free-tier chat models require OpenCode; use paid models or Go from
+  2026-12-17): “Free-tier chat models require OpenCode; use paid models or Go from
   other clients.” Free models are “free on OpenCode for a limited time”; no calendar
   end date is given. The catalog prices ten chat IDs at zero: `big-pickle`,
   `iceman-free`, `deepseek-v4.1-flash-free`,
@@ -500,33 +505,22 @@ page only exposes account-specific limits, no number is invented.
   Savant retains requests for misuse review; and the NVIDIA free endpoints use
   trial telemetry/improvement logging. A keyless chat request previously returned
   `429 FreeUsageLimitError`.
-- **N4** [NVIDIA build model pages](https://build.nvidia.com/models) and
+- **N4** [NVIDIA build model index](https://build.nvidia.com/models),
+  [GLM 5.3 Flash page](https://build.nvidia.com/z-ai/glm-5-3-flash),
+  [Qwen4 35B A3B page](https://build.nvidia.com/qwen/qwen4-35b-a3b) and
   [integrate catalog](https://integrate.api.nvidia.com/v1/models) (retrieved
-  2026-12-16): model pages for the live configured deployments carry “Start building
-  with a free API endpoint” and availability “Free Endpoint Available”. The scanned
-  live chat set is Kimi K3.1 Pro, Nemotron 3.5 Bolt E4B,
-  MiniMax M3.1 Flash, Nemotron 3.5 Super VL, Step 5 Preview,
-  Qwen4 35B A3B, Nemotron 3.5 Lightning, Laguna XS 2.1, Nemotron 3 Ultra, Nemotron 3 Nano
-  Omni, Inkling 2 Small and Inkling 2 Mini. Mistral Large 4's announced shutdown at
-  2026-12-15 09:00 UTC has passed; its deployment expired one hour earlier, at
-  `2026-12-15T08:00:00Z`, and its upstream ID is absent from the current integrate
-  catalog. Kimi K3.1 Pro's canonical page (`kimi-k3_1-pro`) still
-  carries a Free Endpoint marker and the upstream ID remains in the integrate
-  catalog. GLM 5.3 Flash still does not resolve
-  to a model page with a Free Endpoint marker even though its upstream ID remains
-  in the integrate catalog, so its deployment keeps the 2026-12-09 parking
-  expiry rather than serving possibly billed traffic. The Gemma 3 chat IDs in the
-  integrate catalog likewise lack a free-endpoint page marker and are not configured.
-  Nine previously page-advertised chat models — Kimi K3, GLM 5.1, GLM 5.2, Step 3.5 Flash,
-  Step 3.7 Flash, Mistral Small 4, Qwen3.5 397B, Nemotron 3 Super and Nemotron
-  3 Nano — remain absent from the catalog's 33-model list, so they are not
-  configured regardless of their page markers. The endpoint used in the
-  sample code: `https://integrate.api.nvidia.com/v1/chat/completions` with
-  `Authorization: Bearer $NVIDIA_API_KEY`. The quickstart [N1] still states no
-  numerical rate limit.
+  2026-12-17): the GLM page's labeled field reads “Free Endpoint Available”; the
+  Qwen4 page's field reads “Free Endpoint Not available”. The field label is the
+  evidence; a generic “Available” value does not establish free access. Both
+  upstream IDs appear in the integrate catalog, which has no free-status field
+  [N3]. Mistral Large 4's announced shutdown at 2026-12-15 09:00 UTC has passed;
+  its ID is absent from the catalog, and its deployment expired one hour earlier
+  at `2026-12-15T08:00:00Z`. The quickstart [N1] publishes no numerical rate
+  limit. The model pages are per-model evidence, not a machine-readable free
+  catalog.
 - **F2** [freemodel.in pricing](https://freemodel.in/pricing),
   [free plan](https://freemodel.in/docs/free-plan), [limits](https://freemodel.in/docs/rate-limits)
-  and [live models](https://freemodel.in/v1/models) (retrieved 2026-12-16): “1M
+  and [live models](https://freemodel.in/v1/models) (retrieved 2026-12-17): “1M
   tokens every 30 days”, “30 requests/min”, “400K tokens/min”, “3 parallel requests”,
   no card required, after a one-time Telegram verification. “Tokens cover both
   your prompt and the model's reply, combined”;
@@ -994,16 +988,34 @@ PASS free-cohere-eval: 1 model, 1 deployment(s), openai_compat
 Validated 7 documentation snippets with RuntimeConfig::load (placeholder env secrets; no upstream calls).
 ```
 
-The current temporary-offer example (36 scan deployments plus three Morph Ultra allowance legs) is additionally covered by the
-`shipped_examples_keep_the_free_offers_out_of_the_quickstart` parser test: it
-loads the shipped TOML with placeholder env secrets and asserts the exact
-inventory, `billing = "free"`, shared quota bindings, OpenCode keyless adapter
-shape, packet expiry timestamps, and NVIDIA expiry/parking timestamps. No live upstream calls are made.
+The current temporary-offer example is covered by the
+`shipped_examples_keep_the_free_offers_out_of_the_quickstart` parser test. It
+loads the TOML with placeholder environment values and checks structure and
+generic rules only: every free deployment states `billing = "free"` and a
+defined shared quota, plus the OpenCode and Kilo catalog sources and the
+configured quota guards. It does not pin deployment IDs, expiry dates, or exact
+route counts, so a rotated temporary offer or a changed dated inventory does not
+flip the permanent check. Alias resolution and multiple legs are covered by a
+fixed synthetic-input test instead.
 
-Parser tests within `cargo test --locked --workspace`:
+The 2026-12-17 status above (which NIM lanes were active, expired, or absent,
+including Qwen4 and Mistral Large 4) is a dated audit record, not an automated
+guarantee. No permanent test asserts that dated NIM inventory.
+Fixed catalog fixtures test explicit free signals and reject priced, unmarked,
+malformed, or expired entries. No live upstream calls are made.
+
+Checks run on 2026-12-17:
 
 ```text
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cargo fmt --all -- --check: passed
+cargo clippy --locked --workspace --all-targets -- -D warnings: passed
+cargo test --locked --workspace: passed
+cargo test --locked -p llmux2-ops: passed
+cargo test --locked -p llmux-bench: passed
+cargo test --locked -p llmux-config shipped_examples_keep_the_free_offers_out_of_the_quickstart: 1 passed
+cargo test --locked -p llmux-config structural_free_leg_ignores_billed_fallback_disabled_and_expired_legs: 1 passed
+cargo test --locked -p llmux-server --test free_catalog: 8 passed
+cargo test --locked -p llmux-config --test free_catalogs: 15 passed
 ```
 
 - **DV1** Local `devin models` catalog output on the gateway host:
