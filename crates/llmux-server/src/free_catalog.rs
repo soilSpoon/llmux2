@@ -222,10 +222,9 @@ fn orca_models(body: &Value, now: OffsetDateTime) -> Result<Vec<CachedFreeModel>
                 // `None` means some row of this alias was unreadable; a
                 // readable sibling never launders it back in.
                 lanes[index].1 = match (lanes[index].1, stated) {
-                    (Some((minute, daily)), Some((row_minute, row_daily))) => Some((
-                        narrower(minute, row_minute),
-                        narrower(daily, row_daily),
-                    )),
+                    (Some((minute, daily)), Some((row_minute, row_daily))) => {
+                        Some((narrower(minute, row_minute), narrower(daily, row_daily)))
+                    }
                     _ => None,
                 };
             }
@@ -926,8 +925,7 @@ mod tests {
                 } else {
                     json!([bad_row, good.clone(), sibling.clone()])
                 };
-                let models =
-                    orca_parsed(&orca_body(json!(0), rows), OffsetDateTime::now_utc());
+                let models = orca_parsed(&orca_body(json!(0), rows), OffsetDateTime::now_utc());
                 let ids: Vec<&str> = models
                     .iter()
                     .map(|model| model.upstream_id.as_str())

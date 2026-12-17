@@ -518,11 +518,7 @@ impl DeploymentLimits {
         Self::with_windows(windows.into(), local, spec.concurrent)
     }
 
-    fn with_windows(
-        windows: Box<[Arc<Window>]>,
-        local: usize,
-        concurrent: Option<u32>,
-    ) -> Self {
+    fn with_windows(windows: Box<[Arc<Window>]>, local: usize, concurrent: Option<u32>) -> Self {
         Self::with_route_state(
             Arc::new(RouteState::new()),
             windows,
@@ -614,7 +610,9 @@ impl DeploymentLimits {
 
     /// `shared` windows, such as a credential's quota, also bound this
     /// deployment; an owned subscription's `gate` caps its account-wide
-    /// concurrency.
+    /// concurrency. The executor hands its pre-built windows to
+    /// `with_scoped_windows` instead, so this constructor is for tests.
+    #[cfg(test)]
     pub fn with_gate(spec: QuotaSpec, shared: &[Arc<Window>], gate: Option<Arc<Gate>>) -> Self {
         let concurrent = spec.concurrent;
         let own = Window::for_quota(spec);
@@ -1268,7 +1266,9 @@ impl Window {
 
     /// Deployment-level quota windows. A request larger than the limit is
     /// admitted on an empty window so an undersized quota cannot deadlock an
-    /// idle deployment.
+    /// idle deployment. Only the test constructors above build them; an
+    /// executor builds a leg's windows with `for_leg`.
+    #[cfg(test)]
     pub fn for_quota(spec: QuotaSpec) -> Vec<Arc<Self>> {
         Self::windows(spec, false)
     }
@@ -1947,8 +1947,7 @@ mod tests {
     #[test]
     fn a_quota_refusal_does_not_escalate_a_sibling_account_s_backoff() {
         let route = DeploymentLimits::new(QuotaSpec::default());
-        let sibling =
-            route.on_route_of(Window::for_quota(QuotaSpec::default()), 0, None);
+        let sibling = route.on_route_of(Window::for_quota(QuotaSpec::default()), 0, None);
         let (default, max, quota_max) = (
             Duration::from_secs(1),
             Duration::from_secs(5),
