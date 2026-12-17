@@ -50,6 +50,17 @@ pub trait ProviderAdapter: Send + Sync + 'static {
         true
     }
 
+    /// Whether a deployment-scoped quota refusal from this deployment belongs
+    /// to the exact upstream supply unit (provider, credential, static
+    /// headers, base URL, upstream model) rather than only to this configured
+    /// row. The default preserves the route-local cooldown contract; an
+    /// adapter opts in only when its own provider signal is scoped that way,
+    /// and reads the scope from the route identity, never from a provider or
+    /// endpoint list.
+    fn deployment_quota_parks_supply_unit(&self, _dep: &Deployment) -> bool {
+        false
+    }
+
     async fn build_request(
         &self,
         req: &GatewayRequest,
@@ -138,6 +149,13 @@ pub trait ProviderAdapter: Send + Sync + 'static {
             dep.upstream_model.clone()
         }
     }
+}
+
+/// Whether this leg pins one upstream model. A `*` row forwards the request's
+/// own model (`upstream_model_for_attempt`) and so names no supply unit of its
+/// own: a refusal it reports keeps the route-local cooldown.
+pub fn pins_upstream_model(dep: &Deployment) -> bool {
+    dep.upstream_model.as_ref() != "*"
 }
 
 /// Request id carried in upstream response headers.

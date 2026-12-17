@@ -113,13 +113,39 @@ impl ObservedWindow {
 /// It is kept apart from [`DeploymentLimits`] because the two are keyed
 /// differently: limits are shared across header-only variants of a route,
 /// while a header such as `OpenAI-Organization` can select another budget.
-/// Lock order is slot, then the limits' admission lock, then windows.
+/// The same identity also carries a deployment-scoped quota park, so every
+/// configured alias of one supply unit stops sending together.
+/// Lock order is the supply-unit park, then the slot, then the limits'
+/// admission lock, then windows.
 #[derive(Clone, Default)]
-pub(super) struct ObservedSlot(Arc<Mutex<Option<ObservedWindow>>>);
+pub(super) struct ObservedSlot {
+    window: Arc<Mutex<Option<ObservedWindow>>>,
+    deployment_quota_until: Arc<Mutex<Option<Instant>>>,
+}
 
 impl ObservedSlot {
     fn lock(&self) -> MutexGuard<'_, Option<ObservedWindow>> {
-        self.0.lock().unwrap_or_else(|err| err.into_inner())
+        self.window.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn deployment_quota_lock(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.deployment_quota_until
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Parks every binding that resolves to this exact upstream supply unit
+    /// after one of them reports deployment-scoped quota exhaustion.
+    pub fn park_deployment_quota(&self, until: Instant) {
+        let mut parked = self.deployment_quota_lock();
+        if (*parked).is_none_or(|current| current < until) {
+            *parked = Some(until);
+        }
+    }
+
+    /// When the supply unit's deployment quota returns, if it is parked now.
+    pub fn deployment_quota_until(&self, now: Instant) -> Option<Instant> {
+        (*self.deployment_quota_lock()).filter(|until| *until > now)
     }
 
     /// A reported request budget with a reset becomes the window admissions
@@ -159,14 +185,20 @@ impl ObservedSlot {
             .map(|window| window.reset_at)
     }
 
-    /// Runs `admit` only while the budget has room and charges one upstream
-    /// send when it succeeds; the slot stays locked across both, so
-    /// concurrent admissions on the route cannot overspend the budget.
+    /// Runs `admit` only while the unit is not parked and the budget has
+    /// room, and charges one upstream send when it succeeds; the park and the
+    /// slot stay locked across admission, so a concurrent quota answer cannot
+    /// slip a duplicate route past the check and the route cannot overspend
+    /// the budget.
     pub fn admit<T>(
         &self,
         admit: impl FnOnce() -> Result<T, AdmissionDenial>,
     ) -> Result<T, AdmissionDenial> {
         let now = Instant::now();
+        let parked = self.deployment_quota_lock();
+        if (*parked).is_some_and(|until| until > now) {
+            return Err(AdmissionDenial::Cooldown);
+        }
         let mut slot = self.lock();
         let live = slot.as_mut().filter(|window| now < window.reset_at);
         if live.as_ref().is_some_and(|window| window.spent(now)) {
@@ -176,6 +208,8 @@ impl ObservedSlot {
         if let Some(window) = live {
             window.admitted_since = window.admitted_since.saturating_add(1);
         }
+        drop(slot);
+        drop(parked);
         Ok(admitted)
     }
 }

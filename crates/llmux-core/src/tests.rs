@@ -107,6 +107,10 @@ impl ProviderAdapter for Adapter {
             .unwrap_or_else(|| dep.upstream_model.clone())
     }
 
+    fn deployment_quota_parks_supply_unit(&self, dep: &Deployment) -> bool {
+        llmux_types::pins_upstream_model(dep)
+    }
+
     async fn build_request(
         &self,
         req: &GatewayRequest,
@@ -4474,6 +4478,149 @@ async fn committed_stream_deployment_quota_cools_only_that_deployment_without_re
         "the same credential's sibling deployment stays eligible"
     );
     assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn deployment_supply_quota_parks_every_alias_of_one_unit() {
+    let reset = SystemTime::now() + Duration::from_millis(250);
+    let (executor, adapter, _, _server) =
+        fixture_supply_aliases(["upstream", "upstream", "other"]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(reset),
+            body: Bytes::new(),
+        });
+
+    let first = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.deployment.as_ref(), "dep2");
+    let served = supply_calls(&adapter);
+    assert_eq!(
+        served,
+        ["dep0", "dep2"],
+        "the second alias of the refusing unit is skipped, not retried"
+    );
+
+    executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    let during = supply_calls(&adapter);
+    assert_eq!(
+        during,
+        ["dep0", "dep2", "dep2"],
+        "neither alias of the parked unit is retried while the supply park is active"
+    );
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let recovered = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.deployment.as_ref(),
+        "dep0",
+        "the unit becomes eligible again after its park expires"
+    );
+}
+
+#[tokio::test]
+async fn deployment_supply_park_is_only_for_deployment_quota_refusals() {
+    let (executor, adapter, _, _server) =
+        fixture_supply_aliases(["upstream", "upstream", "other"]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::RateLimited { retry_after: None });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        supply_calls(&adapter),
+        ["dep0", "dep1"],
+        "a rate limit cools only the deployed leg; the alias keeps serving"
+    );
+}
+
+#[tokio::test]
+async fn deployment_supply_park_keeps_catch_all_rows_route_local() {
+    let (executor, adapter, _, _server) = fixture_supply_aliases(["*", "*", "other"]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
+            body: Bytes::new(),
+        });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        supply_calls(&adapter),
+        ["dep0", "dep1"],
+        "a `*` row names no unit of its own, so its refusal leaves the alias eligible"
+    );
+}
+
+/// dep0 and dep1 resolve to one supply unit (provider, credential, static
+/// headers, base URL and upstream model) but bind different local quotas;
+/// dep2 is a separate unit that keeps serving.
+async fn fixture_supply_aliases(upstreams: [&str; 3]) -> Fixture {
+    fixture_shared_group(
+        &[("a", &[0, 1, 2])],
+        &[],
+        [None; 3],
+        ["first", "first", "second"],
+        upstreams,
+        [
+            Default::default(),
+            llmux_types::QuotaSpec {
+                rpm: Some(5),
+                ..Default::default()
+            },
+            Default::default(),
+        ],
+        None,
+    )
+    .await
+}
+
+fn supply_calls(adapter: &Adapter) -> Vec<String> {
+    adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect()
 }
 
 #[tokio::test]

@@ -1014,6 +1014,17 @@ impl ProviderAdapter for OpenAiCompat {
         documented_provider_error_code(dep, error)
     }
 
+    /// This adapter reports `DeploymentQuotaExhausted` only for a
+    /// provider-structured code that names one upstream model's allowance
+    /// (Alibaba's `AllocationQuota.FreeTierOnly`, DeepAI's `theos_insufficient`).
+    /// That allowance belongs to the exact supply unit the route identity
+    /// names, so every alias of it parks together. The scope is read from the
+    /// route identity (`pins_upstream_model`) and this adapter's own provider
+    /// kind, never from a provider, model or endpoint list.
+    fn deployment_quota_parks_supply_unit(&self, dep: &Deployment) -> bool {
+        dep.provider == self.kind && llmux_types::pins_upstream_model(dep)
+    }
+
     fn observe_limits(&self, headers: &HeaderMap) -> Option<LimitObservation> {
         let count = |name| {
             headers

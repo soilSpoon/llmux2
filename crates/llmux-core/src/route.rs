@@ -1144,6 +1144,11 @@ impl Executor {
                 })),
             ) => cool_deployment(
                 &attempt.binding.limits,
+                &attempt.binding.observed,
+                attempt
+                    .binding
+                    .adapter
+                    .deployment_quota_parks_supply_unit(attempt.dep),
                 reset_at,
                 self.cfg.cooldown.default,
                 self.cfg.cooldown.max,
