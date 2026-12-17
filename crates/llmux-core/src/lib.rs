@@ -4363,4 +4363,3 @@ mod balance_spent_writer_tests {
         }
     }
 }
-
