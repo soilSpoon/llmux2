@@ -406,7 +406,10 @@ shared_quota = "opencode-free"
         .get("orcarouter-deepseek-deepseek-v4.1-flash-1214-free")
         .expect("discovered model registered");
     let deployment = &config.deployments[config.models[index].deployments[0].0 as usize];
-    assert_eq!(deployment.base_url.as_str(), "https://api.orcarouter.ai/v1");
+    assert_eq!(
+        deployment.base_url.to_string(),
+        "https://api.orcarouter.ai/v1"
+    );
     assert_eq!(deployment.billing, llmux_types::Billing::Free);
 }
 
