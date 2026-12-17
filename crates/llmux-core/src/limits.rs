@@ -560,7 +560,7 @@ impl DeploymentLimits {
         concurrent: Option<u32>,
         gate: Option<Arc<Gate>>,
     ) -> Self {
-        Self::with_windows(windows.into(), local, concurrent, gate)
+        Self::with_windows(windows.into(), local, concurrent).gate(gate)
     }
 
     /// The windows and the concurrency cap of this limit set on the route
