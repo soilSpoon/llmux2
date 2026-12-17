@@ -125,8 +125,7 @@ pub(super) fn step(
 /// 27B, the 1017 model) must never be generated while the account is overdrawn, so expansion
 /// drops them before limits, availability scans or ordering ever see them.
 pub(super) fn free_model(model: &str, extra: &[(String, String)]) -> bool {
-    FREE.iter().any(|(_, free)| *free == model)
-        || extra.iter().any(|(_, id)| id == model)
+    FREE.iter().any(|(_, free)| *free == model) || extra.iter().any(|(_, id)| id == model)
 }
 
 /// Places `free` first (after the verified Morph route in fast combos). Declared legs for the

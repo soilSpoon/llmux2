@@ -1191,7 +1191,8 @@ impl Expander<'_> {
                     ));
                     continue;
                 }
-                if c.base_url == xplabs::BASE_URL && !xplabs::free_model(&model, &self.policy.xplabs_free)
+                if c.base_url == xplabs::BASE_URL
+                    && !xplabs::free_model(&model, &self.policy.xplabs_free)
                 {
                     self.warnings.push(format!(
                         "combo {name} step {index}: dropped billed XPLabs route {model}"

@@ -428,6 +428,8 @@ impl Policy {
                 .map(crate::google_tier::State::load)
                 .transpose()?,
             deepai_code_token: options.deepai_code_token_file.map(reference).transpose()?,
+            // Filled from the sidecar beside the emitted config by the caller.
+            xplabs_free: Vec::new(),
         })
     }
 
