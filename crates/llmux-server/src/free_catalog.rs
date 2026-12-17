@@ -136,6 +136,10 @@ fn orca_stated_cap(value: Option<&Value>) -> Option<Option<u32>> {
     }
 }
 
+/// One alias's merged statement of both counters. `None` means at least one
+/// row of that alias stated a cap the parser could not read.
+type AliasCaps = Option<(Option<u32>, Option<u32>)>;
+
 /// The tighter of two rows' statements of one counter: 0 states no cap and
 /// never narrows a sibling, otherwise the smaller positive count is the
 /// allowance the package can actually promise.
@@ -205,7 +209,7 @@ fn orca_models(body: &Value, now: OffsetDateTime) -> Result<Vec<CachedFreeModel>
     // alias ambiguous: registering it would trade a cap the parser cannot
     // read for an unlimited lane, so nothing registers for that alias.
     // Every answer is independent of the order the rows arrive in.
-    let mut lanes: Vec<(&str, Option<(Option<u32>, Option<u32>)>)> = Vec::new();
+    let mut lanes: Vec<(&str, AliasCaps)> = Vec::new();
     for entry in models {
         let Some(alias) = orca_free_alias(entry) else {
             continue;
@@ -852,10 +856,7 @@ mod tests {
             [wide.clone(), narrow.clone()],
             [narrow.clone(), wide.clone()],
         ] {
-            let models = orca_parsed(
-                &orca_body(json!(0), json!(rows)),
-                OffsetDateTime::now_utc(),
-            );
+            let models = orca_parsed(&orca_body(json!(0), json!(rows)), OffsetDateTime::now_utc());
             assert_eq!(
                 models.len(),
                 1,
