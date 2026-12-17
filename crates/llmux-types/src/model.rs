@@ -221,6 +221,13 @@ pub enum ChatRequestField {
     Provider,
     ServiceTier,
     WebSearchOptions,
+    /// The whole nested `extra_body` object: aggregators read the client
+    /// fallbacks and route hints inside it as the same spend knobs as the
+    /// top-level fields.
+    ExtraBody,
+    /// A top-level routing hint an aggregator accepts as a fallback/spend
+    /// knob.
+    Route,
 }
 
 #[derive(Debug)]

@@ -404,8 +404,9 @@ pub(crate) fn rewrite_model(body: &Bytes, model: &str) -> Result<Bytes, BuildErr
 }
 
 /// Client-controlled spend knobs — paid model fallbacks (`models`), billed
-/// addons (`plugins`, `web_search_options`), and provider/tier overrides
-/// (`provider`, `service_tier`) — can cost money even when the rewritten
+/// addons (`plugins`, `web_search_options`), provider/tier overrides
+/// (`provider`, `service_tier`) and fallback routing (`route`, the whole
+/// nested `extra_body` object) — can cost money even when the rewritten
 /// `model` is free, so free and owned-subscription legs always drop them on
 /// top of the deployment's configured strips. An owned subscription is
 /// flat-rate capacity reached by free-only keys; these knobs would spend
@@ -416,6 +417,8 @@ const FREE_STRIP_FIELDS: &[ChatRequestField] = &[
     ChatRequestField::Provider,
     ChatRequestField::ServiceTier,
     ChatRequestField::WebSearchOptions,
+    ChatRequestField::ExtraBody,
+    ChatRequestField::Route,
 ];
 
 fn strip_fields(dep: &Deployment) -> Cow<'_, [ChatRequestField]> {
@@ -457,6 +460,8 @@ pub(crate) fn strip_request_fields(
             ChatRequestField::Provider => "provider",
             ChatRequestField::ServiceTier => "service_tier",
             ChatRequestField::WebSearchOptions => "web_search_options",
+            ChatRequestField::ExtraBody => "extra_body",
+            ChatRequestField::Route => "route",
             ChatRequestField::ReasoningEffort => {
                 if let Some(mut object) = fields
                     .get("reasoning")
@@ -5208,7 +5213,7 @@ mod tests {
             model: "alias".into(),
             stream: false,
             body: Bytes::from_static(
-                br#"{"model":"alias","models":["google/test:free","openai/paid-model"],"plugins":[{"id":"web","engine":"exa"}],"provider":{"only":["PaidProvider"],"allow_fallbacks":true},"service_tier":"priority","web_search_options":{"search_context_size":"high"},"transforms":["middle-out"],"messages":[]}"#,
+                br#"{"model":"alias","models":["google/test:free","openai/paid-model"],"plugins":[{"id":"web","engine":"exa"}],"provider":{"only":["PaidProvider"],"allow_fallbacks":true},"service_tier":"priority","web_search_options":{"search_context_size":"high"},"route":"fallback","extra_body":{"models":["google/test:free","openai/paid-model"],"route":"fallback"},"transforms":["middle-out"],"messages":[]}"#,
             ),
             est_input_tokens: 0,
             anthropic_headers: HeaderMap::new(),
@@ -5236,6 +5241,10 @@ mod tests {
             "provider",
             "service_tier",
             "web_search_options",
+            // An aggregator reads these as the same spend knobs as the
+            // fields above, whether top-level or nested in `extra_body`.
+            "route",
+            "extra_body",
         ] {
             assert!(body.get(field).is_none(), "{field}");
         }
@@ -5260,6 +5269,8 @@ mod tests {
             "provider",
             "service_tier",
             "web_search_options",
+            "route",
+            "extra_body",
         ] {
             assert!(body.get(field).is_none(), "owned_subscription {field}");
         }
@@ -5290,6 +5301,16 @@ mod tests {
         assert_eq!(
             body["web_search_options"],
             serde_json::json!({"search_context_size": "high"})
+        );
+        // A billed leg spends the operator's own money by design, so the
+        // client's route and extra_body pass through untouched.
+        assert_eq!(body["route"], "fallback");
+        assert_eq!(
+            body["extra_body"],
+            serde_json::json!({
+                "models": ["google/test:free", "openai/paid-model"],
+                "route": "fallback"
+            })
         );
     }
 

@@ -999,8 +999,12 @@ carries `x-llmux-free-only: true`: that explicit header SHALL override the
 key's opt-in for both routing and `GET /v1/models`, and a `GET /v1/models`
 carrying it SHALL list only models with a usable free leg, whatever the key.
 On an OpenAI-compatible owned leg, the client spend knobs that free legs drop
-(`models`, `plugins`, `provider`, `service_tier`, `web_search_options`)
-SHALL also be dropped. The opt-in SHALL NOT change
+(`models`, `plugins`, `provider`, `service_tier`, `web_search_options`,
+`route`, and the whole `extra_body` object, whose nested `models` and `route`
+reach an aggregator as the same knobs)
+SHALL also be dropped. The same list SHALL be dropped on every
+`billing = "free"` leg, top-level `route` and the whole `extra_body` object
+included, so a nested fallback can never spend on a free deployment. The opt-in SHALL NOT change
 which canonical model a leg serves: an owned leg configured under one model
 never serves a request for another.
 
@@ -1022,3 +1026,10 @@ upstream; with the header absent or `false` the key's opt-in applies.
 WHEN the opted-in key requests a model whose only leg is billed, while an
 owned leg exists on a different version of that family
 THEN the request fails without an upstream call.
+
+#### Scenario: Nested spend knobs never reach a free upstream
+
+WHEN a free or owned-subscription leg receives `route` or `extra_body` with
+client fallback models
+THEN the upstream body carries neither field, while an identically configured
+billed leg keeps them.
