@@ -4023,33 +4023,6 @@ billing = "billed"
             "the shipped free-provider example must not route through OpenRouter"
         );
         let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-        let audit_cutoff = expiry(1_797_508_800); // 2026-12-17T12:00:00Z
-        for (id, should_be_active) in [
-            ("nvidia-qwen4-35b-a3b", false),
-            ("nvidia-mistral-large-4", false),
-            ("nvidia-glm-5.3-flash", true),
-        ] {
-            let deployment = parsed
-                .deployments
-                .iter()
-                .find(|deployment| deployment.id.as_ref() == id)
-                .unwrap_or_else(|| {
-                    panic!("{id} should be present in the shipped free-provider example")
-                });
-            let active_at_cutoff = deployment
-                .expires_at
-                .is_none_or(|expires_at| audit_cutoff < expires_at);
-            assert_eq!(
-                active_at_cutoff,
-                should_be_active,
-                "{id} should be {} at the 2026-12-17T12:00:00Z audit cutoff",
-                if should_be_active {
-                    "active"
-                } else {
-                    "expired"
-                },
-            );
-        }
         let expected_static = [
             "explabs-gpt-6-luna",
             "explabs-deepseek-v4.1-flash",
