@@ -6,7 +6,8 @@ use bytes::Bytes;
 use http::{header, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{
-    http_client, is_https_or_loopback_http, AuthError, AuthMaterial, CredentialSource, HttpClient,
+    http_client, is_https_or_loopback_http, AccountIdentity, AuthError, AuthMaterial,
+    CredentialSource, HttpClient,
 };
 use serde::Deserialize;
 use std::{
@@ -104,6 +105,9 @@ struct Inner {
     sidecar_open: Arc<Semaphore>,
     token_read: Arc<Semaphore>,
     changed: Notify,
+    /// The account a rebuild compares, captured before the refresh token moved
+    /// into the rotating state.
+    identity: AccountIdentity,
 }
 
 /// A cached credential source. `start` fetches the initial token; subsequent
@@ -132,6 +136,21 @@ impl OAuthCredentialSource {
         {
             return Err(AuthError::RefreshFailed);
         }
+        // The account a rebuild compares: the token endpoint, the client, the
+        // field the bearer is read from and the refresh token's home. The
+        // access token is deliberately absent because it changes on every
+        // exchange. A sidecar file is named by its path, since a rotated token
+        // lands there; without one, the configured refresh token is the anchor.
+        let identity = AccountIdentity::from_coordinates([
+            "oauth".to_owned(),
+            config.token_url.clone(),
+            config.client_id.clone(),
+            config.token_field.clone(),
+            match &config.refresh_token_path {
+                Some(path) => format!("refresh-file:{}", path.display()),
+                None => format!("refresh-token:{}", config.refresh_token),
+            },
+        ]);
         let refresh_token = std::mem::take(&mut config.refresh_token);
         let last_disk_token = config
             .refresh_token_path
@@ -152,6 +171,7 @@ impl OAuthCredentialSource {
             }),
             sidecar_open: Arc::new(Semaphore::new(1)),
             token_read: Arc::new(Semaphore::new(1)),
+            identity,
         });
         inner.refresh().await?;
         let task = tokio::spawn(background(Arc::downgrade(&inner)));
@@ -179,6 +199,10 @@ impl CredentialSource for OAuthCredentialSource {
 
     async fn refresh(&self) -> Result<(), AuthError> {
         self.inner.refresh().await
+    }
+
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        Some(self.inner.identity.clone())
     }
 }
 
@@ -497,7 +521,7 @@ async fn background(weak: Weak<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{extract::State, routing::post, Router};
+    use axum::{extract::State, routing::post, Json, Router};
     use llmux_testkit::TestServer;
     use std::sync::atomic::AtomicBool;
 
@@ -1027,5 +1051,89 @@ mod tests {
             OAuthCredentialSource::start(config).await,
             Err(AuthError::RefreshFailed)
         ));
+    }
+
+    /// A token endpoint that issues a new access token, and a new refresh
+    /// token, on every exchange, as a provider does each time the refresh
+    /// token is presented again.
+    async fn rotating_endpoint() -> TestServer {
+        let issued = Arc::new(AtomicU64::new(0));
+        let endpoint_issued = Arc::clone(&issued);
+        TestServer::start(Router::new().route(
+            "/token",
+            post(move || {
+                let issued = Arc::clone(&endpoint_issued);
+                async move {
+                    let index = issued.fetch_add(1, Ordering::Relaxed);
+                    Json(serde_json::json!({
+                        "access_token": format!("access-{index}"),
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": format!("rotated-{index}"),
+                    }))
+                }
+            }),
+        ))
+        .await
+        .unwrap()
+    }
+
+    /// The account is not the access token: every exchange issues a new one,
+    /// and a rebuild must still carry the spent window of the same account.
+    #[tokio::test]
+    async fn an_account_identity_survives_a_rotated_access_token() {
+        let server = rotating_endpoint().await;
+        let url = format!("{}/token", server.url());
+        let source = |client: &str, refresh: &str| {
+            OAuthCredentialSource::start(OAuthConfig::new(
+                url.clone(),
+                client.into(),
+                refresh.into(),
+            ))
+        };
+        let first = source("fix4-client", "refresh-secret").await.unwrap();
+        let second = source("fix4-client", "refresh-secret").await.unwrap();
+        // The bearer really rotated, so the material would read as a new
+        // account.
+        assert!(first.current().unwrap() != second.current().unwrap());
+        assert!(first.account_identity() == second.account_identity());
+
+        // A different refresh token, or a different client, is another
+        // account even at the same endpoint.
+        let other_token = source("fix4-client", "another-refresh").await.unwrap();
+        assert!(first.account_identity() != other_token.account_identity());
+        let other_client = source("another-client", "refresh-secret").await.unwrap();
+        assert!(first.account_identity() != other_client.account_identity());
+    }
+
+    /// A sidecar file is the account: the refresh token it carries rotates
+    /// inside it, while a different file names a different account.
+    #[tokio::test]
+    async fn an_account_identity_names_the_sidecar_file_not_its_token() {
+        let server = rotating_endpoint().await;
+        let url = format!("{}/token", server.url());
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one");
+        let two = dir.path().join("two");
+        std::fs::write(&one, "file-secret").unwrap();
+        std::fs::write(&two, "file-secret").unwrap();
+        let source = |path: &std::path::Path| {
+            let mut config =
+                OAuthConfig::new(url.clone(), "fix4-client".into(), "file-secret".into());
+            config.refresh_token_path = Some(path.to_path_buf());
+            OAuthCredentialSource::start(config)
+        };
+        let first = source(&one).await.unwrap();
+        let second = source(&one).await.unwrap();
+        // The exchange wrote a rotated token back into the shared file.
+        assert_eq!(
+            std::fs::read_to_string(&one).unwrap(),
+            "rotated-1",
+            "the second source must have rotated the shared sidecar"
+        );
+        assert!(first.current().unwrap() != second.current().unwrap());
+        assert!(first.account_identity() == second.account_identity());
+        let elsewhere = source(&two).await.unwrap();
+        assert!(first.account_identity() != elsewhere.account_identity());
     }
 }

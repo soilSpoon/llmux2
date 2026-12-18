@@ -29,11 +29,59 @@ pub enum AuthMaterial {
     None,
 }
 
+/// What a rebuild compares to decide whether two credential sources stand for
+/// the same upstream account. A source that rotates its bearer names the
+/// account by coordinates that do not rotate with it; every other source falls
+/// back to the material it sends.
+///
+/// Deliberately not `Debug` or `Display`: an identity may hold a secret, so it
+/// may only ever be compared.
+#[derive(Clone, PartialEq)]
+pub struct AccountIdentity {
+    parts: Vec<IdentityPart>,
+}
+
+#[derive(Clone, PartialEq)]
+enum IdentityPart {
+    Material(AuthMaterial),
+    Coordinate(Arc<str>),
+}
+
+impl AccountIdentity {
+    /// The material a source sends now: how a rebuild compared a credential
+    /// before a source could name its account.
+    pub fn from_material(material: AuthMaterial) -> Self {
+        Self {
+            parts: vec![IdentityPart::Material(material)],
+        }
+    }
+
+    /// An account named by coordinates that survive a token rotation, such as
+    /// the token endpoint, the client and the refresh token's home.
+    pub fn from_coordinates(parts: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            parts: parts
+                .into_iter()
+                .map(|part| IdentityPart::Coordinate(part.into()))
+                .collect(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait CredentialSource: Send + Sync {
     fn current(&self) -> Result<AuthMaterial, AuthError>;
 
     async fn refresh(&self) -> Result<(), AuthError>;
+
+    /// The upstream account this source speaks for, when it can name one now.
+    /// A rebuild carries a leg's spent allowance only across the same account.
+    /// The default is the material the source sends, so a source that cannot
+    /// tell its token apart from a rotation keeps the behaviour it had; a
+    /// source whose token rotates names its account with `from_coordinates`.
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        self.current().ok().map(AccountIdentity::from_material)
+    }
 }
 
 #[async_trait]

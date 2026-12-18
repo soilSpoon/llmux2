@@ -12465,3 +12465,117 @@ async fn a_committed_stream_auth_error_uses_the_live_leg_expiry() {
         "the shared credential stays enabled"
     );
 }
+
+/// A test source that sends a new bearer on every call while naming one
+/// account, as an OAuth source does across a reload.
+struct RotatingAccount {
+    identity: AccountIdentity,
+    issued: AtomicUsize,
+}
+
+#[async_trait]
+impl CredentialSource for RotatingAccount {
+    fn current(&self) -> Result<AuthMaterial, AuthError> {
+        Ok(AuthMaterial::Bearer(
+            format!("access-{}", self.issued.fetch_add(1, Ordering::Relaxed)).into(),
+        ))
+    }
+
+    async fn refresh(&self) -> Result<(), AuthError> {
+        Ok(())
+    }
+
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        Some(self.identity.clone())
+    }
+}
+
+/// A test source that names no account of its own: the trait default compares
+/// the material it sends.
+struct SentBearer(AuthMaterial);
+
+#[async_trait]
+impl CredentialSource for SentBearer {
+    fn current(&self) -> Result<AuthMaterial, AuthError> {
+        Ok(self.0.clone())
+    }
+
+    async fn refresh(&self) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
+    let provider = ProviderKind("openai_compat".into());
+    let plain: http::Uri = "http://127.0.0.1:9/v1".parse().unwrap();
+    let slashed: http::Uri = "http://127.0.0.1:9/v1/".parse().unwrap();
+    let other_endpoint: http::Uri = "http://127.0.0.1:9/v2".parse().unwrap();
+    let account = |label: &str| RotatingAccount {
+        identity: AccountIdentity::from_coordinates([label.to_owned()]),
+        issued: AtomicUsize::new(0),
+    };
+    let first = account("account-a");
+    let second = account("account-a");
+    let other = account("account-b");
+    let subject = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &plain,
+        identity: first.account_identity(),
+    };
+
+    // Two builds of one account: a new bearer and the endpoint respelled with
+    // the trailing slash the adapters trim, so the spend carries.
+    assert!(
+        first.current().unwrap() != second.current().unwrap(),
+        "each build sends its own bearer"
+    );
+    let rebuilt = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &slashed,
+        identity: second.account_identity(),
+    };
+    assert!(subject.same_as(&rebuilt));
+
+    // Any other fact about the account starts fresh.
+    let replaced = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &plain,
+        identity: other.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&replaced),
+        "a different account behind the same credential name starts fresh"
+    );
+    let renamed = UpstreamAccount {
+        credential: "orca-key-b",
+        provider: &provider,
+        base_url: &plain,
+        identity: second.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&renamed),
+        "a different credential name starts fresh"
+    );
+    let moved = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &other_endpoint,
+        identity: second.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&moved),
+        "a different endpoint starts fresh"
+    );
+}
+
+#[test]
+fn a_source_without_an_account_identity_is_compared_by_the_material_it_sends() {
+    let key = |token: &str| SentBearer(AuthMaterial::Bearer(token.into())).account_identity();
+    assert!(key("key-a").is_some());
+    assert!(key("key-a") == key("key-a"));
+    assert!(key("key-a") != key("key-b"));
+}

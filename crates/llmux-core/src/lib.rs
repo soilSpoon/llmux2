@@ -15,7 +15,7 @@ mod tests;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
-use http::{HeaderMap, HeaderValue, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper_util::{
     client::legacy::Client,
@@ -27,9 +27,10 @@ use limits::{
 use llmux_config::{is_restricted_opencode_free_route, BudgetGuard, RuntimeConfig};
 use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
-    provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
-    FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, SseEvent, Support, UpstreamError,
+    provider, AccountIdentity, AuthMaterial, Billing, BuildError, CredentialSource, Deployment,
+    DeploymentIdx, FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState,
+    ProviderAdapter, ProviderKind, ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment,
+    SseEvent, Support, UpstreamError,
 };
 use machine::Outcome;
 pub use request_log::RequestLog;
@@ -1142,33 +1143,57 @@ fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -
             .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
 }
 
-/// The material a binding sends upstream, when it can name one now: a
-/// credential that cannot produce its material is not provably the account it
-/// was, so it never stands in for another.
-fn auth_material(binding: &Binding) -> Option<AuthMaterial> {
+/// The account a binding's credential speaks for, when it can name one now: a
+/// credential that cannot name its account is not provably the account it was,
+/// so it never stands in for another.
+fn account_identity(binding: &Binding) -> Option<AccountIdentity> {
     binding
         .auth
         .as_ref()
-        .and_then(|source| source.current().ok())
+        .and_then(|source| source.account_identity())
 }
 
-/// Whether a rebuilt leg still stands for the same upstream account as the leg
-/// it replaces: the same credential name, the same credential material, the
-/// same provider and the same base URL. A discovered leg's id comes from the
-/// catalog prefix and alias and never changes with the account behind it, so
-/// carrying usage on the id alone would hand a new account the spend of the
-/// old one. The leg id itself is compared by the caller, which owns the
-/// discovered-leg scope.
-fn same_upstream_account(
-    dep: &Deployment,
-    binding: &Binding,
-    previous_dep: &Deployment,
-    previous_binding: &Binding,
-) -> bool {
-    dep.credential == previous_dep.credential
-        && dep.provider == previous_dep.provider
-        && dep.base_url == previous_dep.base_url
-        && auth_material(binding) == auth_material(previous_binding)
+/// Whether two base URLs name the same endpoint. The adapters join their path
+/// suffix onto `base.path().trim_end_matches('/')`, so a trailing slash reaches
+/// the same endpoint and must not read as a new account. Nothing else is
+/// normalized: a different scheme, host, port, query or spelling is a
+/// different upstream.
+fn same_base_endpoint(left: &Uri, right: &Uri) -> bool {
+    left.scheme_str() == right.scheme_str()
+        && left.authority() == right.authority()
+        && left.path().trim_end_matches('/') == right.path().trim_end_matches('/')
+        && left.query() == right.query()
+}
+
+/// The facts about one deployment that decide whether a rebuilt leg still
+/// stands for the same upstream account as the leg it replaces. A discovered
+/// leg's id comes from the catalog prefix and alias and never changes with the
+/// account behind it, so carrying usage on the id alone would hand a new
+/// account the spend of the old one. The leg id itself is compared by the
+/// caller, which owns the discovered-leg scope.
+struct UpstreamAccount<'a> {
+    credential: &'a str,
+    provider: &'a ProviderKind,
+    base_url: &'a Uri,
+    identity: Option<AccountIdentity>,
+}
+
+impl UpstreamAccount<'_> {
+    fn same_as(&self, previous: &Self) -> bool {
+        self.credential == previous.credential
+            && self.provider == previous.provider
+            && same_base_endpoint(self.base_url, previous.base_url)
+            && self.identity == previous.identity
+    }
+}
+
+fn upstream_account<'a>(dep: &'a Deployment, binding: &Binding) -> UpstreamAccount<'a> {
+    UpstreamAccount {
+        credential: &dep.credential,
+        provider: &dep.provider,
+        base_url: &dep.base_url,
+        identity: account_identity(binding),
+    }
 }
 
 impl Executor {
@@ -1806,8 +1831,9 @@ impl Executor {
     /// survives an account swap: an operator who points the same catalog at
     /// another credential reloads onto the same leg id, and the previous
     /// account's spend belongs to it. The carry therefore also requires the
-    /// same upstream account — credential name, credential material, provider
-    /// and base URL — and a leg that names a different one starts fresh.
+    /// same upstream account — credential name, account identity, provider and
+    /// the endpoint the base URL reaches — and a leg that names a different
+    /// one starts fresh.
     pub fn adopt_window_usage(&self, previous: &Executor) {
         let now = Instant::now();
         for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
@@ -1826,7 +1852,9 @@ impl Executor {
                 continue;
             };
             let previous_dep = &previous.cfg.deployments[index];
-            if !same_upstream_account(dep, binding, previous_dep, previous_binding) {
+            if !upstream_account(dep, binding)
+                .same_as(&upstream_account(previous_dep, previous_binding))
+            {
                 continue;
             }
             binding
