@@ -500,8 +500,7 @@ impl FileClientVersionTracker {
         response: http::Response<hyper::body::Incoming>,
         max_bytes: u64,
     ) -> Result<Vec<u8>, TrackerError> {
-        const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
-        let cap = max_bytes.min(MAX_BUNDLE_BYTES);
+        let cap = read_cap(max_bytes);
         let mut body = response.into_body();
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -518,6 +517,15 @@ impl FileClientVersionTracker {
         }
         Ok(bytes)
     }
+}
+
+/// The cap is the limit the caller asked for; no lower ceiling is applied
+/// here. The feed asks for 64 KiB, while a release bundle asks for 512 MiB:
+/// a real `0.3.60` zip is 398.8 MB, so a 256 MiB ceiling would stop the
+/// download before the asar could be parsed and the release would stay
+/// unseen.
+fn read_cap(max_bytes: u64) -> u64 {
+    max_bytes
 }
 
 #[cfg(test)]
@@ -994,6 +1002,20 @@ mod tests {
             Some("9")
         );
         server.await.unwrap();
+    }
+
+    /// The bundle reader accepts the whole release: a real `0.3.60` bundle is
+    /// 398,799,583 bytes, so a read must not stop below the bundle limit. The
+    /// feed keeps its own 64 KiB limit; the cap is what the caller asked for.
+    #[test]
+    fn a_read_cap_is_the_limit_the_caller_asked_for() {
+        assert_eq!(read_cap(64 * 1024), 64 * 1024);
+        let bundle = crate::release_bundle::MAX_BUNDLE_BYTES;
+        assert_eq!(read_cap(bundle), bundle);
+        assert!(
+            bundle > 398_799_583,
+            "the published 0.3.60 bundle fits in the bundle limit"
+        );
     }
 
     /// The fixture CA and its leaf certificate, decoded once for the test's

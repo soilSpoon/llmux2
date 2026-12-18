@@ -410,6 +410,9 @@ change again.
 AND a state file written before the helper was read SHALL be completed once: the
 next poll of the same release SHALL read the bundle to record the baseline,
 after which polls of that release skip the download.
+AND the download SHALL accept the release's whole size: a published `0.3.60`
+bundle is 398,799,583 bytes, and a read SHALL NOT stop below the bundle reader's
+own limit.
 
 > Note: this reader follows no HTTP redirects, and the public release bundle URL
 > currently answers `307`; a live refresh therefore does not observe a release
