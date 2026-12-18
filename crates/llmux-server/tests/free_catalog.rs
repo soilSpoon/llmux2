@@ -767,3 +767,317 @@ async fn a_discovered_leg_keeps_its_spent_daily_budget_across_a_catalog_rebuild(
         "the lane the rebuild added must serve"
     );
 }
+
+/// A minute cap stated on the same alias adds a sliding rate limit ahead of the
+/// daily fixed window, so the daily window moves one place along inside the
+/// rebuilt routing. The provider still counts the same UTC day: the spent daily
+/// budget must stay spent, or every cap edit would hand out a fresh allowance.
+#[tokio::test]
+async fn a_minute_cap_added_to_the_same_alias_keeps_its_spent_daily_window() {
+    env();
+    let alias = "deepseek/deepseek-v4.1-flash-1214-free";
+    let mut payload = orca_payload();
+    let entry = payload["data"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["free_alias"] == json!(alias))
+        .unwrap();
+    entry["daily_limit"] = json!(2);
+    entry["minute_limit"] = json!(0);
+    let catalog = catalog_server(payload.clone()).await;
+    let upstream = Arc::new(OrcaUpstream {
+        authorization: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let upstream_server = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(orca_chat))
+            .with_state(Arc::clone(&upstream)),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_app(
+        &orca_config(&catalog.url, Some(&format!("{}/v1", upstream_server.url()))),
+        dir.path(),
+    )
+    .await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    // The stated daily allowance binds before any rebuild: two calls spend it,
+    // the third is refused.
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the stated daily allowance of two must be spent"
+    );
+
+    // The same alias now states a minute cap: a sliding window is built before
+    // the fixed ones. A new lane proves the changed cache rebuilt routing.
+    let entry = payload["data"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["free_alias"] == json!(alias))
+        .unwrap();
+    entry["minute_limit"] = json!(10);
+    payload["data"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"free_alias": "venice/newly-listed", "is_free_tier": true}));
+    catalog.set(payload);
+    let added = "orcarouter-venice-newly-listed";
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == added)
+    })
+    .await;
+
+    // Control: the rebuild really published, because the lane it added serves.
+    assert_eq!(
+        chat_status(&http, &server, added).await,
+        StatusCode::OK,
+        "the lane the rebuild added must serve"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a minute cap on the same lane must not refill its spent daily window"
+    );
+}
+
+/// A catalog that keeps the same caps across a reload of the same credential is
+/// the same account on the same day: its spent daily window still carries.
+#[tokio::test]
+async fn a_same_credential_reload_keeps_the_spent_daily_window() {
+    env();
+    std::env::set_var("LLMUX_FIX3_KEY_A", "key-a");
+    std::env::set_var("LLMUX_FIX3_ADMIN", "fix3-admin");
+    let alias = "deepseek/deepseek-v4.1-flash-1214-free";
+    let mut payload = orca_payload();
+    let entry = payload["data"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["free_alias"] == json!(alias))
+        .unwrap();
+    entry["daily_limit"] = json!(2);
+    entry["minute_limit"] = json!(0);
+    let catalog = catalog_server(payload).await;
+    let upstream = Arc::new(OrcaUpstream {
+        authorization: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let upstream_server = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(orca_chat))
+            .with_state(Arc::clone(&upstream)),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        format!(
+            r#"[server]
+client_keys = ["env:LLMUX_FREE_CATALOG_CLIENT"]
+dashboard_key = "env:LLMUX_FIX3_ADMIN"
+[[credentials]]
+id = "orca-key-a"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_FIX3_KEY_A"
+[[models]]
+name = "anchor"
+[[models.deployments]]
+id = "anchor"
+auth = "none"
+provider = "opencode"
+upstream_model = "anchor"
+billing = "free"
+[[free_catalogs]]
+id = "orca"
+kind = "orcarouter_free"
+catalog_url = "{catalog}"
+base_url = "{upstream}/v1"
+credential = "orca-key-a"
+poll_interval_secs = 30
+"#,
+            catalog = catalog.url,
+            upstream = upstream_server.url(),
+        )
+    };
+    let server = start_app(&config(), dir.path()).await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the stated daily allowance of two must be spent"
+    );
+
+    // The same config is reloaded: the same catalog, credential and caps.
+    let response = http
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{}/admin/reload", server.url()))
+                .header(header::AUTHORIZATION, "Bearer fix3-admin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from("{}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "the reload must apply");
+
+    // Control: the reload produced a serving executor, so the refusal below
+    // is the carried spend and not a broken generation.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the uncapped lane must serve after the reload"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the same account's reload must not refill a spent daily window"
+    );
+}
+
+/// Both accounts advertise the same daily cap on the same alias, and the
+/// discovered leg's id is built from the catalog prefix and alias, so it never
+/// changes with the account. Spend account A's allowance, then point the catalog
+/// at account B and reload: B has spent nothing and must be admitted.
+#[tokio::test]
+async fn a_credential_change_does_not_carry_the_old_accounts_usage() {
+    env();
+    std::env::set_var("LLMUX_FIX3_KEY_A", "key-a");
+    std::env::set_var("LLMUX_FIX3_KEY_B", "key-b");
+    std::env::set_var("LLMUX_FIX3_ADMIN", "fix3-admin");
+    let alias = "deepseek/deepseek-v4.1-flash-1214-free";
+    let mut payload = orca_payload();
+    let entry = payload["data"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["free_alias"] == json!(alias))
+        .unwrap();
+    entry["daily_limit"] = json!(2);
+    entry["minute_limit"] = json!(0);
+    let catalog = catalog_server(payload).await;
+    let upstream = Arc::new(OrcaUpstream {
+        authorization: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let upstream_server = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(orca_chat))
+            .with_state(Arc::clone(&upstream)),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = |credential: &str| {
+        format!(
+            r#"[server]
+client_keys = ["env:LLMUX_FREE_CATALOG_CLIENT"]
+dashboard_key = "env:LLMUX_FIX3_ADMIN"
+[[credentials]]
+id = "orca-key-a"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_FIX3_KEY_A"
+[[credentials]]
+id = "orca-key-b"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_FIX3_KEY_B"
+[[models]]
+name = "anchor"
+[[models.deployments]]
+id = "anchor"
+auth = "none"
+provider = "opencode"
+upstream_model = "anchor"
+billing = "free"
+[[free_catalogs]]
+id = "orca"
+kind = "orcarouter_free"
+catalog_url = "{catalog}"
+base_url = "{upstream}/v1"
+credential = "{credential}"
+poll_interval_secs = 30
+"#,
+            catalog = catalog.url,
+            upstream = upstream_server.url(),
+            credential = credential,
+        )
+    };
+    let server = start_app(&config("orca-key-a"), dir.path()).await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "account A's stated daily allowance of two must be spent"
+    );
+
+    // The operator switches the catalog to account B's credential.
+    std::fs::write(dir.path().join("llmux.toml"), config("orca-key-b")).unwrap();
+    let response = http
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{}/admin/reload", server.url()))
+                .header(header::AUTHORIZATION, "Bearer fix3-admin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from("{}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "the reload must apply");
+
+    // Control: the reload really moved the lane to account B. The uncapped alias
+    // of the same catalog has spent nothing, so it serves, and the bearer it
+    // sends is the one the new config names.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the uncapped alias must serve after the reload"
+    );
+    let sent = upstream.authorization.lock().unwrap().clone();
+    assert_eq!(
+        sent.last().map(String::as_str),
+        Some("Bearer key-b"),
+        "a reload that names account B must send account B: {sent:?}"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::OK,
+        "the replacement account has spent nothing and must be admitted"
+    );
+}

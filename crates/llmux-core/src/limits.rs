@@ -2859,6 +2859,114 @@ mod tests {
         );
     }
 
+    /// A minute cap arrives as a sliding rate limit, and the window builder
+    /// places the sliding windows before the fixed ones: the daily window
+    /// moves from the first position to the second. Pairing windows by their
+    /// position would compare a sliding window with a fixed one and lose the
+    /// daily spend inside the same UTC day, so the pair is the one whose own
+    /// shape and anchor match.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_keeps_its_spend_when_a_sliding_window_is_added() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let mut spec = fixed_requests_at(86_400, 2, anchor);
+        spec.rpm = Some(10);
+        let rebuilt = Arc::new(DeploymentLimits::new(spec));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert_eq!(
+            rebuilt.admit_with_reason(0, false).err(),
+            Some(AdmissionDenial::FixedRequests),
+            "the rate limit added in front of it must not refill the spent daily window"
+        );
+    }
+
+    /// The reverse edit must not refill either: dropping the minute cap removes
+    /// the sliding window again, so the daily window moves back one place. Its
+    /// spend is the same day's spend, whichever position it takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_keeps_its_spend_when_a_sliding_window_is_removed() {
+        let anchor = SystemTime::now();
+        let mut spec = fixed_requests_at(86_400, 2, anchor);
+        spec.rpm = Some(10);
+        let previous = Arc::new(DeploymentLimits::new(spec));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let rebuilt = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert_eq!(
+            rebuilt.admit_with_reason(0, false).err(),
+            Some(AdmissionDenial::FixedRequests),
+            "dropping the rate limit must not refill the spent daily window"
+        );
+    }
+
+    /// The shape rule still decides after a sliding window moved the daily
+    /// window: a cap that changed between the two limit sets is a different
+    /// allowance, so it starts fresh even though its unit, span and anchor
+    /// still match the previous window.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_whose_cap_changed_starts_fresh_beside_an_added_sliding_window() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let mut spec = fixed_requests_at(86_400, 3, anchor);
+        spec.rpm = Some(10);
+        let rebuilt = Arc::new(DeploymentLimits::new(spec));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        for slot in 0..3 {
+            assert!(
+                rebuilt.admit(0).is_some(),
+                "a raised daily cap starts fresh, not one unit short (slot {slot})"
+            );
+        }
+        assert!(rebuilt.admit(0).is_none());
+    }
+
+    /// Each previous window feeds at most one new window: pairing on shape
+    /// alone would let a second window of the same shape draw the same spend
+    /// again, counting one day's usage twice.
+    #[tokio::test(start_paused = true)]
+    async fn adoption_carries_each_previous_window_once() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let doubled = llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Requests,
+            max: 2,
+            span_secs: 86_400,
+            anchor,
+            price: None,
+        };
+        let rebuilt = Arc::new(DeploymentLimits::new(QuotaSpec {
+            fixed: vec![doubled, doubled],
+            ..QuotaSpec::default()
+        }));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        let now = Instant::now();
+        let used: Vec<u64> = rebuilt
+            .window_snapshots(now)
+            .iter()
+            .map(|window| window.used)
+            .collect();
+        assert_eq!(
+            used,
+            vec![2, 0],
+            "one spent window must feed one new window, never two"
+        );
+    }
+
     /// Availability is an estimate at the caller's scan instant, not a hidden
     /// read of whatever time it is when the mutex happens to be acquired. This
     /// scan was captured while the window was still exhausted; even after the
