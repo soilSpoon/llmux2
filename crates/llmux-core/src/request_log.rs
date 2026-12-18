@@ -432,7 +432,7 @@ impl UpstreamErrorSummary {
             | UpstreamError::DeploymentQuotaExhausted { body, .. }
             | UpstreamError::BalanceSpent { body, .. } => (status?, Some(body)),
             UpstreamError::RateLimited { .. }
-            | UpstreamError::NotProvisioned
+            | UpstreamError::NotProvisioned { .. }
             | UpstreamError::ClientVersion
             | UpstreamError::Auth { .. }
             | UpstreamError::ContextLength
@@ -991,6 +991,9 @@ pub fn upstream_error_detail(error: &llmux_types::UpstreamError) -> Option<&'sta
         // client-version refusal distinguishable from a plan without API
         // access for nightly analysis.
         llmux_types::UpstreamError::ClientVersion => Some("client_version"),
+        // A check-in or proof refusal parks like a plan refusal; the detail
+        // is what tells the two apart in the log.
+        llmux_types::UpstreamError::NotProvisioned { detail } => Some(detail),
         _ => None,
     }
 }
@@ -1417,5 +1420,30 @@ mod tests {
         let body = std::fs::read_to_string(&path).unwrap();
         assert_eq!(body.lines().count(), QUEUE_CAPACITY);
         assert!(!body.contains("overflow"));
+    }
+
+    /// Both parks are `kind = "not_provisioned"`; the detail is what tells a
+    /// check-in or proof refusal apart from a plan refusal in nightly
+    /// analysis.
+    #[test]
+    fn the_two_not_provisioned_parks_keep_different_details() {
+        use llmux_types::not_provisioned;
+        let plan = llmux_types::UpstreamError::NotProvisioned {
+            detail: not_provisioned::PLAN,
+        };
+        let checkin = llmux_types::UpstreamError::NotProvisioned {
+            detail: not_provisioned::CHECKIN_PROOF_REQUIRED,
+        };
+        assert_eq!(upstream_error_kind(&plan), "not_provisioned");
+        assert_eq!(upstream_error_kind(&checkin), "not_provisioned");
+        assert_eq!(upstream_error_detail(&plan), Some("not_provisioned"));
+        assert_eq!(
+            upstream_error_detail(&checkin),
+            Some("checkin_proof_required")
+        );
+        assert_ne!(
+            upstream_error_detail(&plan),
+            upstream_error_detail(&checkin)
+        );
     }
 }

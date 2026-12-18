@@ -3374,7 +3374,7 @@ impl Executor {
                                     );
                                 }
                             }
-                            UpstreamError::NotProvisioned | UpstreamError::ClientVersion => {
+                            UpstreamError::NotProvisioned { .. } | UpstreamError::ClientVersion => {
                                 limits.mark_not_provisioned();
                             }
                             _ => {}
