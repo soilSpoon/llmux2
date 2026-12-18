@@ -1571,3 +1571,122 @@ refresh_token = "file:{}"
         "the same account's rotated refresh token must not refill a spent daily window"
     );
 }
+
+/// FIX7: the operator signs in as ANOTHER account and replaces the sidecar
+/// while the running build is still alive, so that build's own refresh loop
+/// reads and exchanges the new token BEFORE the reload. Only a token the
+/// gateway obtained from the endpoint counts as its own, so the replacement is
+/// still a new login: the reload must start fresh, not hand B account A's
+/// spent daily window. The short token lifetime makes the exchange happen the
+/// way it does in the field (login, then reload a moment later).
+#[tokio::test]
+async fn a_live_refresh_before_reload_does_not_claim_a_replacement_login() {
+    env();
+    let catalog = catalog_server(fix4_payload()).await;
+    let (upstream, upstream_server) = fix4_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("refresh");
+    std::fs::write(&token_path, "account-a").unwrap();
+    // The exchange names the bearer after the account that presented the
+    // refresh token, so the control proves which login the live build serves.
+    let token_server = TestServer::start(Router::new().route(
+        "/token",
+        post(move |body: String| async move {
+            let presented = body
+                .split('&')
+                .find_map(|field| field.strip_prefix("refresh_token="))
+                .unwrap_or("");
+            let access = match presented {
+                "account-a" => "access-a",
+                "account-b" => "access-b",
+                other => other,
+            };
+            Json(json!({
+                "access_token": access,
+                "token_type": "Bearer",
+                // Short-lived, so the live build refreshes on its own while
+                // the replacement sits in the file.
+                "expires_in": 2
+            }))
+        }),
+    ))
+    .await
+    .unwrap();
+    let credentials = format!(
+        r#"[[credentials]]
+id = "orca-oauth"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "{}/token"
+client_id = "fix4-client"
+refresh_token = "file:{}"
+"#,
+        token_server.url(),
+        token_path.display()
+    );
+    let gateway = format!("{}/v1", upstream_server.url());
+    let config = fix4_config(&catalog.url, &gateway, &credentials, "orca-oauth");
+    let server = start_app(&config, dir.path()).await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    // Account A spends the stated allowance of two.
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "account A's stated daily allowance of two must be spent"
+    );
+    let before = upstream.authorization.lock().unwrap().clone();
+    assert!(
+        before.iter().all(|sent| sent == "Bearer access-a"),
+        "account A's bearer served the day: {before:?}"
+    );
+
+    // The operator signs in as account B and replaces the login in place while
+    // the old build keeps running: its refresh loop exchanges B's token from
+    // the file before the reload ever happens.
+    std::fs::write(&token_path, "account-b").unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+    // Control: the live build serves B's bearer, so the exchange really
+    // happened on the replacement and the reload below is not the first read.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the live build must still serve"
+    );
+    let live = upstream.authorization.lock().unwrap().clone();
+    assert_eq!(
+        live.last().map(String::as_str),
+        Some("Bearer access-b"),
+        "the live build must have exchanged the replacement's token before the reload: {live:?}"
+    );
+
+    std::fs::write(dir.path().join("llmux.toml"), &config).unwrap();
+    fix4_reload(&http, &server).await;
+
+    // Control: the rebuilt generation serves and really sends B's bearer.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the uncapped lane must serve after the reload"
+    );
+    let after = upstream.authorization.lock().unwrap().clone();
+    assert_eq!(
+        after.last().map(String::as_str),
+        Some("Bearer access-b"),
+        "the reload must send account B's bearer: {after:?}"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::OK,
+        "account B has spent nothing: a live exchange of a token the gateway never obtained must not claim the login"
+    );
+}
