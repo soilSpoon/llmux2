@@ -252,7 +252,10 @@ impl Inner {
     /// sign-in dropped into the file shares none.
     fn owns(&self, token: &str) -> bool {
         let fingerprint = token_fingerprint(token);
-        self.lineage.load().iter().any(|owned| owned == &fingerprint)
+        self.lineage
+            .load()
+            .iter()
+            .any(|owned| owned == &fingerprint)
     }
 
     /// Record that this source owns `token`. Only the token the config named
