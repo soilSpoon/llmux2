@@ -10084,6 +10084,19 @@ async fn a_success_after_rebuild_resets_the_carried_5xx_count() {
 }
 
 #[tokio::test]
+async fn upstream_accounts_distinguish_static_credential_headers() {
+    let (executor, _adapter, _server) = free_leg_fixture().await;
+    let first = route_leg(0, "", "Bearer account-one", 10);
+    let second = route_leg(0, "", "Bearer account-two", 10);
+    let first_account = upstream_account(&first, &executor.bindings[0]);
+    let second_account = upstream_account(&second, &executor.bindings[0]);
+    assert!(
+        !first_account.same_as(&second_account),
+        "rotating a static credential header changes the upstream account"
+    );
+}
+
+#[tokio::test]
 async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
     let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
@@ -12611,6 +12624,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         identity: AccountIdentity::from_coordinates([label.to_owned()]),
         issued: Arc::clone(issued),
     };
+    let headers = http::HeaderMap::new();
     let counter = Arc::new(AtomicUsize::new(0));
     let first = account("account-a", &counter);
     let second = account("account-a", &counter);
@@ -12619,6 +12633,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key",
         provider: &provider,
         base_url: &plain,
+        headers: &headers,
         identity: first.account_identity(),
     };
 
@@ -12632,6 +12647,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key",
         provider: &provider,
         base_url: &slashed,
+        headers: &headers,
         identity: second.account_identity(),
     };
     assert!(subject.same_as(&rebuilt));
@@ -12641,6 +12657,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key",
         provider: &provider,
         base_url: &plain,
+        headers: &headers,
         identity: other.account_identity(),
     };
     assert!(
@@ -12651,6 +12668,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key-b",
         provider: &provider,
         base_url: &plain,
+        headers: &headers,
         identity: second.account_identity(),
     };
     assert!(
@@ -12661,6 +12679,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key",
         provider: &provider,
         base_url: &other_endpoint,
+        headers: &headers,
         identity: second.account_identity(),
     };
     assert!(

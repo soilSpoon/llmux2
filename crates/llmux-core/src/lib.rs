@@ -1175,6 +1175,7 @@ struct UpstreamAccount<'a> {
     credential: &'a str,
     provider: &'a ProviderKind,
     base_url: &'a Uri,
+    headers: &'a http::HeaderMap,
     identity: Option<AccountIdentity>,
 }
 
@@ -1193,6 +1194,7 @@ impl UpstreamAccount<'_> {
         self.credential == previous.credential
             && self.provider == previous.provider
             && same_base_endpoint(self.base_url, previous.base_url)
+            && request_log::account_key(self.headers) == request_log::account_key(previous.headers)
             && same_identity(&self.identity, &previous.identity)
     }
 }
@@ -1202,6 +1204,7 @@ fn upstream_account<'a>(dep: &'a Deployment, binding: &Binding) -> UpstreamAccou
         credential: &dep.credential,
         provider: &dep.provider,
         base_url: &dep.base_url,
+        headers: &dep.headers,
         identity: account_identity(binding),
     }
 }

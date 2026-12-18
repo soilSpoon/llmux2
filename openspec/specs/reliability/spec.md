@@ -204,7 +204,7 @@ failover and cooldown behavior without this automatic park.
 A reload or catalog-driven routing rebuild is not an upstream outcome, so it
 SHALL NOT reset the count. The replacement executor SHALL carry the count
 onto the same leg only when the leg id and upstream account still match
-(credential, account identity, provider, base endpoint, and upstream model);
+(credential, account identity, static credential headers, provider, base endpoint, and upstream model);
 a leg whose account, endpoint or upstream model changed starts fresh. An upstream outcome from a request already in flight through the rebuild is newer than the rebuild and SHALL apply to the carried count.
 
 #### Scenario: Rebuild preserves a free leg's failure streak
