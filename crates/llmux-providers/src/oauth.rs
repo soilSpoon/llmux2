@@ -1,12 +1,13 @@
 //! OAuth 2.0 refresh-token grant credentials (RFC 6749 section 6).
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{header, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{
-    http_client, is_https_or_loopback_http, AuthError, AuthMaterial, CredentialSource, HttpClient,
+    http_client, is_https_or_loopback_http, AccountIdentity, AuthError, AuthMaterial,
+    CredentialSource, HttpClient,
 };
 use serde::Deserialize;
 use std::{
@@ -26,6 +27,10 @@ use tokio::{
 };
 
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
+/// How many rotation edges the provenance sidecar keeps and how many hops an
+/// attribution walk may take. Older edges fall off, so a gateway that has not
+/// touched the file for a long time starts fresh rather than guessing.
+const MAX_PROVENANCE_EDGES: usize = 32;
 
 /// Secrets are intentionally not Debug. No endpoint response is included in errors.
 pub struct OAuthConfig {
@@ -104,6 +109,14 @@ struct Inner {
     sidecar_open: Arc<Semaphore>,
     token_read: Arc<Semaphore>,
     changed: Notify,
+    /// The coordinates a rebuild compares, captured before the refresh token
+    /// moved into the rotating state: the token endpoint, the client, the
+    /// bearer field and the refresh token's home.
+    identity_parts: Vec<String>,
+    /// Fingerprints of every refresh token this source has owned. A rebuild
+    /// compares them so its own rotation carries while a login the operator
+    /// dropped into the same file starts fresh.
+    lineage: ArcSwap<Vec<String>>,
 }
 
 /// A cached credential source. `start` fetches the initial token; subsequent
@@ -132,6 +145,31 @@ impl OAuthCredentialSource {
         {
             return Err(AuthError::RefreshFailed);
         }
+        // The account a rebuild compares: the token endpoint, the client, the
+        // field the bearer is read from and the refresh token's home. The
+        // access token is deliberately absent because it changes on every
+        // exchange. A sidecar file is named by its path, since the operator
+        // replaces the login there; the token it holds joins as a fingerprint
+        // below, because a rotation stays the same login while another login
+        // dropped into the same file is a new one. Only fingerprints are kept.
+        let identity_parts = vec![
+            "oauth".to_owned(),
+            config.token_url.clone(),
+            config.client_id.clone(),
+            config.token_field.clone(),
+            match &config.refresh_token_path {
+                Some(path) => format!("refresh-file:{}", path.display()),
+                None => format!("refresh-token:{}", token_fingerprint(&config.refresh_token)),
+            },
+        ];
+        // A source owns the token its config named: for a file-backed login
+        // that is the token the file held when the config was read, the
+        // account's starting point. Every later token joins the lineage only
+        // when the endpoint issued it for a token this source already owned
+        // (see `refresh_once`), so a login another sign-in dropped into the
+        // same file is never claimed, however many times a running build reads
+        // it.
+        let lineage = ArcSwap::from_pointee(vec![token_fingerprint(&config.refresh_token)]);
         let refresh_token = std::mem::take(&mut config.refresh_token);
         let last_disk_token = config
             .refresh_token_path
@@ -152,6 +190,8 @@ impl OAuthCredentialSource {
             }),
             sidecar_open: Arc::new(Semaphore::new(1)),
             token_read: Arc::new(Semaphore::new(1)),
+            identity_parts,
+            lineage,
         });
         inner.refresh().await?;
         let task = tokio::spawn(background(Arc::downgrade(&inner)));
@@ -180,6 +220,13 @@ impl CredentialSource for OAuthCredentialSource {
     async fn refresh(&self) -> Result<(), AuthError> {
         self.inner.refresh().await
     }
+
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        Some(
+            AccountIdentity::from_coordinates(self.inner.identity_parts.iter().cloned())
+                .with_lineage(self.inner.lineage.load().iter().cloned()),
+        )
+    }
 }
 
 impl Inner {
@@ -200,6 +247,45 @@ impl Inner {
         state.result = result;
         self.generation.fetch_add(1, Ordering::Release);
         result
+    }
+
+    /// Whether `token` is one this source owns: the token its config named, or
+    /// a rotation the endpoint issued for a token it already owned. A rebuild
+    /// compares these lineages, so the token this build wrote for the same
+    /// login matches the one the next build reads, while a token another
+    /// sign-in dropped into the file shares none.
+    fn owns(&self, token: &str) -> bool {
+        self.owns_fingerprint(&token_fingerprint(token))
+    }
+
+    fn owns_fingerprint(&self, fingerprint: &str) -> bool {
+        self.lineage.load().iter().any(|owned| owned == fingerprint)
+    }
+
+    /// Record that this source owns `token`. Only the token the config named
+    /// and rotations the endpoint issued to an already-owned token qualify; a
+    /// token a reload merely read from the file may be another sign-in's and
+    /// must never be claimed. A rebuild compares the lineages, so the token
+    /// this build writes for the same login matches the one the next build
+    /// reads, while a token the operator dropped in from another login shares
+    /// none. Only fingerprints are kept.
+    fn note_token(&self, token: &str) {
+        if self.owns(token) {
+            return;
+        }
+        let fingerprint = token_fingerprint(token);
+        let current = self.lineage.load();
+        let mut next = Vec::with_capacity(current.len() + 1);
+        next.extend(current.iter().cloned());
+        next.push(fingerprint);
+        // A rebuild compares against the token the previous build wrote last;
+        // older fingerprints only lengthen the list.
+        const KEEP: usize = 8;
+        if next.len() > KEEP {
+            let excess = next.len() - KEEP;
+            next.drain(..excess);
+        }
+        self.lineage.store(Arc::new(next));
     }
 
     async fn refresh_shared(&self, state: &mut RefreshState) -> Result<(), AuthError> {
@@ -250,30 +336,53 @@ impl Inner {
             .clone()
             .try_acquire_owned()
             .map_err(|_| AuthError::RefreshTimedOut)?;
-        let read = tokio::task::spawn_blocking(move || -> io::Result<String> {
-            let _permit = permit;
-            let mut raw = String::new();
-            fs::File::open(path)?
-                .take(MAX_TOKEN_FILE_BYTES + 1)
-                .read_to_string(&mut raw)?;
-            Ok(raw)
-        });
-        let Ok(Ok(raw)) = tokio::time::timeout_at(deadline, read)
+        // The token and the proof that may explain it are read in one blocking
+        // task under the same permit and deadline: a sidecar on a shared
+        // filesystem must not outlive the refresh that is holding the token
+        // file's lock. A timeout leaves the token unclaimed, so the next
+        // refresh reads and attributes it again.
+        let read =
+            tokio::task::spawn_blocking(move || -> io::Result<(String, Vec<(String, String)>)> {
+                let _permit = permit;
+                let mut raw = String::new();
+                fs::File::open(&path)?
+                    .take(MAX_TOKEN_FILE_BYTES + 1)
+                    .read_to_string(&mut raw)?;
+                Ok((raw, read_provenance(&path)))
+            });
+        let Ok(Ok((raw, edges))) = tokio::time::timeout_at(deadline, read)
             .await
             .map_err(|_| AuthError::RefreshTimedOut)?
         else {
             return Ok(false);
         };
         let token = raw.trim_end_matches(['\r', '\n']);
-        // An unchanged file can be behind memory after a failed write.
         if raw.len() as u64 > MAX_TOKEN_FILE_BYTES
             || token.is_empty()
             || !token.bytes().all(|byte| byte.is_ascii_graphic())
-            || state.last_disk_token.as_deref() == Some(token)
         {
             return Ok(false);
         }
+        // Reading the file only detects a change: the token there may come
+        // from another sign-in, so it joins the lineage only with the sidecar
+        // proof that it is a rotation of a token this source owns. A peer
+        // gateway that rotated the shared login wrote that edge under the same
+        // lock; a login the operator dropped in has no edge.
+        //
+        // An unchanged file can be behind memory after a failed write.
+        if state.last_disk_token.as_deref() == Some(token) {
+            return Ok(false);
+        }
         state.last_disk_token = Some(token.to_owned());
+        // Gateways that share one refresh-token file rotate the login in turn:
+        // each writes the edge it accepted under the same lock, so a peer's
+        // token is attributable when walking the recorded edges backwards
+        // reaches a token this source already owned. Arbitrary contents are
+        // not proof: a sign-in that dropped a token into the file leaves no
+        // edge, and a chain that ends outside the lineage proves nothing.
+        if proven_owner(&self.lineage.load(), &token_fingerprint(token), &edges) {
+            self.note_token(token);
+        }
         if state.refresh_token == token {
             return Ok(false);
         }
@@ -287,8 +396,14 @@ impl Inner {
         state: &mut RefreshState,
         timeout: Duration,
     ) -> Result<(), RefreshError> {
+        // Only a rotation the endpoint issues for a token this source owns may
+        // join the lineage. A token read from the file can be another sign-in's,
+        // and claiming its rotation would hand that account this one's spent
+        // windows after the next reload.
+        let presented = state.refresh_token.clone();
+        let presented_owned = self.owns(&presented);
         let (mut response, started, success) =
-            match tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
+            match tokio::time::timeout(timeout, self.fetch(&presented))
                 .await
                 .map_err(|_| RefreshError::TimedOut)?
             {
@@ -303,12 +418,33 @@ impl Inner {
             state.peer_token_pending = false;
             if let Some(path) = self.config.refresh_token_path.clone() {
                 let token = state.refresh_token.clone();
+                let previous = presented.clone();
                 if matches!(
-                    tokio::task::spawn_blocking(move || persist_token(&path, &token)).await,
+                    tokio::task::spawn_blocking(move || {
+                        // Record which token this rotation replaced before the
+                        // new one is visible, so a peer sharing the file can
+                        // link it without trusting the file's bare contents.
+                        // The proof is best effort: the issuer may already
+                        // have invalidated the presented token, so a sidecar
+                        // failure must never cost the rotation itself.
+                        let _proof = append_provenance(
+                            &path,
+                            &token_fingerprint(&previous),
+                            &token_fingerprint(&token),
+                        );
+                        persist_token(&path, &token)
+                    })
+                    .await,
                     Ok(Ok(()))
                 ) {
                     state.last_disk_token = Some(state.refresh_token.clone());
                 }
+            }
+            // The rotation counts as this source's only when the exchange was
+            // made with a token it owned; otherwise it belongs to whoever
+            // signed in at the file, and the file still receives it.
+            if presented_owned {
+                self.note_token(&state.refresh_token);
             }
         }
         let token = self
@@ -423,6 +559,128 @@ fn persist_token(path: &Path, token: &str) -> std::io::Result<()> {
     llmux_types::atomic_write(path, token.as_bytes())
 }
 
+/// The sidecar beside the refresh-token file that records which token each
+/// rotation replaced. It holds fingerprints only, never a token.
+fn provenance_path(path: &Path) -> PathBuf {
+    let mut side = path.as_os_str().to_owned();
+    side.push(".lineage");
+    PathBuf::from(side)
+}
+
+/// What sits at the lineage path: nothing (safe to create), this gateway's own
+/// bounded edge list, or a file that must not be touched. A credential may
+/// name any file as its secret, so "beside the token" is not proof that the
+/// file is ours.
+enum Provenance {
+    Absent,
+    Ours(Vec<(String, String)>),
+    Foreign,
+}
+
+fn inspect_provenance(path: &Path) -> Provenance {
+    let sidecar = provenance_path(path);
+    let mut raw = String::new();
+    match fs::File::open(&sidecar) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Provenance::Absent,
+        Err(_) => return Provenance::Foreign,
+        Ok(file) => {
+            if file
+                .take((MAX_PROVENANCE_EDGES * 160 + 1) as u64)
+                .read_to_string(&mut raw)
+                .is_err()
+                || raw.len() > MAX_PROVENANCE_EDGES * 160
+            {
+                return Provenance::Foreign;
+            }
+        }
+    }
+    let mut edges = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((previous, next)) = line.split_once(' ') else {
+            return Provenance::Foreign;
+        };
+        if !previous.starts_with("sha256:") || !next.starts_with("sha256:") || next.contains(' ') {
+            return Provenance::Foreign;
+        }
+        edges.push((previous.to_owned(), next.to_owned()));
+    }
+    if edges.is_empty() {
+        // An empty file could be another credential's secret or a half-written
+        // sidecar. Either way it is not proof and must not be replaced.
+        return Provenance::Foreign;
+    }
+    Provenance::Ours(edges)
+}
+
+/// The recorded rotation edges, or none when the file is absent or is not this
+/// gateway's lineage.
+fn read_provenance(path: &Path) -> Vec<(String, String)> {
+    match inspect_provenance(path) {
+        Provenance::Ours(edges) => edges,
+        _ => Vec::new(),
+    }
+}
+
+/// Append one rotation edge and keep the newest bounded window. Callers hold
+/// the token file's advisory lock, so peers never interleave a read.
+fn append_provenance(path: &Path, previous: &str, next: &str) -> std::io::Result<()> {
+    if previous == next {
+        // The issuer echoed the token it was given: no rotation happened, and
+        // a self-edge would hide the real predecessor from the walk.
+        return Ok(());
+    }
+    let mut edges = match inspect_provenance(path) {
+        Provenance::Absent => Vec::new(),
+        Provenance::Ours(edges) => edges,
+        // Another credential can name this path as its secret. Leave it intact
+        // and continue without proof rather than replacing a secret.
+        Provenance::Foreign => return Ok(()),
+    };
+    edges.push((previous.to_owned(), next.to_owned()));
+    if edges.len() > MAX_PROVENANCE_EDGES {
+        let excess = edges.len() - MAX_PROVENANCE_EDGES;
+        edges.drain(..excess);
+    }
+    let mut body = String::new();
+    for (previous, next) in edges {
+        body.push_str(&previous);
+        body.push(' ');
+        body.push_str(&next);
+        body.push('\n');
+    }
+    llmux_types::atomic_write(&provenance_path(path), body.as_bytes())
+}
+
+/// Whether the recorded edges walk back from `token` to a token the source
+/// owns. The walk is bounded by the edge window, so a chain that lost its
+/// root proves nothing.
+fn proven_owner(owned: &[String], token: &str, edges: &[(String, String)]) -> bool {
+    let mut probe = token;
+    for _ in 0..=edges.len() {
+        if owned.iter().any(|fingerprint| fingerprint == probe) {
+            return true;
+        }
+        let Some((previous, _)) = edges.iter().rev().find(|(_, next)| next == probe) else {
+            return false;
+        };
+        probe = previous;
+    }
+    false
+}
+
+/// A stable, non-reversible name for a refresh token. An account identity may
+/// be compared but never shown, and the token itself is a secret.
+fn token_fingerprint(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(token.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
 async fn lock_token_file(path: PathBuf, permit: OwnedSemaphorePermit) -> Option<fs::File> {
     let lock = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -497,7 +755,7 @@ async fn background(weak: Weak<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{extract::State, routing::post, Router};
+    use axum::{extract::State, routing::post, Json, Router};
     use llmux_testkit::TestServer;
     use std::sync::atomic::AtomicBool;
 
@@ -519,6 +777,11 @@ mod tests {
             headers[header::CONTENT_TYPE],
             "application/x-www-form-urlencoded"
         );
+        let presented = body
+            .split('&')
+            .find_map(|field| field.strip_prefix("refresh_token="))
+            .unwrap_or("")
+            .to_owned();
         state.bodies.lock().await.push(body);
         let mode = state.mode.load(Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -539,6 +802,15 @@ mod tests {
             5 => r#"{"access_token":"access","token_type":"Bearer","expires_in":0,"refresh_token":"rejected-rotated"}"#.into(),
             6 => r#"{"access_token":"","token_type":"Bearer","refresh_token":"rejected-rotated"}"#.into(),
             7 => r#"{"access_token":"access","token_type":"unsupported","refresh_token":"rejected-rotated"}"#.into(),
+            8 => {
+                serde_json::json!({
+                    "access_token": "access",
+                    "token_type": "Bearer",
+                    "expires_in": state.lifetime.load(Ordering::Relaxed),
+                    "refresh_token": presented
+                })
+                .to_string()
+            }
             _ => serde_json::json!({"access_token":"access", "token_type":"Bearer", "expires_in":state.lifetime.load(Ordering::Relaxed), "refresh_token":"rotated"}).to_string(),
         };
         (http::StatusCode::OK, body)
@@ -632,7 +904,25 @@ mod tests {
         source.refresh().await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "rejected-rotated");
         assert!(dir.path().join("refresh.lock").is_file());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        // Rotations also record which token they replaced, so the shared file
+        // can prove a peer's rotation descends from this login.
+        let sidecar = dir.path().join("refresh.lineage");
+        assert!(sidecar.is_file());
+        let body = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            body.lines()
+                .all(|line| line.split(' ').all(|field| field.starts_with("sha256:"))),
+            "the provenance sidecar must hold fingerprints only: {body:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[tokio::test]
@@ -1027,5 +1317,217 @@ mod tests {
             OAuthCredentialSource::start(config).await,
             Err(AuthError::RefreshFailed)
         ));
+    }
+
+    /// A token endpoint that issues a new access token, and a new refresh
+    /// token, on every exchange, as a provider does each time the refresh
+    /// token is presented again.
+    async fn rotating_endpoint() -> TestServer {
+        let issued = Arc::new(AtomicU64::new(0));
+        let endpoint_issued = Arc::clone(&issued);
+        TestServer::start(Router::new().route(
+            "/token",
+            post(move || {
+                let issued = Arc::clone(&endpoint_issued);
+                async move {
+                    let index = issued.fetch_add(1, Ordering::Relaxed);
+                    Json(serde_json::json!({
+                        "access_token": format!("access-{index}"),
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": format!("rotated-{index}"),
+                    }))
+                }
+            }),
+        ))
+        .await
+        .unwrap()
+    }
+
+    /// The account is not the access token: every exchange issues a new one,
+    /// and a rebuild must still carry the spent window of the same account.
+    #[tokio::test]
+    async fn an_account_identity_survives_a_rotated_access_token() {
+        let server = rotating_endpoint().await;
+        let url = format!("{}/token", server.url());
+        let source = |client: &str, refresh: &str| {
+            OAuthCredentialSource::start(OAuthConfig::new(
+                url.clone(),
+                client.into(),
+                refresh.into(),
+            ))
+        };
+        let first = source("fix4-client", "refresh-secret").await.unwrap();
+        let second = source("fix4-client", "refresh-secret").await.unwrap();
+        // The bearer really rotated, so the material would read as a new
+        // account.
+        assert!(first.current().unwrap() != second.current().unwrap());
+        // Each build records the rotations the endpoint issued to it, so the
+        // snapshots differ; the runtime question is whether they name one
+        // account.
+        assert!(first
+            .account_identity()
+            .unwrap()
+            .same_account(&second.account_identity().unwrap()));
+
+        // A different refresh token, or a different client, is another
+        // account even at the same endpoint.
+        let other_token = source("fix4-client", "another-refresh").await.unwrap();
+        assert!(!first
+            .account_identity()
+            .unwrap()
+            .same_account(&other_token.account_identity().unwrap()));
+        let other_client = source("another-client", "refresh-secret").await.unwrap();
+        assert!(!first
+            .account_identity()
+            .unwrap()
+            .same_account(&other_client.account_identity().unwrap()));
+    }
+
+    /// A sidecar file is the account: the refresh token it carries rotates
+    /// inside it, while a different file names a different account.
+    #[tokio::test]
+    async fn an_account_identity_names_the_sidecar_file_not_its_token() {
+        let server = rotating_endpoint().await;
+        let url = format!("{}/token", server.url());
+        let dir = tempfile::tempdir().unwrap();
+        let one = dir.path().join("one");
+        let two = dir.path().join("two");
+        std::fs::write(&one, "file-secret").unwrap();
+        std::fs::write(&two, "file-secret").unwrap();
+        // A `refresh_token = "file:<path>"` credential arrives with the file's
+        // content as its inline token, because the config loader reads it. The
+        // fixture does the same so a replacement really is another login.
+        let source = |path: &std::path::Path| {
+            let token = std::fs::read_to_string(path)
+                .unwrap()
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            let mut config = OAuthConfig::new(url.clone(), "fix4-client".into(), token);
+            config.refresh_token_path = Some(path.to_path_buf());
+            OAuthCredentialSource::start(config)
+        };
+        let same = |left: &OAuthCredentialSource, right: &OAuthCredentialSource| {
+            left.account_identity()
+                .unwrap()
+                .same_account(&right.account_identity().unwrap())
+        };
+        let first = source(&one).await.unwrap();
+        let second = source(&one).await.unwrap();
+        // The exchange wrote a rotated token back into the shared file.
+        assert_eq!(
+            std::fs::read_to_string(&one).unwrap(),
+            "rotated-1",
+            "the second source must have rotated the shared sidecar"
+        );
+        assert!(first.current().unwrap() != second.current().unwrap());
+        assert!(
+            same(&first, &second),
+            "two builds of one rotating login name one account"
+        );
+        let elsewhere = source(&two).await.unwrap();
+        assert!(
+            !same(&first, &elsewhere),
+            "a different file names a different account"
+        );
+        // A token this login never owned, dropped into the same file by another
+        // sign-in, is a different account even though the path is unchanged.
+        std::fs::write(&one, "another-login").unwrap();
+        let replacement = source(&one).await.unwrap();
+        assert!(
+            !same(&first, &replacement),
+            "a replacement login at the same file starts fresh"
+        );
+    }
+
+    /// An issuer may return the same refresh token it was given. That is no
+    /// rotation, so the sidecar must not record a token as its own predecessor
+    /// (the walk would then follow the self-edge instead of the real one).
+    #[tokio::test]
+    async fn an_echoed_refresh_token_records_no_rotation() {
+        let (_server, endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, "account-a").unwrap();
+        config.refresh_token_path = Some(path.clone());
+        endpoint.mode.store(8, Ordering::Relaxed);
+        let _source = OAuthCredentialSource::start(config).await.unwrap();
+        // No edge at all is the same statement as an empty sidecar.
+        let body = std::fs::read_to_string(path.with_extension("lineage")).unwrap_or_default();
+        assert!(
+            body.trim().is_empty(),
+            "an echoed token is not a rotation: {body:?}"
+        );
+    }
+
+    /// Another credential can point a secret at `<token>.lineage`. The
+    /// gateway may only write lineage it recognizes, and must leave any other
+    /// file untouched while still saving the rotated token.
+    #[tokio::test]
+    async fn an_existing_secret_at_the_lineage_path_is_left_intact() {
+        let (_server, _endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, "account-a").unwrap();
+        let sidecar = dir.path().join("refresh.lineage");
+        std::fs::write(&sidecar, "operator-secret\n").unwrap();
+        config.refresh_token_path = Some(path.clone());
+        let _source = OAuthCredentialSource::start(config).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "operator-secret\n",
+            "a file that is not this gateway's lineage must never be rewritten"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "rotated");
+    }
+
+    /// The issuer can invalidate the presented refresh token as soon as it
+    /// answers. A lineage destination that cannot be replaced therefore must
+    /// not cost the rotated token: the next build has to start from the file.
+    #[tokio::test]
+    async fn a_failed_lineage_write_still_persists_the_rotated_token() {
+        let (_server, _endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, "account-a").unwrap();
+        std::fs::create_dir(dir.path().join("refresh.lineage")).unwrap();
+        let token_url = config.token_url.clone();
+        let client_id = config.client_id.clone();
+        config.refresh_token_path = Some(path.clone());
+        let _source = OAuthCredentialSource::start(config).await.unwrap();
+        let rotated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            rotated, "rotated",
+            "a lineage destination that cannot be replaced must not cost the rotated token"
+        );
+        let mut next = OAuthConfig::new(token_url, client_id, rotated);
+        next.refresh_token_path = Some(path);
+        OAuthCredentialSource::start(next).await.unwrap();
+    }
+
+    /// The provenance sidecar proves continuity only when the walk back
+    /// reaches a token this source owns. A login dropped into the file has no
+    /// edge, and a chain that ends at a foreign token proves nothing, however
+    /// many rotations it records.
+    #[test]
+    fn provenance_proves_only_a_chain_back_to_an_owned_token() {
+        let owned = vec![token_fingerprint("owned")];
+        let edges = vec![
+            (token_fingerprint("foreign"), token_fingerprint("next")),
+            (token_fingerprint("next"), token_fingerprint("later")),
+        ];
+        assert!(!proven_owner(&owned, &token_fingerprint("later"), &edges));
+        assert!(!proven_owner(&owned, &token_fingerprint("foreign"), &edges));
+        assert!(proven_owner(&owned, &token_fingerprint("owned"), &edges));
+        let rotation = vec![
+            (token_fingerprint("owned"), token_fingerprint("rotation")),
+            (token_fingerprint("rotation"), token_fingerprint("after")),
+        ];
+        assert!(proven_owner(&owned, &token_fingerprint("after"), &rotation));
+        let cycle = vec![
+            (token_fingerprint("a"), token_fingerprint("b")),
+            (token_fingerprint("b"), token_fingerprint("a")),
+        ];
+        assert!(!proven_owner(&owned, &token_fingerprint("b"), &cycle));
     }
 }

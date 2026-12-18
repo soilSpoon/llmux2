@@ -15,7 +15,7 @@ mod tests;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
-use http::{HeaderMap, HeaderValue, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper_util::{
     client::legacy::Client,
@@ -27,9 +27,10 @@ use limits::{
 use llmux_config::{is_restricted_opencode_free_route, BudgetGuard, RuntimeConfig};
 use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
-    provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
-    FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, SseEvent, Support, UpstreamError,
+    provider, AccountIdentity, AuthMaterial, Billing, BuildError, CredentialSource, Deployment,
+    DeploymentIdx, FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState,
+    ProviderAdapter, ProviderKind, ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment,
+    SseEvent, Support, UpstreamError,
 };
 use machine::Outcome;
 pub use request_log::RequestLog;
@@ -1142,6 +1143,69 @@ fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -
             .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
 }
 
+/// The account a binding's credential speaks for, when it can name one now: a
+/// credential that cannot name its account is not provably the account it was,
+/// so it never stands in for another.
+fn account_identity(binding: &Binding) -> Option<AccountIdentity> {
+    binding
+        .auth
+        .as_ref()
+        .and_then(|source| source.account_identity())
+}
+
+/// Whether two base URLs name the same endpoint. The adapters join their path
+/// suffix onto `base.path().trim_end_matches('/')`, so a trailing slash reaches
+/// the same endpoint and must not read as a new account. Nothing else is
+/// normalized: a different scheme, host, port, query or spelling is a
+/// different upstream.
+fn same_base_endpoint(left: &Uri, right: &Uri) -> bool {
+    left.scheme_str() == right.scheme_str()
+        && left.authority() == right.authority()
+        && left.path().trim_end_matches('/') == right.path().trim_end_matches('/')
+        && left.query() == right.query()
+}
+
+/// The facts about one deployment that decide whether a rebuilt leg still
+/// stands for the same upstream account as the leg it replaces. A discovered
+/// leg's id comes from the catalog prefix and alias and never changes with the
+/// account behind it, so carrying usage on the id alone would hand a new
+/// account the spend of the old one. The leg id itself is compared by the
+/// caller, which owns the discovered-leg scope.
+struct UpstreamAccount<'a> {
+    credential: &'a str,
+    provider: &'a ProviderKind,
+    base_url: &'a Uri,
+    identity: Option<AccountIdentity>,
+}
+
+/// Whether two optional account identities stand for one account. Two absent
+/// identities are equal, as before; a present one is asked whether it names
+/// the same account, which for a rotating login also checks the token lineage.
+fn same_identity(left: &Option<AccountIdentity>, right: &Option<AccountIdentity>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same_account(right),
+        _ => left == right,
+    }
+}
+
+impl UpstreamAccount<'_> {
+    fn same_as(&self, previous: &Self) -> bool {
+        self.credential == previous.credential
+            && self.provider == previous.provider
+            && same_base_endpoint(self.base_url, previous.base_url)
+            && same_identity(&self.identity, &previous.identity)
+    }
+}
+
+fn upstream_account<'a>(dep: &'a Deployment, binding: &Binding) -> UpstreamAccount<'a> {
+    UpstreamAccount {
+        credential: &dep.credential,
+        provider: &dep.provider,
+        base_url: &dep.base_url,
+        identity: account_identity(binding),
+    }
+}
+
 impl Executor {
     pub fn validate(
         cfg: &RuntimeConfig,
@@ -1278,6 +1342,9 @@ impl Executor {
                 }
             }
         });
+        // The leg's own windows lead `windows`; the rest are scopes it
+        // shares, which a rebuild must not carry.
+        let local_len = local.len();
         let mut windows = local;
         windows.extend(key.iter().cloned());
         if let Some(family) = shared_group {
@@ -1292,18 +1359,17 @@ impl Executor {
             windows.extend(guard_windows.iter().cloned());
         }
         let gate = guard.map(|(_, gate)| gate.clone());
-        // `with_gate` would rebuild private local windows from `dep.quota`;
-        // pass only `concurrent` so the deduped route-local set is used.
+        // The route-local windows were built once above and deduped by
+        // route, so they are handed over as built; `local_len` records that
+        // they, and not the shared scopes after them, are the leg's own.
         let limits = Arc::new(match route {
             // Another account's leg of a route already seen: the route's
             // cooldowns, strikes and in-flight count, this account's windows.
-            Some(route) => route.on_route_of(windows, dep.quota.concurrent),
-            None => DeploymentLimits::with_gate(
-                QuotaSpec {
-                    concurrent: dep.quota.concurrent,
-                    ..Default::default()
-                },
-                &windows,
+            Some(route) => route.on_route_of(windows, local_len, dep.quota.concurrent),
+            None => DeploymentLimits::with_scoped_windows(
+                windows,
+                local_len,
+                dep.quota.concurrent,
                 gate,
             ),
         });
@@ -1760,6 +1826,51 @@ impl Executor {
     pub fn set_leg_state_path(&mut self, path: std::path::PathBuf) {
         self.observed_models = observed_models_from(Some(&path));
         self.leg_state_path = Some(path);
+    }
+
+    /// Carry the spent fixed-window budget of catalog-discovered legs from the
+    /// executor a reload replaces onto the one it builds. A catalog re-poll or
+    /// an operator reload rebuilds the windows from the config, and a
+    /// discovered leg has no ledger row to remember what it spent: without
+    /// this, a package that states a daily cap hands out a fresh allowance on
+    /// every rebuild. Only legs the new config marks as catalog-discovered
+    /// carry, so a written leg keeps today's behaviour; the windows themselves
+    /// decide whether the cap, anchor and window index still match.
+    ///
+    /// A discovered leg's id is built from the catalog prefix and alias, so it
+    /// survives an account swap: an operator who points the same catalog at
+    /// another credential reloads onto the same leg id, and the previous
+    /// account's spend belongs to it. The carry therefore also requires the
+    /// same upstream account — credential name, account identity, provider and
+    /// the endpoint the base URL reaches — and a leg that names a different
+    /// one starts fresh.
+    pub fn adopt_window_usage(&self, previous: &Executor) {
+        let now = Instant::now();
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
+            if !self.cfg.is_discovered_leg(&dep.id) {
+                continue;
+            }
+            let Some(index) = previous
+                .cfg
+                .deployments
+                .iter()
+                .position(|other| other.id == dep.id)
+            else {
+                continue;
+            };
+            let Some(previous_binding) = previous.bindings.get(index) else {
+                continue;
+            };
+            let previous_dep = &previous.cfg.deployments[index];
+            if !upstream_account(dep, binding)
+                .same_as(&upstream_account(previous_dep, previous_binding))
+            {
+                continue;
+            }
+            binding
+                .limits
+                .adopt_fixed_usage(&previous_binding.limits, now);
+        }
     }
 
     /// Record a spent balance on a leg in the runtime leg state file: a

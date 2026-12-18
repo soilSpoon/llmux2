@@ -15,7 +15,7 @@ pub enum Support {
     No,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum AuthMaterial {
     Bearer(Arc<str>),
     Header {
@@ -29,11 +29,101 @@ pub enum AuthMaterial {
     None,
 }
 
+/// What a rebuild compares to decide whether two credential sources stand for
+/// the same upstream account. A source that rotates its bearer names the
+/// account by coordinates that do not rotate with it, plus the fingerprints of
+/// the rotating tokens it has owned; every other source falls back to the
+/// material it sends. `same_account` answers the runtime question, while
+/// equality compares the two snapshots exactly.
+///
+/// Deliberately not `Debug` or `Display`: an identity may hold a secret, so it
+/// may only ever be compared.
+#[derive(Clone, PartialEq)]
+pub struct AccountIdentity {
+    parts: Vec<IdentityPart>,
+    /// Fingerprints of the rotating credential tokens a source has owned,
+    /// newest last: the token it read when it started and every rotation it
+    /// received afterwards. A source whose token lives in a file the operator
+    /// can replace declares one so a rebuild can tell its own rotation from
+    /// another login dropped into the same file. Only fingerprints are kept:
+    /// the lineage is compared, never shown. `None` means the source names no
+    /// lineage and is compared by its coordinates alone; `Some` empty means it
+    /// has read no token it can prove, which never stands in for another login.
+    lineage: Option<Vec<Arc<str>>>,
+}
+
+#[derive(Clone, PartialEq)]
+enum IdentityPart {
+    Material(AuthMaterial),
+    Coordinate(Arc<str>),
+}
+
+impl AccountIdentity {
+    /// The material a source sends now: how a rebuild compared a credential
+    /// before a source could name its account.
+    pub fn from_material(material: AuthMaterial) -> Self {
+        Self {
+            parts: vec![IdentityPart::Material(material)],
+            lineage: None,
+        }
+    }
+
+    /// An account named by coordinates that survive a token rotation, such as
+    /// the token endpoint, the client and the refresh token's home.
+    pub fn from_coordinates(parts: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            parts: parts
+                .into_iter()
+                .map(|part| IdentityPart::Coordinate(part.into()))
+                .collect(),
+            lineage: None,
+        }
+    }
+
+    /// Declare the fingerprints of the credential tokens the source has owned,
+    /// which also says the source names accounts by its token lineage, not by
+    /// its coordinates alone.
+    pub fn with_lineage(mut self, tokens: impl IntoIterator<Item = String>) -> Self {
+        self.lineage = Some(tokens.into_iter().map(Arc::from).collect());
+        self
+    }
+
+    /// Whether two identities name the same upstream account. The coordinates
+    /// must match. A source that declares a lineage must also share a token
+    /// with the other one, so the login that replaced a spent one never stands
+    /// in for it, and a source that can prove no token it read never carries
+    /// another login's spend. Two identities that declare none compare by
+    /// their coordinates alone, as before.
+    pub fn same_account(&self, other: &Self) -> bool {
+        if self.parts != other.parts {
+            return false;
+        }
+        match (&self.lineage, &other.lineage) {
+            (Some(owned), Some(theirs)) => {
+                owned.iter().any(|fingerprint| theirs.contains(fingerprint))
+            }
+            (None, None) => true,
+            // One side names a lineage and the other does not: neither is
+            // provably the same account, so the allowance starts fresh.
+            _ => false,
+        }
+    }
+}
+
 #[async_trait]
 pub trait CredentialSource: Send + Sync {
     fn current(&self) -> Result<AuthMaterial, AuthError>;
 
     async fn refresh(&self) -> Result<(), AuthError>;
+
+    /// The upstream account this source speaks for, when it can name one now.
+    /// A rebuild carries a leg's spent allowance only across the same account.
+    /// The default is the material the source sends, so a source that cannot
+    /// tell its token apart from a rotation keeps the behaviour it had; a
+    /// source whose token rotates names its account with `from_coordinates`.
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        self.current().ok().map(AccountIdentity::from_material)
+    }
 }
 
 #[async_trait]
