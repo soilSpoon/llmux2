@@ -10,6 +10,7 @@ async-stream.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -43,3 +44,5 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # full request-log wiring can be exercised against a local fixture. Never enabled
 # in production builds, so a real non-DashScope local provider is not mislabeled.
 test-dashscope-loopback = []
+# Test-only: build a release zip/asar fixture for tests in other crates.
+test-release-bundle = []

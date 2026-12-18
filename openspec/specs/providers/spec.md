@@ -368,13 +368,53 @@ WHEN a deployment uses the `deepai_code` provider kind
 THEN the gateway SHALL send the credential as `Api-Key`, never as
 Authorization, and SHALL forward the deployment's configured
 `x-deepai-code-theos` header unchanged, because the lane refuses a request
-without it.
+without it. A client-version tracker MAY supply that value: the deployment's
+configured value is sent when the tracker has none, and the tracker value is
+sent in its place when it has one.
 AND a `403` whose code or type is `theos_exhausted` SHALL be classified as a
 spent credential quota rather than an unusable credential, while
 `theos_insufficient` SHALL be classified as deployment-scoped quota exhaustion.
 When the error carries the lane's RFC3339 `refresh_at`, that timestamp SHALL be
-the reset hint. `social_login_required` and `machine_required` SHALL remain
-credential refusals.
+the reset hint. `social_login_required` SHALL remain a credential refusal.
+AND the check-in and proof refusals `machine_required` and `check_in_refused`
+SHALL park that leg as `not_provisioned` with the detail
+`checkin_proof_required`, while `machine_bound`, `network_bound`, and a `401`
+`not_available` or `not_available_region` SHALL park it with the detail
+`not_provisioned`. Neither refusal is a credential failure and neither retries
+with the same lane. The request log's leg `error_detail` SHALL carry that
+detail, so a park names the missing check-in proof and is not read as a plan
+refusal.
+
+#### Scenario: Check-in header slot is empty by default
+
+WHEN a client-version tracker supplies no check-in or proof header
+THEN the adapter SHALL add none, and the request carries only the deployment's
+configured headers, so an unwired slot sends exactly what the deployment
+states.
+
+#### Scenario: A release's proof helper is read from its bundle
+
+WHEN the release feed names an app version that has not been recorded
+THEN the gateway SHALL read the lane constant and the proof helper's SHA-256
+from that release's bundle, not from a configured model name or a byte scan of
+the zip. The bundle SHALL be walked to its `app.asar` entry, the entry inflated
+once, and the helper's bytes taken at the path the asar header names: the fixed
+path `apps/desktop/prod-resources/resource-monitor/t3-resource-monitor`. A
+release that moves or leaves out the helper SHALL yield no hash rather than a
+hash of another file that carries the name; the tree copy outside the asar is a
+different file and is not the baseline.
+AND the helper hash SHALL be recorded on the read that saw the release, and a
+change from the previous release SHALL be reported once, by the poll that sees
+it, ahead of any `426`. Later polls of the same release SHALL NOT report the
+change again.
+AND a state file written before the helper was read SHALL be completed once: the
+next poll of the same release SHALL read the bundle to record the baseline,
+after which polls of that release skip the download.
+
+> Note: this reader follows no HTTP redirects, and the public release bundle URL
+> currently answers `307`; a live refresh therefore does not observe a release
+> until that is addressed separately. The bundle format above is the format the
+> published `0.3.60` release has.
 
 #### Scenario: DeepAI text response
 

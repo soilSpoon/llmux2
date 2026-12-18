@@ -4,17 +4,20 @@
 //! model call or sends a credential; nothing here imitates the app's
 //! check-in or its proof and machine headers.
 
+use crate::release_bundle::{read_release, MAX_BUNDLE_BYTES};
 use crate::version_tracker::{FeedSpec, FileClientVersionTracker, TrackedVersion};
 use llmux_types::TrackerError;
 use std::sync::Arc;
 
-/// The largest bundle read. DeepAI Code's is about 200 MB; past the cap it
-/// is a faulty or hostile endpoint, not a release.
-const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
+/// The header whose value is the lane the app sends.
+const LANE_HEADER: &[u8] = b"X-DeepAI-Code-Theos";
 
-/// The name of the proof helper whose bytes are hashed with each release,
-/// so a change to the proof algorithm is seen before a 426 names it.
-pub(crate) const HELPER_NAME: &[u8] = b"t3-resource-monitor";
+/// The lane constant out of the release's `app.asar` bytes. The bundle
+/// reader already holds the inflated asar, so it reads the lane from those
+/// bytes with the same scan the tracker's own read uses.
+pub(crate) fn lane_from_asar(asar: &[u8]) -> Option<String> {
+    FileClientVersionTracker::lane_from_bundle(asar)
+}
 
 /// The release the feed names.
 pub struct LaneRelease {
@@ -49,10 +52,14 @@ impl FileClientVersionTracker {
         let bytes = self.body(response, MAX_FEED_BYTES).await?;
         let release = Self::release_from_yml(&bytes).ok_or(TrackerError::Unavailable)?;
         let recorded = Self::read_state(&self.state_path);
-        if recorded
-            .as_ref()
-            .is_some_and(|tracked| tracked.source == LaneRelease::source(&release.version))
-        {
+        if recorded.as_ref().is_some_and(|tracked| {
+            // Same release *and* the bundle was actually inspected last
+            // time: a state file written before this reader ran carries no
+            // helper hash and reads `helper_inspected = false`, so the
+            // first poll after an upgrade reads the bundle once to record
+            // the baseline instead of skipping it.
+            tracked.source == LaneRelease::source(&release.version) && tracked.helper_inspected
+        }) {
             // Same release: the recorded lane is the current one.
             return Ok(recorded.map(|tracked| Arc::from(tracked.value.as_str())));
         }
@@ -73,19 +80,25 @@ impl FileClientVersionTracker {
             return Err(TrackerError::Unavailable);
         }
         let bundle = self.body(response, MAX_BUNDLE_BYTES).await?;
-        let lane = Self::lane_from_bundle(&bundle).ok_or(TrackerError::Unavailable)?;
-        let helper_sha256 = Self::helper_sha256_from_bundle(&bundle);
+        // The zip is walked to its `app.asar`, the asar is inflated once,
+        // and both the lane and the helper are read from those bytes. A
+        // bundle that is not that format is no observation, not a bundle
+        // without a helper.
+        let read = read_release(&bundle).ok_or(TrackerError::Unavailable)?;
+        let lane = read.lane.ok_or(TrackerError::Unavailable)?;
+        let helper_sha256 = read.helper_sha256;
         // The helper is compared with the last release's, whatever that
         // release was. A new app version that keeps the helper is not a
         // change; a changed helper is recorded even when the lane is the
         // same, because the proof it produces may differ. A bundle without
         // the helper keeps the comparison unset rather than naming a change
         // that was not observed.
-        let helper_changed_from = match (&recorded, &helper_sha256) {
-            (Some(previous), Some(current)) => (previous.helper_sha256.as_deref()
-                != Some(current.as_str()))
-            .then(|| previous.helper_sha256.clone())
-            .flatten(),
+        let change = match (&recorded, &helper_sha256) {
+            (Some(previous), Some(current)) => previous
+                .helper_sha256
+                .as_deref()
+                .filter(|before| *before != current.as_str())
+                .map(|before| (before.to_owned(), current.clone())),
             _ => None,
         };
         let tracked = TrackedVersion {
@@ -93,9 +106,17 @@ impl FileClientVersionTracker {
             source: LaneRelease::source(&release.version),
             observed_at_ms: now_ms(),
             helper_sha256,
-            helper_changed_from,
+            helper_changed_from: change.as_ref().map(|(before, _)| before.clone()),
+            // The asar was read, so an empty hash here means this release
+            // carries no helper, not that it was never looked at.
+            helper_inspected: true,
         };
-        self.record(tracked).await.map(Some)
+        let value = self.record(tracked).await?;
+        // The alert is a one-shot: the poll after this read takes the change
+        // out of memory, so the same transition is not reported on every
+        // later poll, and it is set only once the state is written.
+        *self.pending_helper_change.lock().unwrap() = change;
+        Ok(Some(value))
     }
 
     /// The version from a JSON feed: the document is small, and a body past
@@ -120,7 +141,12 @@ impl FileClientVersionTracker {
             observed_at_ms: now_ms(),
             helper_sha256: None,
             helper_changed_from: None,
+            // A JSON feed names no bundle, so nothing was inspected.
+            helper_inspected: false,
         };
+        // A feed source cannot carry a helper change; a change left by an
+        // earlier lane read must not be reported under this source.
+        *self.pending_helper_change.lock().unwrap() = None;
         self.record(tracked).await.map(Some)
     }
 
@@ -195,34 +221,11 @@ impl FileClientVersionTracker {
             .map(str::to_owned)
     }
 
-    /// SHA-256 of the proof helper's bytes in a release bundle, or `None`
-    /// when the bundle names no helper. The helper is read the same way as
-    /// the lane: as bytes, by name. The bytes after the *last* occurrence
-    /// of the name are hashed, up to the next NUL or the end of the bundle,
-    /// so a name in a string table does not shadow the bytes that follow.
-    pub fn helper_sha256_from_bundle(bundle: &[u8]) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let at = find_last(bundle, HELPER_NAME)?;
-        let rest = &bundle[at + HELPER_NAME.len()..];
-        // A separator (NUL, quote or newline) may follow the name; the
-        // helper's bytes start after it and run to the next NUL or quote.
-        let rest = rest
-            .strip_prefix(&[0][..])
-            .or_else(|| rest.strip_prefix(b"\""))
-            .or_else(|| rest.strip_prefix(b"\n"))
-            .unwrap_or(rest);
-        let end = rest
-            .iter()
-            .position(|&b| b == 0 || b == b'"' || b == b'\n')
-            .unwrap_or(rest.len());
-        (end > 0).then(|| hex(&Sha256::digest(&rest[..end])))
-    }
-
-    /// The lane constant out of a release bundle: the header name followed
-    /// by its value. The bundle is an Electron `app.asar` archive, a plain
-    /// concatenation of files, so the constant is found as bytes.
+    /// The lane constant out of the release's `app.asar`: the header name
+    /// followed by its value. The asar is a plain concatenation of files,
+    /// so the constant is found as bytes within it.
     pub fn lane_from_bundle(bundle: &[u8]) -> Option<String> {
-        let needle = b"X-DeepAI-Code-Theos";
+        let needle = LANE_HEADER;
         let mut rest = bundle;
         loop {
             let at = find(rest, needle)?;
@@ -291,25 +294,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
-}
-
-/// The last occurrence of `needle`, so a name in a string table does not
-/// shadow the bytes that follow it.
-fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .rposition(|window| window == needle)
-}
-
-/// Lowercase hex, so the state file reads the same on every platform.
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(DIGITS[(b >> 4) as usize] as char);
-        out.push(DIGITS[(b & 0xf) as usize] as char);
-    }
-    out
 }
 
 /// Resolves the feed's bundle url (or a redirect target) against the URL

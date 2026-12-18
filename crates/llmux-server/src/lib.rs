@@ -353,7 +353,7 @@ mod version_tracker {
         // A release that changed the proof helper is reported before any 426
         // names it: the helper produces the proof, so its change is the
         // earliest sign the proof algorithm moved.
-        if let Some((previous, current)) = tracker.helper_change() {
+        if let Some((previous, current)) = tracker.take_helper_change() {
             lines.push(format!(
                 "llmux-server: ALERT deepai_code proof helper changed ({previous} -> {current}); the proof algorithm may have moved, expect 426 if the check-in is not updated"
             ));
@@ -486,7 +486,11 @@ mod version_tracker {
                     .route(
                         "/DeepAI-Code-0.3.56.dmg",
                         axum::routing::get(|| async {
-                            axum::body::Bytes::from_static(br#"..."X-DeepAI-Code-Theos":"9"..."#)
+                            axum::body::Bytes::from(
+                                llmux_providers::release_bundle::fixture::release_zip_named(
+                                    "9", None,
+                                ),
+                            )
                         }),
                     ),
             )
@@ -524,10 +528,12 @@ mod version_tracker {
                     .route(
                         "/DeepAI-Code-0.3.57.dmg",
                         axum::routing::get(|| async {
-                            let mut bytes = Vec::new();
-                            bytes.extend_from_slice(br#"..."X-DeepAI-Code-Theos":"9"..."#);
-                            bytes.extend_from_slice(b"t3-resource-monitor\0PROOF-HELPER-V2");
-                            axum::body::Bytes::from(bytes)
+                            axum::body::Bytes::from(
+                                llmux_providers::release_bundle::fixture::release_zip_named(
+                                    "9",
+                                    Some(b"PROOF-HELPER-V2"),
+                                ),
+                            )
                         }),
                     ),
             )
@@ -536,10 +542,7 @@ mod version_tracker {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("v.json");
             // The previous release's helper hash, as an earlier read left it.
-            let previous = FileClientVersionTracker::helper_sha256_from_bundle(
-                b"t3-resource-monitor\0PROOF-HELPER-V1",
-            )
-            .unwrap();
+            let previous = sha256_hex(b"PROOF-HELPER-V1");
             FileClientVersionTracker::persist_with_helper_for_test(
                 &path,
                 "9",
@@ -548,10 +551,7 @@ mod version_tracker {
             );
             let tracker = lane_tracker(path, format!("{}/latest-mac.yml", server.url()));
             let lines = tick(&tracker).await;
-            let current = FileClientVersionTracker::helper_sha256_from_bundle(
-                b"t3-resource-monitor\0PROOF-HELPER-V2",
-            )
-            .unwrap();
+            let current = sha256_hex(b"PROOF-HELPER-V2");
             assert_eq!(lines.len(), 2, "{lines:?}");
             assert_eq!(
                 lines[0],
@@ -563,6 +563,30 @@ mod version_tracker {
                     "llmux-server: ALERT deepai_code proof helper changed ({previous} -> {current}); the proof algorithm may have moved, expect 426 if the check-in is not updated"
                 )
             );
+            // The next poll sees the same release and has nothing new: the
+            // alert was for the transition, not for every poll after it.
+            let second = tick(&tracker).await;
+            assert_eq!(
+                second,
+                vec!["llmux-server: deepai_code lane version 9 observed"],
+                "{second:?}"
+            );
+            let third = tick(&tracker).await;
+            assert_eq!(
+                third,
+                vec!["llmux-server: deepai_code lane version 9 observed"],
+                "{third:?}"
+            );
+        }
+
+        fn sha256_hex(bytes: &[u8]) -> String {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(bytes);
+            let mut out = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                out.push_str(&format!("{byte:02x}"));
+            }
+            out
         }
     }
 }
