@@ -1514,7 +1514,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("refresh");
         let generation = |number: usize| token_fingerprint(&format!("generation-{number}"));
-        let total = MAX_PROVENANCE_EDGES + 8;
+        // The contract is 40 rotations leaving the newest 32 edges. The
+        // expectations are literals, not `MAX_PROVENANCE_EDGES`, so changing
+        // the implementation cap fails this test instead of following it.
+        let total = 40;
         let mut previous = generation(0);
         for number in 1..=total {
             let next = generation(number);
@@ -1525,8 +1528,8 @@ mod tests {
         let body = std::fs::read_to_string(&sidecar).unwrap();
         assert_eq!(
             body.lines().count(),
-            MAX_PROVENANCE_EDGES,
-            "the sidecar must keep a bounded window: {body:?}"
+            32,
+            "the sidecar must keep a bounded window of 32 edges: {body:?}"
         );
         assert!(
             body.lines()
@@ -1542,12 +1545,12 @@ mod tests {
             );
         }
         let edges = read_provenance(&path);
-        assert_eq!(edges.len(), MAX_PROVENANCE_EDGES);
-        let dropped = total - MAX_PROVENANCE_EDGES;
+        assert_eq!(edges.len(), 32);
+        let dropped = 8;
         assert_eq!(
             edges[0].0,
             generation(dropped),
-            "only the oldest edges may fall off"
+            "only the oldest 8 edges may fall off"
         );
         assert_eq!(edges.last().unwrap().1, generation(total));
         let newest = generation(total);
