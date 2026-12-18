@@ -317,7 +317,7 @@ impl Executor {
                 &dep.base_url,
             ) && !(has_restricted_free_route && dep.fallback && dep.billing == Billing::Billed)
         };
-        let has_upgrades = upgrade_deployments.iter().copied().any(&eligible_candidate);
+        let has_configured_upgrades = !upgrade_deployments.is_empty();
         let now = SystemTime::now();
         let boosted = self
             .cfg
@@ -329,7 +329,7 @@ impl Executor {
             });
         let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
             || plan.billed_allowed
-            || has_upgrades
+            || has_configured_upgrades
             || (plan.req.free_only && order.has_unknown_free)
         {
             let mut legs: Vec<DeploymentIdx> = model
@@ -387,7 +387,7 @@ impl Executor {
                 // Without an upgrade pair the previous ordering is kept
                 // exactly: billed is the free-only `billed_allow`
                 // exception and the exact flag is constant.
-                if has_upgrades {
+                if has_configured_upgrades {
                     if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                         (
                             !exact.contains(&idx),

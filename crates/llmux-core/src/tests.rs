@@ -1073,6 +1073,48 @@ async fn restricted_routes_do_not_consume_equal_priority_affinity_slots() {
 }
 
 #[tokio::test]
+async fn restricted_upgrade_does_not_put_a_higher_priority_billed_route_first() {
+    let (executor, adapter, _, _server) = fixture_full_billing_cooldown_configured(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Free],
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            cfg.deployments[1].priority = 0;
+            cfg.deployments[2].priority = 10;
+            cfg.model_upgrade_deployments
+                .insert(0, vec![DeploymentIdx(0)].into_boxed_slice());
+        },
+    )
+    .await;
+
+    let response = executor.execute(request()).await.unwrap();
+
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())],
+        "the restricted upgrade must not make the billed direct route win"
+    );
+}
+
+#[tokio::test]
 async fn same_level_spread_keeps_a_prompt_prefix_on_one_deployment() {
     let future = SystemTime::now() + Duration::from_secs(60);
     let (executor, _, _, _server) = fixture_full(
