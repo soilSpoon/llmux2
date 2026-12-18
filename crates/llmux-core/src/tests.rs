@@ -5637,6 +5637,11 @@ async fn balance_gate_a_free_only_refusal_records_why_each_leg_was_unusable() {
     {
         let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         cfg.deployments[1].balance_consuming = true;
+        // A catch-all lets `resolve_model` answer for a name `model_names`
+        // does not hold, but the server's pre-routing check never admits
+        // such a name. The refusal record for it must stay without
+        // candidates instead of borrowing the catch-all's supply.
+        cfg.catch_all = Some(0);
     }
 
     executor.record_refusal(

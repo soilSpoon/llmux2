@@ -1013,6 +1013,60 @@ mod tests {
         assert!(wrong_key_routes.is_empty());
     }
 
+    /// A free-only probe route is a leg the gateway would actually use
+    /// under the free-only header. A `free` leg whose meter draws a prepaid
+    /// balance is refused there, so the probe's route map must not offer
+    /// it: the mixed model keeps only its unmarked host, and a model with
+    /// metered supply alone has no free route at all.
+    #[test]
+    fn free_probe_routes_exclude_a_leg_that_spends_a_balance() {
+        const CONFIG: &str = "\
+[server]
+client_keys = ['env:LLMUX_SYNTHETIC_PROBE_UNUSED']
+
+[[models]]
+name = 'mixed'
+[[models.deployments]]
+id = 'mixed-free'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://free.example.invalid/v1'
+upstream_model = 'up-free'
+billing = 'free'
+[[models.deployments]]
+id = 'mixed-metered'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://metered.example.invalid/v1'
+upstream_model = 'up-metered'
+billing = 'free'
+balance_consuming = true
+
+[[models]]
+name = 'metered-only'
+[[models.deployments]]
+id = 'metered'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://metered.example.invalid/v1'
+upstream_model = 'up-metered-only'
+billing = 'free'
+balance_consuming = true
+";
+        let keys = KeyReferences::new(Path::new("."), Path::new("/proc/self"));
+        let routes =
+            free_probe_upstreams(&keys, CONFIG.as_bytes(), CONFIG.as_bytes(), "probe").unwrap();
+        let hosts = match routes.get("mixed") {
+            Some(FreeRoute::Standard(hosts)) => hosts.clone(),
+            _ => panic!("mixed model has no standard free route"),
+        };
+        assert_eq!(hosts, BTreeSet::from(["free.example.invalid".to_owned()]));
+        assert!(
+            routes.get("metered-only").is_none(),
+            "a metered-only model is no free route"
+        );
+    }
+
     #[test]
     fn accepted_socket_inode_belongs_to_the_server_and_not_another_pid() {
         let mut other = Command::new("sh")
