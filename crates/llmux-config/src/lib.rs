@@ -609,8 +609,10 @@ impl ConfigInventory {
     }
 
     /// Every model name a free-only key's list advertises that has no leg
-    /// the key could use, as the server's `/v1/models` decides it. It
-    /// follows the server's `/v1/models`: a name the global `server.deny`
+    /// the key could use, as the server's `/v1/models` decides it. It omits
+    /// models the runtime hides because their only routes are restricted
+    /// OpenCode free legs or billed fallbacks. It follows the server's
+    /// `/v1/models`: a name the global `server.deny`
     /// list matches is not offered, whatever the key's list says; an empty
     /// `models` list offers only the names that have a free leg, so it
     /// advertises nothing without one; a `models` entry (exact or glob)
@@ -630,6 +632,9 @@ impl ConfigInventory {
             .iter()
             .filter(|model| {
                 if self.denied(&model.name) {
+                    return false;
+                }
+                if self.has_only_restricted_opencode_free_routes(model) {
                     return false;
                 }
                 self.free_only_policies.iter().any(|policy| {
@@ -652,6 +657,34 @@ impl ConfigInventory {
                     .collect(),
             })
             .collect()
+    }
+
+    fn has_only_restricted_opencode_free_routes(&self, model: &ModelInventory) -> bool {
+        let mut candidates: Vec<&DeploymentInventory> = model.deployments.iter().collect();
+        for upgrade in self
+            .model_upgrades
+            .iter()
+            .filter(|upgrade| upgrade.request == model.name.as_ref())
+        {
+            candidates.extend(
+                self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref()),
+            );
+        }
+
+        let mut has_restricted_route = false;
+        for dep in candidates {
+            if dep.base_url.parse::<Uri>().is_ok_and(|base_url| {
+                is_restricted_opencode_free_route(&dep.provider, dep.billing, &base_url)
+            }) {
+                has_restricted_route = true;
+                continue;
+            }
+            if dep.fallback && dep.billing == Billing::Billed {
+                continue;
+            }
+            return false;
+        }
+        has_restricted_route
     }
 
     /// Whether the global `server.deny` list hides `name`.
@@ -6527,6 +6560,35 @@ billing = "free"
         let advertised = inventory.advertised_without_free_leg();
         let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(names, ["no-allowance"]);
+    }
+
+    #[test]
+    fn a_hidden_restricted_model_is_not_reported_as_advertised_without_free_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["restricted-model"]
+free_only = true
+
+[[models]]
+name = "restricted-model"
+[[models.deployments]]
+id = "restricted-opencode"
+auth = "none"
+provider = "opencode"
+base_url = "https://opencode.ai/inference/openai/v1"
+upstream_model = "restricted-model"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "hidden restricted supply is not advertised: {advertised:?}"
+        );
     }
 
     /// A leg the provider table knows no class for is never a disagreement:
