@@ -1178,14 +1178,26 @@ mod tests {
         // The bearer really rotated, so the material would read as a new
         // account.
         assert!(first.current().unwrap() != second.current().unwrap());
-        assert!(first.account_identity() == second.account_identity());
+        // Each build records the rotations the endpoint issued to it, so the
+        // snapshots differ; the runtime question is whether they name one
+        // account.
+        assert!(first
+            .account_identity()
+            .unwrap()
+            .same_account(&second.account_identity().unwrap()));
 
         // A different refresh token, or a different client, is another
         // account even at the same endpoint.
         let other_token = source("fix4-client", "another-refresh").await.unwrap();
-        assert!(first.account_identity() != other_token.account_identity());
+        assert!(!first
+            .account_identity()
+            .unwrap()
+            .same_account(&other_token.account_identity().unwrap()));
         let other_client = source("another-client", "refresh-secret").await.unwrap();
-        assert!(first.account_identity() != other_client.account_identity());
+        assert!(!first
+            .account_identity()
+            .unwrap()
+            .same_account(&other_client.account_identity().unwrap()));
     }
 
     /// A sidecar file is the account: the refresh token it carries rotates
@@ -1199,9 +1211,15 @@ mod tests {
         let two = dir.path().join("two");
         std::fs::write(&one, "file-secret").unwrap();
         std::fs::write(&two, "file-secret").unwrap();
+        // A `refresh_token = "file:<path>"` credential arrives with the file's
+        // content as its inline token, because the config loader reads it. The
+        // fixture does the same so a replacement really is another login.
         let source = |path: &std::path::Path| {
-            let mut config =
-                OAuthConfig::new(url.clone(), "fix4-client".into(), "file-secret".into());
+            let token = std::fs::read_to_string(path)
+                .unwrap()
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            let mut config = OAuthConfig::new(url.clone(), "fix4-client".into(), token);
             config.refresh_token_path = Some(path.to_path_buf());
             OAuthCredentialSource::start(config)
         };
