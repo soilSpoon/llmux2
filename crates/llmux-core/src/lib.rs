@@ -589,18 +589,6 @@ fn server_5xx_file_can_release(path: &std::path::Path, id: &str) -> bool {
     !server_5xx_write_pending(path, id) && server_5xx_write_committed(path, id)
 }
 
-/// Whether a leg row can carry the automatic 5xx park. The writer leaves
-/// that row reasonless for rollback compatibility; a legacy auth row can
-/// also have absorbed the automatic park through the file merge rule.
-fn row_covers_server_5xx_park(row: Option<&llmux_types::LegRow>) -> bool {
-    row.is_some_and(|row| {
-        row.state == LegState::Parked
-            && row
-                .park_reason()
-                .is_none_or(|reason| reason == ParkReason::Auth)
-    })
-}
-
 #[cfg(test)]
 type Server5xxReleaseTestGate = (
     std::path::PathBuf,
@@ -613,22 +601,33 @@ type Server5xxReleaseTestGate = (
 static SERVER_5XX_RELEASE_TEST_GATE: std::sync::Mutex<Vec<Server5xxReleaseTestGate>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Run a file-backed release decision and its clear in the automatic 5xx
-/// park's write critical section. The version is part of the same decision:
-/// a threshold crossing is a newer outcome even when its deadline does not
+/// Apply the state file's authority over the automatic 5xx park inside its
+/// write critical section, as one decision with the outcome version: a
+/// threshold crossing is a newer outcome even when its deadline does not
 /// change the atomic because an equal or longer park is already present.
-fn release_file_backed_server_5xx_park(
+/// Once the leg's latest row has committed, the file is the authority. A
+/// reasonless row is that automatic park itself, so the shared slot
+/// converges to the row's end: an operator shortening it is a partial
+/// recovery, and a generation still serving shares the same end. The row's
+/// absence, or a row of another cause, is the full recovery. A legacy auth
+/// row can carry a merged automatic park, but its end is the later of two
+/// causes, so the slot cannot converge to it and is simply kept. A row
+/// still waiting in the writer, or one that never committed, is newer than
+/// this snapshot and decides nothing.
+fn reconcile_file_backed_server_5xx_park(
     _path: &std::path::Path,
     _id: &str,
     binding: &Binding,
-    file_owns_recovery: impl FnOnce() -> bool,
+    row: Option<&llmux_types::LegRow>,
 ) -> bool {
     let version = binding.server_5xx_park_version.load(Ordering::SeqCst);
     let _write = binding
         .server_5xx_park_write_lock
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    if binding.server_5xx_park_version.load(Ordering::SeqCst) != version || !file_owns_recovery() {
+    if binding.server_5xx_park_version.load(Ordering::SeqCst) != version
+        || !server_5xx_file_can_release(_path, _id)
+    {
         return false;
     }
     #[cfg(test)]
@@ -648,12 +647,21 @@ fn release_file_backed_server_5xx_park(
     if binding.server_5xx_park_version.load(Ordering::SeqCst) != version {
         return false;
     }
-    let observed = binding.server_5xx_parked_until.load(Ordering::Relaxed);
-    observed != 0
-        && binding
-            .server_5xx_parked_until
-            .compare_exchange(observed, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+    let target = match row {
+        Some(row)
+            if row.state == LegState::Parked && row.park_reason() == Some(ParkReason::Auth) =>
+        {
+            return false;
+        }
+        Some(row) if row.state == LegState::Parked && row.park_reason().is_none() => {
+            epoch_nanos(park_until(row.parked_until))
+        }
+        _ => 0,
+    };
+    binding
+        .server_5xx_parked_until
+        .swap(target, Ordering::Relaxed)
+        != target
 }
 
 /// Whether an auth clear for this credential is waiting to be written.
@@ -2114,17 +2122,14 @@ impl Executor {
                     (self.leg_state_path.as_deref(), confirmed_file.as_ref())
                 {
                     let row = file.leg(dep.id.as_ref());
-                    let row_covers_server_5xx = row_covers_server_5xx_park(row);
                     // The shared slot is the handoff for outcomes not yet
-                    // represented in the file. A row that can carry the
-                    // automatic park is newer authority and is never cleared
-                    // here; once a committed row is gone, its removal owns
-                    // the recovery. Keep the shared Arc either way so a later
-                    // outcome on the retired executor still parks this
-                    // generation.
-                    release_file_backed_server_5xx_park(path, dep.id.as_ref(), binding, || {
-                        !row_covers_server_5xx && server_5xx_file_can_release(path, dep.id.as_ref())
-                    });
+                    // represented in the file. Once the latest row has
+                    // committed the file is the authority: the slot
+                    // converges to a reasonless row's end, a legacy auth
+                    // row keeps it, and its absence is the recovery. Keep
+                    // the shared Arc either way so a later outcome on the
+                    // retired executor still parks this generation.
+                    reconcile_file_backed_server_5xx_park(path, dep.id.as_ref(), binding, row);
                 }
             }
         }
@@ -2717,16 +2722,14 @@ impl Executor {
             // The automatic 5xx slot is the handoff until every generation
             // sharing it has had a chance to apply the file-backed row. A
             // reasonless row is that automatic park; a legacy auth row can
-            // also have merged it. While either is present this poll must not
-            // clear the shared outcome: this executor may be retired, and its
-            // own file slot does not park the serving replacement. Once a
-            // committed row is removed, the same absence owns the recovery.
-            // A write still queued in this process is neither.
-            let automatic_5xx_row = row_covers_server_5xx_park(row);
+            // also have merged it. Once the row has committed the file is
+            // the authority, so the slot converges to the row's end rather
+            // than being cleared — this executor may be retired, and its
+            // own file slot does not park the serving replacement. The
+            // committed row's absence is the recovery. A write still queued
+            // in this process is neither.
             if let Some(path) = self.leg_state_path.as_deref() {
-                if release_file_backed_server_5xx_park(path, id, binding, || {
-                    !automatic_5xx_row && server_5xx_file_can_release(path, id)
-                }) {
+                if reconcile_file_backed_server_5xx_park(path, id, binding, row) {
                     changed += 1;
                 }
             }

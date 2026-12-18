@@ -10371,6 +10371,38 @@ async fn a_retired_generations_poll_cannot_unpark_the_replacement() {
 }
 
 #[tokio::test]
+async fn a_shortened_committed_5xx_cooldown_ends_the_park_at_its_new_end() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+
+    // The operator shortens the committed cooldown: its new end has already
+    // passed when the poll applies it, while the original end has not.
+    let shortened = SystemTime::now() - Duration::from_secs(1);
+    llmux_types::LegStateFile::replace_locked(&path, |mut file| {
+        for row in &mut file.leg {
+            if row.id == "dep0" {
+                row.parked_until = Some(shortened);
+            }
+        }
+        (file, ())
+    })
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a shortened committed cooldown ends the automatic park at its new end"
+    );
+}
+
+#[tokio::test]
 async fn a_rebuilt_free_ledger_still_enforces_its_cap() {
     let (executor, adapter, _server) = fixture_with_leg_state_full_billing_recheck(
         ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 899),

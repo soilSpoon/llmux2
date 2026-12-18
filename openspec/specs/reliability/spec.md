@@ -222,13 +222,18 @@ the next poll or read again on reload, and the in-memory carry SHALL NOT
 recreate it. A threshold crossing whose row is still queued or otherwise
 unwritten when routing rebuilds SHALL still apply to the replacement executor;
 a row whose write never committed SHALL NOT be treated as manually removed.
-A poll or reload release decision and its compare-and-clear SHALL apply to the
-same automatic-park outcome version: a threshold crossing registered or
-published after that decision is newer input and SHALL NOT be cleared as part
-of the older manual recovery. While a row that can carry the automatic park is
-present, a poll or reload SHALL treat it as newer authority rather than clear
-the shared in-memory park; only the absence of a previously committed row is
-the manual recovery.
+A poll or reload release decision and its write SHALL apply to the same
+automatic-park outcome version: a threshold crossing registered or published
+after that decision is newer input and SHALL NOT be overwritten as part of
+the older recovery. Once the row has committed, the file is the authority:
+a reasonless row is the automatic park itself, so the shared in-memory park
+SHALL converge to the row's end — an operator shortening it is a partial
+recovery — rather than being cleared while the row is present, which would
+release a serving replacement before it applies the file. A legacy auth row
+can carry a merged automatic park, but its end is the later of two causes,
+so the shared park is kept rather than converged. Only the absence of a
+previously committed row, or a row of another cause, is the full manual
+recovery.
 
 #### Scenario: Rebuild preserves a free leg's failure streak
 
@@ -283,6 +288,15 @@ on that replacement has committed its automatic-park row, and a poll captured
 on the retired executor then applies the same file
 THEN the retired executor may apply the row to its own file park slot but
 SHALL NOT clear the shared automatic park used by the serving replacement.
+
+
+#### Scenario: A shortened committed cooldown ends the park at its new end
+
+WHEN an automatic park's reasonless row has committed, the operator shortens
+its end in the runtime leg state file, and a poll or reload then applies the
+file
+THEN the shared automatic park converges to the row's new end, so the leg
+recovers at the shortened end even though the original end has not passed.
 
 #### Scenario: An unwritten threshold failure still carries across a rebuild
 
