@@ -618,6 +618,38 @@ async fn fixture_with_restricted_routes(
     .await
 }
 
+async fn fixture_with_restricted_billed_fallback(
+    errors: Vec<UpstreamError>,
+    max_context: [Option<u32>; 3],
+) -> Fixture {
+    fixture_full_billing_cooldown_configured(
+        errors,
+        false,
+        max_context,
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            cfg.deployments[2].fallback = true;
+        },
+    )
+    .await
+}
+
 fn request() -> GatewayRequest {
     GatewayRequest {
         format: InboundFormat::OpenAiChat,
@@ -1111,6 +1143,61 @@ async fn restricted_upgrade_does_not_put_a_higher_priority_billed_route_first() 
         *adapter.calls.lock().unwrap(),
         vec![("dep2".into(), "0".into())],
         "the restricted upgrade must not make the billed direct route win"
+    );
+}
+
+#[tokio::test]
+async fn restricted_billed_fallback_does_not_widen_middle_out_context_limit() {
+    let (executor, adapter, _, _server) =
+        fixture_with_restricted_billed_fallback(Vec::new(), [Some(800), Some(1_000), Some(5_000)])
+            .await;
+    let result = executor
+        .execute(GatewayRequest {
+            context_overflow: Some(ContextOverflow::MiddleOut),
+            ..sized_request(2_000, None)
+        })
+        .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("expected a context-length rejection for the eligible free route"),
+    };
+
+    assert!(
+        matches!(
+            &error,
+            GatewayError::ContextLengthExceeded {
+                limit: 1_000,
+                middle_out: true,
+                ..
+            }
+        ),
+        "the blocked billed fallback must not widen the eligible free route's limit: {error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restricted_billed_fallback_does_not_supply_a_zero_retry_hint() {
+    let (executor, adapter, _, _server) = fixture_with_restricted_billed_fallback(
+        vec![UpstreamError::RateLimited {
+            retry_after: Some(Duration::from_secs(3)),
+        }],
+        [None; 3],
+    )
+    .await;
+    let result = executor.execute(request()).await;
+
+    let retry_after = match result {
+        Err(GatewayError::AllCandidatesExhausted {
+            attempts: 1,
+            retry_after: Some(retry_after),
+        }) => retry_after,
+        _ => panic!("expected exhaustion with the eligible free route's cooldown"),
+    };
+    assert!(retry_after > Duration::from_secs(2), "{retry_after:?}");
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
     );
 }
 

@@ -228,6 +228,14 @@ impl Executor {
         Ok(index)
     }
 
+    fn candidate_allowed_by_opencode_policy(&self, model_idx: usize, idx: DeploymentIdx) -> bool {
+        let dep = &self.cfg.deployments[index(idx)];
+        !llmux_config::is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
+            && !(self.orders[model_idx].has_restricted_free_route
+                && dep.fallback
+                && dep.billing == Billing::Billed)
+    }
+
     /// The context limit to report when the request is too long for every
     /// leg that could otherwise serve it; `None` when any leg fits.
     fn context_limit(&self, model_idx: usize, plan: &Plan<'_>, middle_out: bool) -> Option<u32> {
@@ -237,11 +245,14 @@ impl Executor {
         let mut limit = None;
         let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
+            if !self.candidate_allowed_by_opencode_policy(model_idx, idx) {
+                continue;
+            }
             let dep = &self.cfg.deployments[index(idx)];
             let binding = &self.bindings[index(idx)];
             // Legs routing can never use for this request do not define
-            // its context limit: a parked leg, or a billed leg under
-            // free-only (truncating would not make either usable).
+            // its context limit: a parked leg, a billed leg under free-only,
+            // or a restricted route or its blocked billed fallback.
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
                 || (middle_out && binding.quota_402_parked(now))
@@ -269,6 +280,9 @@ impl Executor {
     fn record_context_skips(&self, model_idx: usize, plan: &Plan<'_>) {
         let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
+            if !self.candidate_allowed_by_opencode_policy(model_idx, idx) {
+                continue;
+            }
             let binding = &self.bindings[index(idx)];
             let dep = &self.cfg.deployments[index(idx)];
             let support = binding.adapter.supports(plan.req.format);
@@ -308,21 +322,12 @@ impl Executor {
             .get(&model_idx)
             .map(|deployments| &deployments[..])
             .unwrap_or(&[]);
-        let has_restricted_free_route = order.has_restricted_free_route;
-        let eligible_candidate = |idx: DeploymentIdx| {
-            let dep = &self.cfg.deployments[index(idx)];
-            !llmux_config::is_restricted_opencode_free_route(
-                &dep.provider,
-                dep.billing,
-                &dep.base_url,
-            ) && !(has_restricted_free_route && dep.fallback && dep.billing == Billing::Billed)
-        };
         let has_configured_upgrades = !upgrade_deployments.is_empty();
         let now = SystemTime::now();
         let boosted = self
             .cfg
             .deployment_candidates(model_idx)
-            .filter(|idx| eligible_candidate(*idx))
+            .filter(|idx| self.candidate_allowed_by_opencode_policy(model_idx, *idx))
             .any(|idx| {
                 let dep = &self.cfg.deployments[index(idx)];
                 dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
@@ -336,13 +341,13 @@ impl Executor {
                 .deployments
                 .iter()
                 .copied()
-                .filter(|idx| eligible_candidate(*idx))
+                .filter(|idx| self.candidate_allowed_by_opencode_policy(model_idx, *idx))
                 .collect();
             legs.extend(
                 upgrade_deployments
                     .iter()
                     .copied()
-                    .filter(|idx| eligible_candidate(*idx)),
+                    .filter(|idx| self.candidate_allowed_by_opencode_policy(model_idx, *idx)),
             );
             let exact: &[DeploymentIdx] = self
                 .cfg
@@ -1446,6 +1451,7 @@ impl Executor {
     ) -> impl Iterator<Item = (&'a Deployment, &'a Binding)> + 'a {
         self.cfg
             .deployment_candidates(plan.model_idx)
+            .filter(|idx| self.candidate_allowed_by_opencode_policy(plan.model_idx, *idx))
             .map(index)
             .filter(|idx| !state.incompatible.contains(idx))
             .filter(|idx| {

@@ -251,6 +251,10 @@ another eligible route keeps the model routable, a billed fallback SHALL not
 silently replace the restricted route; equal-priority affinity SHALL be
 computed only across routable candidates. Explicit billed non-fallback
 OpenCode routes and other eligible provider routes SHALL remain available.
+When a model has configured upgrades, its upgrade-aware free-before-billed
+ordering SHALL remain active even if every upgrade deployment is restricted.
+Restricted routes and billed fallbacks excluded from routing SHALL also be
+excluded from context-limit and retry-recovery candidate calculations.
 
 #### Scenario: An eligible fallback remains available without paid fallback
 
@@ -265,6 +269,27 @@ WHEN equal-priority eligible routes share a routing group with a restricted
 OpenCode free route
 THEN the restricted route is excluded before affinity rotation, so it does
 not bias the eligible routes' starting slots.
+
+#### Scenario: Restricted upgrades do not restore billed priority
+
+WHEN a model has a configured upgrade set containing only restricted OpenCode
+free routes, an eligible free direct route, and a higher-priority billed direct
+route
+THEN the eligible free route is tried first and a successful request does not
+send the billed route.
+
+#### Scenario: A blocked billed fallback does not widen the context limit
+
+WHEN a prompt exceeds the eligible free route's context limit but fits only a
+billed fallback behind a restricted OpenCode free route
+THEN middle-out preflight uses the eligible route's context limit and does not
+treat the blocked fallback as a reason to skip shortening.
+
+#### Scenario: A blocked billed fallback does not set the retry hint
+
+WHEN the eligible free route is rate limited and its billed fallback is blocked
+by a restricted OpenCode free route
+THEN the blocked fallback does not contribute a zero-duration retry hint.
 
 #### Scenario: Anonymous deployment does not imply free eligibility
 
