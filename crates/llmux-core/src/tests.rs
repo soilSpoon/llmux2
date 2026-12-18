@@ -4480,12 +4480,13 @@ async fn committed_stream_deployment_quota_cools_only_that_deployment_without_re
     assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deployment_supply_quota_parks_every_alias_of_one_unit() {
     let (mut executor, adapter, _, _server) =
         fixture_supply_aliases(["upstream", "upstream", "other"]).await;
-    // Start the reset window only after the fixture is ready, so setup time
-    // cannot consume it before the refusal is processed.
+    // The reset window is opened only after the fixture is ready, and the
+    // clock is paused, so only the explicit advance below can consume it:
+    // processing time cannot expire the park before the assertions run.
     let reset = SystemTime::now() + Duration::from_millis(250);
     adapter
         .errors
@@ -4550,7 +4551,7 @@ async fn deployment_supply_quota_parks_every_alias_of_one_unit() {
     );
     assert!(cooldown("dep2").is_null(), "a sibling unit stays available");
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::advance(Duration::from_millis(350)).await;
     let recovered = executor
         .execute(GatewayRequest {
             model: "a".into(),
