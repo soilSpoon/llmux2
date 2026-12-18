@@ -24,7 +24,7 @@ use hyper_util::{
 use limits::{
     CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Resetless402, Window, WindowSource,
 };
-use llmux_config::{BudgetGuard, RuntimeConfig};
+use llmux_config::{is_restricted_opencode_free_route, BudgetGuard, RuntimeConfig};
 use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
     provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
@@ -1513,8 +1513,13 @@ impl Executor {
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
                     consecutive_5xx: AtomicU32::new(0),
-                    resetless_402: matches!(dep.billing, Billing::Free | Billing::Included)
-                        .then(Arc::default),
+                    resetless_402: (matches!(dep.billing, Billing::Free | Billing::Included)
+                        && !is_restricted_opencode_free_route(
+                            &dep.provider,
+                            dep.billing,
+                            &dep.base_url,
+                        ))
+                    .then(Arc::default),
                     file_parked_until: Arc::new(AtomicU64::new(0)),
                     auth_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
@@ -1538,7 +1543,12 @@ impl Executor {
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
-                    free: dep.billing == Billing::Free,
+                    free: dep.billing == Billing::Free
+                        && !is_restricted_opencode_free_route(
+                            &dep.provider,
+                            dep.billing,
+                            &dep.base_url,
+                        ),
                 })
             })
             .collect::<Result<Box<[_]>, _>>()?;
@@ -1663,7 +1673,13 @@ impl Executor {
                         .unwrap_or(u32::MAX),
                     has_unknown_free: cfg.deployment_candidates(model_idx).any(|idx| {
                         let dep = &cfg.deployments[idx.0 as usize];
-                        dep.billing == Billing::Free && !free_allowance_stated_for(&cfg, dep)
+                        dep.billing == Billing::Free
+                            && !is_restricted_opencode_free_route(
+                                &dep.provider,
+                                dep.billing,
+                                &dep.base_url,
+                            )
+                            && !free_allowance_stated_for(&cfg, dep)
                     }),
                 }
             })
@@ -1908,6 +1924,7 @@ impl Executor {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
         dep.billing == Billing::Free
+            && !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
             && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
             && self.free_allowance_stated_for(dep)
             // A leg a ledger meters lends free-only traffic an allowance

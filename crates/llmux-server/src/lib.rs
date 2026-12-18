@@ -26,7 +26,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
-use llmux_config::{ApiKey, RuntimeConfig};
+use llmux_config::{is_restricted_opencode_free_route, ApiKey, RuntimeConfig};
 use llmux_core::{Executor, GatewayError, InitError, LiveModels, RequestLog, RoutedError};
 use llmux_providers::autoclaw_portal::{AutoClawPortalConfig, AutoClawPortalSource};
 use llmux_providers::nous_portal::{NousPortalConfig, NousPortalSource};
@@ -910,6 +910,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Some(&index) => active.config.deployment_candidates(index).any(|idx| {
             let dep = &active.config.deployments[idx.0 as usize];
             !dep.fallback
+                && !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
                 && dep.billing.eligible(true, owned_subscription)
                 && active.executor.free_account_qualifies(idx)
                 && active.executor.deployment_available(
@@ -943,6 +944,13 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                     for idx in active.config.deployment_candidates(index) {
                         let dep = &active.config.deployments[idx.0 as usize];
                         if dep.fallback {
+                            continue;
+                        }
+                        if is_restricted_opencode_free_route(
+                            &dep.provider,
+                            dep.billing,
+                            &dep.base_url,
+                        ) {
                             continue;
                         }
                         if dep.billing.eligible(true, false) {

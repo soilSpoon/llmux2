@@ -50,6 +50,26 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// Whether a free deployment targets OpenCode's client-restricted hosted
+/// inference API. The public host is blocked regardless of adapter; the
+/// `opencode` adapter's default and compatibility paths are also blocked on
+/// alternate hosts.
+pub fn is_restricted_opencode_free_route(
+    provider: &ProviderKind,
+    billing: Billing,
+    base_url: &Uri,
+) -> bool {
+    if billing != Billing::Free {
+        return false;
+    }
+    let hosted = base_url.host().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("opencode.ai")
+    });
+    hosted
+        || (provider.0.as_ref() == provider::OPENCODE && base_url.path().starts_with("/inference/"))
+}
+
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub client_keys: Box<[Arc<str>]>,
@@ -575,7 +595,9 @@ impl ConfigInventory {
         now: SystemTime,
         owned_subscription: bool,
     ) -> bool {
-        dep.billing.eligible(true, owned_subscription)
+        dep.base_url.parse::<Uri>().is_ok_and(|base_url| {
+            !is_restricted_opencode_free_route(&dep.provider, dep.billing, &base_url)
+        }) && dep.billing.eligible(true, owned_subscription)
             && !dep.fallback
             && dep.upstream_model.as_ref() != "*"
             && self
@@ -947,6 +969,25 @@ impl RuntimeConfig {
         )
     }
 
+    /// Whether every route is restricted OpenCode free supply or a billed
+    /// fallback behind it. Such a model is not offered: a paid fallback must
+    /// not silently replace the restricted free route.
+    pub fn has_only_restricted_opencode_free_routes(&self, index: usize) -> bool {
+        let mut has_restricted_route = false;
+        for idx in self.deployment_candidates(index) {
+            let dep = &self.deployments[idx.0 as usize];
+            if is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url) {
+                has_restricted_route = true;
+                continue;
+            }
+            if dep.fallback && dep.billing == Billing::Billed {
+                continue;
+            }
+            return false;
+        }
+        has_restricted_route
+    }
+
     /// Whether the request may be offered `name` at all: the same config-level
     /// leg test `/v1/models` and routing apply, with `owned_subscription` legs
     /// counting when the request's key opted into them. Keeps an owned-only
@@ -1026,6 +1067,7 @@ impl RuntimeConfig {
             self.deployment_candidates(index).any(|idx| {
                 let dep = &self.deployments[idx.0 as usize];
                 !dep.fallback
+                    && !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
                     && dep.billing.eligible(true, owned_subscription)
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
@@ -3661,6 +3703,7 @@ fn unknown_free_allowance(config: &RuntimeConfig) -> Box<[Arc<str>]> {
         .deployments
         .iter()
         .filter(|dep| dep.billing == Billing::Free)
+        .filter(|dep| !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url))
         .filter(|dep| !config.free_allowance_stated(dep, now))
         .map(|dep| dep.id.clone())
         .collect()

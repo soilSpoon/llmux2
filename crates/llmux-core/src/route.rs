@@ -110,9 +110,12 @@ impl Plan<'_> {
         fits_output(dep, self.req.stream, self.req.max_output_tokens)
     }
 
-    fn billing_eligible(&self, billing: Billing) -> bool {
-        (billing.spends_money() && self.billed_allowed)
-            || billing.eligible(self.req.free_only, self.req.owned_subscription)
+    fn billing_eligible(&self, dep: &Deployment) -> bool {
+        !llmux_config::is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
+            && ((dep.billing.spends_money() && self.billed_allowed)
+                || dep
+                    .billing
+                    .eligible(self.req.free_only, self.req.owned_subscription))
     }
 
     /// Cooldown a non-fallback leg's quota error left on its credential or leg.
@@ -199,7 +202,8 @@ impl Executor {
     /// Resolves the requested model: by exact name, else the catch-all
     /// unless the name is excluded by pattern.
     fn resolve_model(&self, req: &GatewayRequest) -> Result<usize, GatewayError> {
-        self.cfg
+        let index = self
+            .cfg
             .model_names
             .get(req.model.as_ref())
             .copied()
@@ -217,7 +221,11 @@ impl Executor {
                 });
                 (!excluded).then_some(catch_all)
             })
-            .ok_or(GatewayError::UnknownModel)
+            .ok_or(GatewayError::UnknownModel)?;
+        if self.cfg.has_only_restricted_opencode_free_routes(index) {
+            return Err(GatewayError::UnknownModel);
+        }
+        Ok(index)
     }
 
     /// The context limit to report when the request is too long for every
@@ -237,7 +245,7 @@ impl Executor {
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
                 || (middle_out && binding.quota_402_parked(now))
-                || !plan.billing_eligible(dep.billing)
+                || !plan.billing_eligible(dep)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || self
@@ -339,6 +347,11 @@ impl Executor {
                 // ranks behind supply whose free allowance is known.
                 let unknown_free = plan.req.free_only
                     && dep.billing == Billing::Free
+                    && !llmux_config::is_restricted_opencode_free_route(
+                        &dep.provider,
+                        dep.billing,
+                        &dep.base_url,
+                    )
                     && !self.free_allowance_known(idx, now);
                 // An ordinary upgrade pair ranks the four candidate classes
                 // as free exact, free upgrade, billed exact, billed upgrade.
@@ -501,9 +514,16 @@ impl Executor {
             state.unavailable = true;
             return Some(Prefiltered("credit_pool_isolated"));
         }
+        if llmux_config::is_restricted_opencode_free_route(
+            &dep.provider,
+            dep.billing,
+            &dep.base_url,
+        ) {
+            return Some(Prefiltered("free_provider_restricted"));
+        }
         // Skipping a leg for billing is not dead evidence: only an
         // upstream's own model-not-found counts.
-        if !plan.billing_eligible(dep.billing) {
+        if !plan.billing_eligible(dep) {
             return Some(Prefiltered("free_only_billed"));
         }
         // An unconfirmed or refused account requirement is not an unknown
@@ -1407,7 +1427,7 @@ impl Executor {
             .filter(|idx| !state.incompatible.contains(idx))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[*idx];
-                plan.billing_eligible(dep.billing)
+                plan.billing_eligible(dep)
                     && plan.fits(dep)
                     && self
                         .leg_expiry(dep)

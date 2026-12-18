@@ -243,6 +243,13 @@ cancellation SHALL close the upstream response without a compensating request
 or immediate replay. A zero-price model listing or an `auth = "none"`
 deployment SHALL NOT be treated as proof of external free-tier eligibility.
 
+A static free deployment to `opencode.ai`, or an `opencode` free deployment
+using an `/inference/` base path, SHALL be excluded before transmission and
+shall not count as free supply. A model whose only non-fallback deployments
+are restricted OpenCode free routes SHALL not be listed or routed, even when
+it has billed fallback deployments; explicit billed OpenCode routes and other
+eligible provider routes SHALL remain available.
+
 #### Scenario: Anonymous deployment does not imply free eligibility
 
 WHEN a deployment sets `provider = "opencode"` and `auth = "none"`

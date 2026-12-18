@@ -181,7 +181,7 @@ or live catalog, not a guarantee that they remain free or available.
 | Exclude: GitHub Models | No active endpoint/auth | Official docs say fully retired July 30, 2026 [GH1]; no current free models/limits | Do not configure legacy `models.github.ai/inference` or PAT examples. No. |
 | Hold: LLM7 | `https://api.llm7.io/v1`; dashboard API token; `default`, `fast`, `pro` selectors [L1] | No current free allowance or limits verified. Homepage advertises lower prices, not free access | First-party docs establish keyed OpenAI client support, not underlying provider authorization. Training/resale/multi-account terms and provenance **unverified**. Technically Chat yes; do not recommend until those are established. |
 | Expired: packet.ai Token Factory | `https://api.packet.ai/v1`; account API key [P1, P2] | Official docs confirm free service ended at `2026-12-16T00:00:00Z`; the three sample routes remain expired. Provider RPM is unpublished; `rpm = 20` is local-only. | Ended promotion, not recurring free access. Current billing is per token from the account balance. |
-| Excluded: OpenCode free pool | `https://opencode.ai/inference/openai/v1`; catalog at `https://opencode.ai/zen/v1/models` [Z1, Z2] | Zero-price catalog entries do not grant external-client permission; free chat requires the OpenCode client even with a key [Z2]. | Not configured through static routes, discovery or cache overlay. Explicit paid routes retain ordinary configured authentication; no client impersonation. |
+| Excluded: OpenCode free pool | `https://opencode.ai/inference/openai/v1`; catalog at `https://opencode.ai/zen/v1/models` [Z1, Z2] | Zero-price catalog entries do not grant external-client permission; free chat requires the OpenCode client even with a key [Z2]. | Static free routes to OpenCode's inference API are hidden and skipped before send, including legacy default and compatibility paths; a paid fallback does not replace a blocked-only route. Explicit paid routes and other eligible providers remain available. |
 | Eligible: freemodel.in Free plan | `https://freemodel.in/v1`; account key [F2] | $0 plan: 1M account tokens every 30 days from signup, 30 RPM, 400K TPM, 3 concurrent requests; six included chat models [F2]. | Third-party aggregator; upstream training/resale terms remain **unverified**. The sample anchor is illustrative, not a calendar-month reset. Astra and GLM maintenance affects availability, not eligibility or expiry. |
 | Exclude: OpenRouter | `https://openrouter.ai/api/v1`; API key | Free variants exist [O1–O2], but they are not usable in llmux2 | Excluded by operator policy: route nothing through `openrouter.ai`, regardless of zero price. |
 
@@ -911,9 +911,12 @@ loads the TOML with placeholder environment values and checks structure and
 generic rules only: free deployments reference defined shared quotas, no free
 OpenCode or NVIDIA hosted trial routes are shipped, and eligible FreeModel and
 Experiential routes remain. The OpenCode cache fixture proves stale entries are
-ignored while Kilo continues to load. Tests do not pin deployment IDs, expiry
-dates or exact route counts; alias resolution and multiple legs use synthetic
-input.
+ignored while Kilo continues to load. A mocked gateway test keeps legacy
+default and compatibility OpenCode free routes out of the model list and
+confirms zero restricted or billed-fallback calls while another eligible free
+route still works; the explicitly paid OpenCode regression remains. Tests do
+not pin deployment IDs, expiry dates or exact route counts; alias resolution
+and multiple legs use synthetic input.
 
 The 2026-12-17 OpenCode and NIM model status is a dated audit record, not an
 automated guarantee; the 2026-12-18 eligibility review removed those free lanes

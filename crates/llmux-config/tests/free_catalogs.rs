@@ -3,7 +3,8 @@
 //! model as an ordinary free leg; the fetcher (llmux-server) is the only
 //! writer of the cache.
 
-use llmux_config::RuntimeConfig;
+use llmux_config::{is_restricted_opencode_free_route, RuntimeConfig};
+use llmux_types::{Billing, ProviderKind};
 
 fn base_config(extra: &str) -> String {
     std::env::set_var("LLMUX_FREE_CATALOG_TEST_KEY", "test-secret");
@@ -26,6 +27,38 @@ shared_quota = "catalog-free"
 {extra}
 "#
     )
+}
+
+#[test]
+fn opencode_free_routes_are_restricted_across_default_and_compat_paths() {
+    let opencode = ProviderKind("opencode".into());
+    let compatible = ProviderKind("openai_compat".into());
+    for path in ["/inference/openai/v1", "/inference/v1"] {
+        let base_url = format!("https://custom.example{path}").parse().unwrap();
+        assert!(is_restricted_opencode_free_route(
+            &opencode,
+            Billing::Free,
+            &base_url
+        ));
+    }
+
+    let hosted = "https://opencode.ai./v1".parse().unwrap();
+    assert!(is_restricted_opencode_free_route(
+        &compatible,
+        Billing::Free,
+        &hosted
+    ));
+    assert!(!is_restricted_opencode_free_route(
+        &opencode,
+        Billing::Billed,
+        &hosted
+    ));
+    let other = "https://example.invalid/v1".parse().unwrap();
+    assert!(!is_restricted_opencode_free_route(
+        &compatible,
+        Billing::Free,
+        &other
+    ));
 }
 
 fn catalog_block(url: &str) -> String {

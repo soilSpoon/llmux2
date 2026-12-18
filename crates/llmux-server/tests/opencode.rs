@@ -210,7 +210,7 @@ async fn start_fixture_internal(mode: Mode, options: FixtureOptions) -> Fixture 
     });
     let upstream = TestServer::start(
         Router::new()
-            .route("/inference/openai/v1/chat/completions", post(capture_chat))
+            .route("/mock/openai/v1/chat/completions", post(capture_chat))
             .with_state(capture.clone()),
     )
     .await
@@ -293,7 +293,7 @@ name = "synthetic-model"
 [[models.deployments]]
 id = "opencode-free"
 {opencode_deployment}
-base_url = "{}/inference/openai/v1"
+base_url = "{}/mock/openai/v1"
 upstream_model = "synthetic-model"
 priority = 0
 billing = "{opencode_billing}"
@@ -352,7 +352,11 @@ async fn post_chat(fixture: &Fixture, body: Value) -> Response {
 }
 
 async fn post_json(fixture: &Fixture, path: &str, body: Value) -> Response {
-    let request = Request::post(format!("{}{path}", fixture.gateway.url()))
+    post_json_to(&fixture.gateway, path, body).await
+}
+
+async fn post_json_to(gateway: &TestServer, path: &str, body: Value) -> Response {
+    let request = Request::post(format!("{}{path}", gateway.url()))
         .header(header::AUTHORIZATION, "Bearer synthetic-client-key")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
@@ -367,6 +371,30 @@ async fn post_json(fixture: &Fixture, path: &str, body: Value) -> Response {
     .unwrap()
     .unwrap()
     .map(Body::new)
+}
+
+async fn get_models(gateway: &TestServer) -> Value {
+    let request = Request::get(format!("{}/v1/models", gateway.url()))
+        .header(header::AUTHORIZATION, "Bearer synthetic-client-key")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = timeout(
+        Duration::from_secs(5),
+        Client::builder(TokioExecutor::new())
+            .build_http()
+            .request(request),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    serde_json::from_slice(
+        &timeout(Duration::from_secs(5), response.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap()
 }
 
 async fn body_string(response: Response) -> String {
@@ -552,6 +580,196 @@ async fn an_opencode_free_gate_refusal_does_not_call_the_billed_fallback() {
     );
     assert_eq!(fixture.capture.requests.lock().unwrap().len(), 1);
     assert_eq!(fixture.billed_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn restricted_static_opencode_free_paths_are_hidden_and_never_sent() {
+    let restricted_calls = Arc::new(AtomicUsize::new(0));
+    let default_calls = restricted_calls.clone();
+    let compat_calls = restricted_calls.clone();
+    let restricted_upstream = TestServer::start(
+        Router::new()
+            .route(
+                "/inference/openai/v1/chat/completions",
+                post(move || {
+                    let calls = default_calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        json_response(StatusCode::FORBIDDEN, json!({"error":"restricted"}))
+                    }
+                }),
+            )
+            .route(
+                "/inference/v1/chat/completions",
+                post(move || {
+                    let calls = compat_calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        json_response(StatusCode::FORBIDDEN, json!({"error":"restricted"}))
+                    }
+                }),
+            ),
+    )
+    .await
+    .unwrap();
+
+    let paid_calls = Arc::new(AtomicUsize::new(0));
+    let paid_seen = paid_calls.clone();
+    let paid_upstream = TestServer::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = paid_seen.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                json_response(
+                    StatusCode::OK,
+                    json!({"id":"paid","choices":[{"message":{"role":"assistant","content":"paid"}}]}),
+                )
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let other_calls = Arc::new(AtomicUsize::new(0));
+    let other_seen = other_calls.clone();
+    let other_upstream = TestServer::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = other_seen.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                json_response(
+                    StatusCode::OK,
+                    json!({"id":"other","choices":[{"message":{"role":"assistant","content":"other"}}]}),
+                )
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("client"), "synthetic-client-key\n").unwrap();
+    fs::write(dir.path().join("paid"), "synthetic-paid-key\n").unwrap();
+    let base = dir.path().display();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{base}/client"]
+
+[[credentials]]
+id = "paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "file:{base}/paid"
+
+[[models]]
+name = "legacy-default"
+[[models.deployments]]
+id = "restricted-default"
+auth = "none"
+provider = "opencode"
+base_url = "{}/inference/openai/v1"
+upstream_model = "legacy-default"
+billing = "free"
+[[models.deployments]]
+id = "paid-default-fallback"
+credential = "paid"
+base_url = "{}/v1"
+upstream_model = "legacy-default"
+billing = "billed"
+fallback = true
+
+[[models]]
+name = "legacy-compat"
+[[models.deployments]]
+id = "restricted-compat"
+auth = "none"
+provider = "opencode"
+base_url = "{}/inference/v1"
+upstream_model = "legacy-compat"
+billing = "free"
+[[models.deployments]]
+id = "paid-compat-fallback"
+credential = "paid"
+base_url = "{}/v1"
+upstream_model = "legacy-compat"
+billing = "billed"
+fallback = true
+
+[[models]]
+name = "eligible-other"
+[[models.deployments]]
+id = "restricted-other"
+auth = "none"
+provider = "opencode"
+base_url = "{}/inference/openai/v1"
+upstream_model = "eligible-other"
+billing = "free"
+priority = 0
+[[models.deployments]]
+id = "other-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{}/v1"
+upstream_model = "eligible-other"
+billing = "free"
+priority = 1
+"#,
+        restricted_upstream.url(),
+        paid_upstream.url(),
+        restricted_upstream.url(),
+        paid_upstream.url(),
+        restricted_upstream.url(),
+        other_upstream.url(),
+    );
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&config).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let models = get_models(&gateway).await;
+    let listed: Vec<_> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect();
+    assert!(!listed.contains(&"legacy-default"));
+    assert!(!listed.contains(&"legacy-compat"));
+    assert!(listed.contains(&"eligible-other"));
+    assert_eq!(
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["id"] == "eligible-other")
+            .unwrap()["billing"],
+        "free"
+    );
+
+    for model in ["legacy-default", "legacy-compat"] {
+        let mut body = payload(false);
+        body["model"] = json!(model);
+        let response = post_json_to(&gateway, "/v1/chat/completions", body).await;
+        let status = response.status();
+        let text = body_string(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{model}: {text}");
+        assert!(text.contains("Invalid model format"), "{model}: {text}");
+    }
+
+    let mut body = payload(false);
+    body["model"] = json!("eligible-other");
+    let response = post_json_to(&gateway, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(body_string(response).await);
+    assert_eq!(restricted_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(paid_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(other_calls.load(Ordering::SeqCst), 1);
 }
 
 async fn fixture_with_resetless_quota_park() -> Fixture {
