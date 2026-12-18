@@ -516,18 +516,23 @@ fn free_probe_upstreams(
 }
 
 /// The canonical models a billed probe may chat with, from the catalog's
-/// `data` array: the selected name when the catalog labels it `billed`.
+/// `data` array: the selected name when the catalog labels it `billed`, or
+/// when a regular leg of it spends money while the label still says `free`
+/// (a prepaid balance pays the meter).
 fn billed_probe_targets<'a>(
     selected: &str,
     listed: &'a [Value],
-    _spendable: &BTreeSet<String>,
+    spendable: &BTreeSet<String>,
 ) -> Vec<&'a str> {
     listed
         .iter()
         .filter_map(|entry| {
             let model = entry["id"].as_str()?;
             let canonical = entry["root"].as_str().is_none_or(|root| root == model);
-            (canonical && model == selected && entry["billing"] == "billed").then_some(model)
+            (canonical
+                && model == selected
+                && (entry["billing"] == "billed" || spendable.contains(model)))
+            .then_some(model)
         })
         .collect()
 }
