@@ -12467,10 +12467,11 @@ async fn a_committed_stream_auth_error_uses_the_live_leg_expiry() {
 }
 
 /// A test source that sends a new bearer on every call while naming one
-/// account, as an OAuth source does across a reload.
+/// account, as an OAuth source does across a reload. Two builds of one
+/// account share the counter, so the second build sends its own bearer.
 struct RotatingAccount {
     identity: AccountIdentity,
-    issued: AtomicUsize,
+    issued: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -12511,13 +12512,14 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
     let plain: http::Uri = "http://127.0.0.1:9/v1".parse().unwrap();
     let slashed: http::Uri = "http://127.0.0.1:9/v1/".parse().unwrap();
     let other_endpoint: http::Uri = "http://127.0.0.1:9/v2".parse().unwrap();
-    let account = |label: &str| RotatingAccount {
+    let account = |label: &str, issued: &Arc<AtomicUsize>| RotatingAccount {
         identity: AccountIdentity::from_coordinates([label.to_owned()]),
-        issued: AtomicUsize::new(0),
+        issued: Arc::clone(issued),
     };
-    let first = account("account-a");
-    let second = account("account-a");
-    let other = account("account-b");
+    let counter = Arc::new(AtomicUsize::new(0));
+    let first = account("account-a", &counter);
+    let second = account("account-a", &counter);
+    let other = account("account-b", &counter);
     let subject = UpstreamAccount {
         credential: "orca-key",
         provider: &provider,
