@@ -4,11 +4,7 @@ use llmux_types::Billing;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::time::{Duration, SystemTime};
-
-/// `2026-12-16T00:00:00Z` — conservative start-of-day cutoff because packet.ai
-/// does not state the exact promo end time or timezone.
-const PACKET_PROMO_END_S: u64 = 1_797_379_200;
+use std::time::SystemTime;
 
 fn fixture() -> Value {
     json!({
@@ -36,7 +32,7 @@ fn fixture() -> Value {
                 {"kind":"model","providerId":"node-freemodel","model":"claude-fable-5","connectionId":"fmc"},
                 {"kind":"model","providerId":"node-cohere","model":"command-a","connectionId":"cohc"},
                 {"kind":"model","providerId":"node-cohere","model":"command-r","connectionId":"cohc"},
-                {"kind":"model","providerId":"node-packet","model":"nvidia/DeepSeek-V4.1-Flash-NVFP4","connectionId":"pkc"},
+                {"kind":"model","providerId":"node-packet","model":"synthetic/time-boxed","connectionId":"pkc"},
                 {"kind":"model","providerId":"node-samba","model":"gpt-oss-120b","connectionId":"sbc"},
                 {"kind":"model","providerId":"node-evil","model":"x/evil-model:free","connectionId":"evc"}
             ]}}
@@ -121,10 +117,6 @@ fn key_gated_free_legs_get_caps_only_with_evidence() {
         (
             "api.cohere.ai",
             "trial 1,000 calls/month, Command A family 20 RPM per docs",
-        ),
-        (
-            "api.packet.ai",
-            "$0 promo until 2026-12-16 per tokenfactory page",
         ),
         (
             "api.sambanova.ai",
@@ -257,20 +249,17 @@ fn free_legs_on_two_credentials_share_one_account_cap() {
 }
 
 #[test]
-fn time_boxed_free_legs_get_expires_at() {
-    let config = import(&[(
-        "api.packet.ai",
-        "$0 promo until 2026-12-16 per tokenfactory page",
-    )]);
+fn time_boxed_free_legs_get_expiry_without_pinning_a_route_or_cutoff() {
+    let config = import(&[("api.packet.ai", "verified time-limited offer")]);
     let deps = by_model(&config);
-    let packet = deps["nvidia/DeepSeek-V4.1-Flash-NVFP4"];
+    let packet = deps["synthetic/time-boxed"];
     assert_eq!(packet.billing, Billing::Free);
-    let end = SystemTime::UNIX_EPOCH + Duration::from_secs(PACKET_PROMO_END_S);
-    assert_eq!(packet.expires_at, Some(end));
-    // A billed leg on the same host keeps working after the promo — no stamp.
+    let end = packet.expires_at.expect("time-limited offer has an expiry");
+    assert!(end <= SystemTime::now(), "historical offer is expired");
+    // A billed leg on the same host keeps working without an expiry.
     let config = import(&[]);
     let deps = by_model(&config);
-    let billed = deps["nvidia/DeepSeek-V4.1-Flash-NVFP4"];
+    let billed = deps["synthetic/time-boxed"];
     assert_eq!(billed.billing, Billing::Billed);
     assert_eq!(billed.expires_at, None);
 }

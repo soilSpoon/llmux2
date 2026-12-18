@@ -1,10 +1,8 @@
-//! Runtime free-model catalog discovery. Each `[[free_catalogs]]` entry
-//! names a provider catalog whose own metadata marks free models; this loop
-//! polls it, keeps only entries whose free signal is explicit (fail closed:
-//! a missing or ambiguous price or flag never registers), persists the
-//! result as the last-known-good cache the config loader reads, and rebuilds
-//! the active routing state when the set changes. A fetch or parse failure
-//! changes nothing: the cache stays and traffic is never disrupted.
+//! Runtime free-model catalog discovery. Each eligible `[[free_catalogs]]`
+//! entry names a provider catalog whose terms permit external free usage;
+//! the loop polls it, persists explicit free signals as a last-known-good
+//! cache, and rebuilds routing when the set changes. Ineligible kinds are
+//! skipped at both poll and cache-overlay boundaries.
 
 use crate::AppState;
 use http_body_util::{BodyExt, Full, Limited};
@@ -19,70 +17,6 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CATALOG_BODY: usize = 1024 * 1024;
-
-/// The zero-price test of one OpenCode Zen catalog entry. Free means chat
-/// typed with an explicit zero input and output price; any cache price the
-/// entry states must be zero too. Missing fields are never free.
-fn zen_entry_free(entry: &Value) -> bool {
-    if entry.get("type").and_then(Value::as_str) != Some("chat") {
-        return false;
-    }
-    let zero = |value: Option<&Value>| value.and_then(Value::as_f64) == Some(0.0);
-    let text = entry.get("cost").and_then(|cost| cost.get("text"));
-    let input = text.and_then(|text| text.get("input"));
-    let output = text.and_then(|text| text.get("output"));
-    fn price_of(side: Option<&Value>) -> Option<&Value> {
-        side.and_then(|side| side.get("price"))
-    }
-    if !zero(price_of(input)) || !zero(price_of(output)) {
-        return false;
-    }
-    // A cache price the entry carries must be zero as well; an absent cache
-    // object or field is the provider omitting a zero value, as its free
-    // lanes today show.
-    if let Some(cache) = input.and_then(|input| input.get("cache")) {
-        // A cache value that is not an object (and not an explicit null)
-        // is malformed metadata: it can never read as absent.
-        if !cache.is_null() && !cache.is_object() {
-            return false;
-        }
-        for field in ["read", "write"] {
-            // A stated price must be a readable zero: a nonzero price is
-            // not free, and a present value that does not parse is
-            // ambiguous metadata, which never registers.
-            if let Some(price) = cache.get(field) {
-                if price.as_f64() != Some(0.0) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-/// One catalog entry to a cached free model, fail closed: nothing without
-/// an explicit free signal and a usable id is ever returned.
-fn zen_models(body: &Value) -> Vec<CachedFreeModel> {
-    entries(body)
-        .filter(|entry| zen_entry_free(entry))
-        .filter_map(|entry| {
-            let id = entry.get("id").and_then(Value::as_str)?;
-            if id.is_empty() {
-                return None;
-            }
-            let max_context = entry
-                .get("limit")
-                .and_then(|limit| limit.get("context"))
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            Some(CachedFreeModel {
-                upstream_id: id.to_owned(),
-                max_context,
-                expires_at: None,
-            })
-        })
-        .collect()
-}
 
 /// The free test of one Kilo catalog entry: an explicit boolean `isFree`
 /// true, and no `expiration_date` at or before now. An expiration that does
@@ -234,8 +168,7 @@ pub(crate) fn parse_catalog(
     // same vector and never diffs as a change.
     let mut models = match kind {
         FreeCatalogKind::OpenCodeZen => {
-            require_data_array(&body)?;
-            zen_models(&body)
+            return Err("opencode_zen catalog discovery is disabled".to_owned())
         }
         FreeCatalogKind::Kilo => {
             require_data_array(&body)?;
@@ -299,6 +232,9 @@ pub(crate) async fn poll_once(
     let mut cache = FreeCatalogCache::read(cache_path);
     let mut changed = false;
     for spec in specs {
+        if spec.kind == FreeCatalogKind::OpenCodeZen {
+            continue;
+        }
         match fetch(spec).await {
             Ok(models) => {
                 let source = format!("{}:{}", spec.kind.as_str(), spec.catalog_url);
@@ -360,7 +296,13 @@ pub(crate) fn spawn(state: Weak<AppState>) {
             let (specs, config_path) = {
                 let active = app.active.load();
                 (
-                    active.config.free_catalogs.to_vec(),
+                    active
+                        .config
+                        .free_catalogs
+                        .iter()
+                        .filter(|spec| spec.kind != FreeCatalogKind::OpenCodeZen)
+                        .cloned()
+                        .collect::<Vec<_>>(),
                     app.config_path.clone(),
                 )
             };
@@ -416,11 +358,11 @@ mod tests {
 
     fn spec(url: &str) -> FreeCatalogSpec {
         FreeCatalogSpec {
-            id: "zen".into(),
-            kind: FreeCatalogKind::OpenCodeZen,
+            id: "kilo".into(),
+            kind: FreeCatalogKind::Kilo,
             catalog_url: url.into(),
-            prefix: "opencode-".into(),
-            provider: llmux_types::ProviderKind("opencode".into()),
+            prefix: "kilo-".into(),
+            provider: llmux_types::ProviderKind("kilo".into()),
             base_url: None,
             credential: None,
             shared_quota: None,
@@ -431,25 +373,24 @@ mod tests {
     }
 
     #[test]
-    fn a_reordered_catalog_parses_to_the_same_vector() {
+    fn a_reordered_kilo_catalog_parses_to_the_same_vector() {
         let now = OffsetDateTime::now_utc();
-        let entry = |id: &str| {
-            serde_json::json!({"id": id, "type": "chat", "cost": {"text": {
-                "input": {"price": 0.0}, "output": {"price": 0.0}}}})
-        };
-        let forward =
-            serde_json::json!({"data": [entry("a-model"), entry("b-model"), entry("c-model")]});
-        let reversed =
-            serde_json::json!({"data": [entry("c-model"), entry("b-model"), entry("a-model")]});
+        let entry = |id: &str| serde_json::json!({"id": id, "isFree": true});
+        let forward = serde_json::json!({"data": [
+            entry("a-model"), entry("b-model"), entry("c-model")
+        ]});
+        let reversed = serde_json::json!({"data": [
+            entry("c-model"), entry("b-model"), entry("a-model")
+        ]});
         let forward = parse_catalog(
-            FreeCatalogKind::OpenCodeZen,
-            serde_json::to_string(&forward).unwrap().as_bytes(),
+            FreeCatalogKind::Kilo,
+            &serde_json::to_vec(&forward).unwrap(),
             now,
         )
         .unwrap();
         let reversed = parse_catalog(
-            FreeCatalogKind::OpenCodeZen,
-            serde_json::to_string(&reversed).unwrap().as_bytes(),
+            FreeCatalogKind::Kilo,
+            &serde_json::to_vec(&reversed).unwrap(),
             now,
         )
         .unwrap();

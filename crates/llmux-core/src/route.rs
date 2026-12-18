@@ -110,9 +110,12 @@ impl Plan<'_> {
         fits_output(dep, self.req.stream, self.req.max_output_tokens)
     }
 
-    fn billing_eligible(&self, billing: Billing) -> bool {
-        (billing.spends_money() && self.billed_allowed)
-            || billing.eligible(self.req.free_only, self.req.owned_subscription)
+    fn billing_eligible(&self, dep: &Deployment) -> bool {
+        !llmux_config::is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
+            && ((dep.billing.spends_money() && self.billed_allowed)
+                || dep
+                    .billing
+                    .eligible(self.req.free_only, self.req.owned_subscription))
     }
 
     /// Cooldown a non-fallback leg's quota error left on its credential or leg.
@@ -199,7 +202,8 @@ impl Executor {
     /// Resolves the requested model: by exact name, else the catch-all
     /// unless the name is excluded by pattern.
     fn resolve_model(&self, req: &GatewayRequest) -> Result<usize, GatewayError> {
-        self.cfg
+        let index = self
+            .cfg
             .model_names
             .get(req.model.as_ref())
             .copied()
@@ -217,7 +221,19 @@ impl Executor {
                 });
                 (!excluded).then_some(catch_all)
             })
-            .ok_or(GatewayError::UnknownModel)
+            .ok_or(GatewayError::UnknownModel)?;
+        if self.cfg.has_only_restricted_opencode_free_routes(index) {
+            return Err(GatewayError::UnknownModel);
+        }
+        Ok(index)
+    }
+
+    fn candidate_allowed_by_opencode_policy(&self, model_idx: usize, idx: DeploymentIdx) -> bool {
+        let dep = &self.cfg.deployments[index(idx)];
+        !llmux_config::is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
+            && !(self.orders[model_idx].has_restricted_free_route
+                && dep.fallback
+                && dep.billing == Billing::Billed)
     }
 
     /// The context limit to report when the request is too long for every
@@ -229,15 +245,18 @@ impl Executor {
         let mut limit = None;
         let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
+            if !self.candidate_allowed_by_opencode_policy(model_idx, idx) {
+                continue;
+            }
             let dep = &self.cfg.deployments[index(idx)];
             let binding = &self.bindings[index(idx)];
             // Legs routing can never use for this request do not define
-            // its context limit: a parked leg, or a billed leg under
-            // free-only (truncating would not make either usable).
+            // its context limit: a parked leg, a billed leg under free-only,
+            // or a restricted route or its blocked billed fallback.
             if binding.closed()
                 || binding.budget_parked_until(SystemTime::now()).is_some()
                 || (middle_out && binding.quota_402_parked(now))
-                || !plan.billing_eligible(dep.billing)
+                || !plan.billing_eligible(dep)
                 || binding.limits.not_provisioned()
                 || binding.adapter.supports(plan.req.format) == Support::No
                 || self
@@ -261,6 +280,9 @@ impl Executor {
     fn record_context_skips(&self, model_idx: usize, plan: &Plan<'_>) {
         let now = Instant::now();
         for idx in self.cfg.deployment_candidates(model_idx) {
+            if !self.candidate_allowed_by_opencode_policy(model_idx, idx) {
+                continue;
+            }
             let binding = &self.bindings[index(idx)];
             let dep = &self.cfg.deployments[index(idx)];
             let support = binding.adapter.supports(plan.req.format);
@@ -300,19 +322,33 @@ impl Executor {
             .get(&model_idx)
             .map(|deployments| &deployments[..])
             .unwrap_or(&[]);
-        let has_upgrades = !upgrade_deployments.is_empty();
+        let has_configured_upgrades = !upgrade_deployments.is_empty();
         let now = SystemTime::now();
-        let boosted = self.cfg.deployment_candidates(model_idx).any(|idx| {
-            let dep = &self.cfg.deployments[index(idx)];
-            dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
-        });
+        let boosted = self
+            .cfg
+            .deployment_candidates(model_idx)
+            .filter(|idx| self.candidate_allowed_by_opencode_policy(model_idx, *idx))
+            .any(|idx| {
+                let dep = &self.cfg.deployments[index(idx)];
+                dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
+            });
         let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
             || plan.billed_allowed
-            || has_upgrades
+            || has_configured_upgrades
             || (plan.req.free_only && order.has_unknown_free)
         {
-            let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
-            legs.extend(upgrade_deployments.iter().copied());
+            let mut legs: Vec<DeploymentIdx> = model
+                .deployments
+                .iter()
+                .copied()
+                .filter(|idx| self.candidate_allowed_by_opencode_policy(model_idx, *idx))
+                .collect();
+            legs.extend(
+                upgrade_deployments
+                    .iter()
+                    .copied()
+                    .filter(|idx| self.candidate_allowed_by_opencode_policy(model_idx, *idx)),
+            );
             let exact: &[DeploymentIdx] = self
                 .cfg
                 .exact_first_matching_deployments
@@ -339,6 +375,11 @@ impl Executor {
                 // ranks behind supply whose free allowance is known.
                 let unknown_free = plan.req.free_only
                     && dep.billing == Billing::Free
+                    && !llmux_config::is_restricted_opencode_free_route(
+                        &dep.provider,
+                        dep.billing,
+                        &dep.base_url,
+                    )
                     && !self.free_allowance_known(idx, now);
                 // An ordinary upgrade pair ranks the four candidate classes
                 // as free exact, free upgrade, billed exact, billed upgrade.
@@ -351,7 +392,7 @@ impl Executor {
                 // Without an upgrade pair the previous ordering is kept
                 // exactly: billed is the free-only `billed_allow`
                 // exception and the exact flag is constant.
-                if has_upgrades {
+                if has_configured_upgrades {
                     if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                         (
                             !exact.contains(&idx),
@@ -402,7 +443,7 @@ impl Executor {
                 .collect();
             (legs, groups)
         } else {
-            (model.deployments.to_vec(), order.groups.to_vec())
+            (order.routable_deployments.to_vec(), order.groups.to_vec())
         };
         (deployments, groups)
     }
@@ -501,9 +542,16 @@ impl Executor {
             state.unavailable = true;
             return Some(Prefiltered("credit_pool_isolated"));
         }
+        if llmux_config::is_restricted_opencode_free_route(
+            &dep.provider,
+            dep.billing,
+            &dep.base_url,
+        ) {
+            return Some(Prefiltered("free_provider_restricted"));
+        }
         // Skipping a leg for billing is not dead evidence: only an
         // upstream's own model-not-found counts.
-        if !plan.billing_eligible(dep.billing) {
+        if !plan.billing_eligible(dep) {
             return Some(Prefiltered("free_only_billed"));
         }
         // An unconfirmed or refused account requirement is not an unknown
@@ -1403,11 +1451,12 @@ impl Executor {
     ) -> impl Iterator<Item = (&'a Deployment, &'a Binding)> + 'a {
         self.cfg
             .deployment_candidates(plan.model_idx)
+            .filter(|idx| self.candidate_allowed_by_opencode_policy(plan.model_idx, *idx))
             .map(index)
             .filter(|idx| !state.incompatible.contains(idx))
             .filter(|idx| {
                 let dep = &self.cfg.deployments[*idx];
-                plan.billing_eligible(dep.billing)
+                plan.billing_eligible(dep)
                     && plan.fits(dep)
                     && self
                         .leg_expiry(dep)

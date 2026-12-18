@@ -360,6 +360,44 @@ async fn fixture_full_billing_cooldown(
     static_auth: [Option<&'static str>; 3],
     cooldown: llmux_config::CooldownConfig,
 ) -> Fixture {
+    fixture_full_billing_cooldown_configured(
+        errors,
+        refresh_fails,
+        max_context,
+        models,
+        shared_quota,
+        second_quota,
+        split_routes,
+        request_log,
+        expiry,
+        boost,
+        billing,
+        static_auth,
+        cooldown,
+        ProviderKind("test".into()),
+        |_, _| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fixture_full_billing_cooldown_configured(
+    errors: Vec<UpstreamError>,
+    refresh_fails: bool,
+    max_context: [Option<u32>; 3],
+    models: &[(&str, &[u32])],
+    shared_quota: llmux_types::QuotaSpec,
+    second_quota: llmux_types::QuotaSpec,
+    split_routes: bool,
+    request_log: Option<std::path::PathBuf>,
+    expiry: [Option<SystemTime>; 3],
+    boost: [Option<(i32, SystemTime)>; 3],
+    billing: [Billing; 3],
+    static_auth: [Option<&'static str>; 3],
+    cooldown: llmux_config::CooldownConfig,
+    provider: ProviderKind,
+    configure: impl FnOnce(&mut RuntimeConfig, &llmux_testkit::TestServer),
+) -> Fixture {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let served_status = status.clone();
     let wire_calls = Arc::new(AtomicUsize::new(0));
@@ -372,7 +410,7 @@ async fn fixture_full_billing_cooldown(
     .await
     .unwrap();
     let adapter = Arc::new(Adapter {
-        kind: ProviderKind("test".into()),
+        kind: provider,
         errors: Mutex::new(errors.into()),
         build_errors: Mutex::new(VecDeque::new()),
         observed: Mutex::new(None),
@@ -448,7 +486,7 @@ async fn fixture_full_billing_cooldown(
             balance_consuming: false,
         })
         .collect();
-    let cfg = RuntimeConfig {
+    let mut cfg = RuntimeConfig {
         free_catalogs: Box::new([]),
         discovered_legs: Box::new([]),
         model_allowed_keys: Default::default(),
@@ -518,6 +556,7 @@ async fn fixture_full_billing_cooldown(
         budget_guards: Box::new([]),
         free_allowance_unknown: Box::new([]),
     };
+    configure(&mut cfg, &server);
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
     let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
@@ -549,6 +588,66 @@ async fn fixture_full_billing_cooldown(
         credential,
         server,
     )
+}
+
+async fn fixture_with_restricted_routes(
+    billing: [Billing; 3],
+    configure: impl FnOnce(&mut RuntimeConfig, &llmux_testkit::TestServer),
+) -> Fixture {
+    fixture_full_billing_cooldown_configured(
+        vec![],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        billing,
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        configure,
+    )
+    .await
+}
+
+async fn fixture_with_restricted_billed_fallback(
+    errors: Vec<UpstreamError>,
+    max_context: [Option<u32>; 3],
+) -> Fixture {
+    fixture_full_billing_cooldown_configured(
+        errors,
+        false,
+        max_context,
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            cfg.deployments[2].fallback = true;
+        },
+    )
+    .await
 }
 
 fn request() -> GatewayRequest {
@@ -937,6 +1036,165 @@ async fn expired_deployments_are_skipped() {
     let response = executor.execute(request()).await.unwrap();
     assert_eq!(response.deployment.as_ref(), "dep1");
     assert_eq!(response.attempts, 1);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+#[tokio::test]
+async fn restricted_primary_does_not_fall_through_to_billed_before_free_fallback() {
+    let (executor, adapter, _, _server) = fixture_with_restricted_routes(
+        [Billing::Free, Billing::Billed, Billing::Free],
+        |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            cfg.deployments[1].fallback = true;
+            cfg.deployments[2].fallback = true;
+        },
+    )
+    .await;
+
+    let response = executor.execute(request()).await.unwrap();
+
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())],
+        "the restricted primary and billed fallback must not be sent"
+    );
+}
+
+#[tokio::test]
+async fn restricted_routes_do_not_consume_equal_priority_affinity_slots() {
+    let (executor, adapter, _, _server) =
+        fixture_with_restricted_routes([Billing::Free; 3], |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            for deployment in cfg.deployments.iter_mut() {
+                deployment.priority = 0;
+            }
+        })
+        .await;
+
+    for _ in 0..6 {
+        let response = executor
+            .execute(GatewayRequest {
+                client_key: None,
+                ..request()
+            })
+            .await
+            .unwrap();
+        assert_ne!(response.deployment.as_ref(), "dep0");
+    }
+
+    let calls = adapter.calls.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(
+        calls.iter().filter(|(id, _)| id.as_ref() == "dep0").count(),
+        0
+    );
+    assert_eq!(
+        calls.iter().filter(|(id, _)| id.as_ref() == "dep1").count(),
+        3
+    );
+    assert_eq!(
+        calls.iter().filter(|(id, _)| id.as_ref() == "dep2").count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn restricted_upgrade_does_not_put_a_higher_priority_billed_route_first() {
+    let (executor, adapter, _, _server) = fixture_full_billing_cooldown_configured(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Free],
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            cfg.deployments[1].priority = 0;
+            cfg.deployments[2].priority = 10;
+            cfg.model_upgrade_deployments
+                .insert(0, vec![DeploymentIdx(0)].into_boxed_slice());
+        },
+    )
+    .await;
+
+    let response = executor.execute(request()).await.unwrap();
+
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())],
+        "the restricted upgrade must not make the billed direct route win"
+    );
+}
+
+#[tokio::test]
+async fn restricted_billed_fallback_does_not_widen_middle_out_context_limit() {
+    let (executor, adapter, _, _server) =
+        fixture_with_restricted_billed_fallback(Vec::new(), [Some(800), Some(1_000), Some(5_000)])
+            .await;
+    let result = executor
+        .execute(GatewayRequest {
+            context_overflow: Some(ContextOverflow::MiddleOut),
+            ..sized_request(2_000, None)
+        })
+        .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("expected a context-length rejection for the eligible free route"),
+    };
+
+    assert!(
+        matches!(
+            &error,
+            GatewayError::ContextLengthExceeded {
+                limit: 1_000,
+                middle_out: true,
+                ..
+            }
+        ),
+        "the blocked billed fallback must not widen the eligible free route's limit: {error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restricted_billed_fallback_does_not_supply_a_zero_retry_hint() {
+    let (executor, adapter, _, _server) = fixture_with_restricted_billed_fallback(
+        vec![UpstreamError::RateLimited {
+            retry_after: Some(Duration::from_secs(3)),
+        }],
+        [None; 3],
+    )
+    .await;
+    let result = executor.execute(request()).await;
+
+    let retry_after = match result {
+        Err(GatewayError::AllCandidatesExhausted {
+            attempts: 1,
+            retry_after: Some(retry_after),
+        }) => retry_after,
+        _ => panic!("expected exhaustion with the eligible free route's cooldown"),
+    };
+    assert!(retry_after > Duration::from_secs(2), "{retry_after:?}");
     assert_eq!(
         *adapter.calls.lock().unwrap(),
         vec![("dep1".into(), "0".into())]

@@ -137,22 +137,23 @@ fn config(kind: &str, catalog_url: &str) -> String {
         r#"[server]
 client_keys = ["env:LLMUX_FREE_CATALOG_CLIENT"]
 [[shared_quotas]]
-name = "opencode-free"
+name = "catalog-free"
 rpm = 5
 [[models]]
 name = "anchor"
 [[models.deployments]]
 id = "anchor"
 auth = "none"
-provider = "opencode"
+provider = "openai_compat"
+base_url = "https://example.invalid/v1"
 upstream_model = "anchor"
 billing = "free"
-shared_quota = "opencode-free"
+shared_quota = "catalog-free"
 [[free_catalogs]]
 id = "zen"
 kind = "{kind}"
 catalog_url = "{catalog_url}"
-shared_quota = "opencode-free"
+shared_quota = "catalog-free"
 poll_interval_secs = 1
 "#
     )
@@ -172,7 +173,7 @@ fn orca_config(catalog_url: &str, gateway: Option<&str>) -> String {
         r#"[server]
 client_keys = ["env:LLMUX_FREE_CATALOG_CLIENT"]
 [[shared_quotas]]
-name = "opencode-free"
+name = "catalog-free"
 rpm = 5
 [[credentials]]
 id = "orca-key"
@@ -184,16 +185,17 @@ name = "anchor"
 [[models.deployments]]
 id = "anchor"
 auth = "none"
-provider = "opencode"
+provider = "openai_compat"
+base_url = "https://example.invalid/v1"
 upstream_model = "anchor"
 billing = "free"
-shared_quota = "opencode-free"
+shared_quota = "catalog-free"
 [[free_catalogs]]
 id = "orca"
 kind = "orcarouter_free"
 catalog_url = "{catalog_url}"
 {base_url}credential = "orca-key"
-shared_quota = "opencode-free"
+shared_quota = "catalog-free"
 poll_interval_secs = 1
 "#
     )
@@ -210,63 +212,53 @@ async fn start_app(config_text: &str, dir: &std::path::Path) -> TestServer {
 }
 
 #[tokio::test]
-async fn zero_priced_chat_models_are_discovered_and_everything_else_is_not() {
+async fn restricted_opencode_catalog_models_are_not_discovered() {
     env();
     let catalog = catalog_server(zen_catalog(vec![
-        zen_entry("big-pickle", "chat", Some(0.0), Some(0.0)),
-        zen_entry("priced-one", "chat", Some(0.5), Some(0.5)),
-        zen_entry("costless", "chat", None, None),
-        zen_entry("jev-1.13-free", "decision", Some(0.0), Some(0.0)),
+        zen_entry("synthetic-chat", "chat", Some(0.0), Some(0.0)),
+        zen_entry("synthetic-priced", "chat", Some(0.5), Some(0.5)),
+        zen_entry("synthetic-costless", "chat", None, None),
+        zen_entry("synthetic-decision", "decision", Some(0.0), Some(0.0)),
     ]))
     .await;
     let dir = tempfile::tempdir().unwrap();
     let server = start_app(&config("opencode_zen", &catalog.url), dir.path()).await;
     let http = client();
-    let names = until_models(&http, &server.url(), |names| {
-        names.iter().any(|name| name == "opencode-big-pickle")
-    })
-    .await;
-    assert!(
-        names.iter().any(|name| name == "opencode-big-pickle"),
-        "discovered free chat model missing: {names:?}"
-    );
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let names = model_names(&http, &server.url()).await;
     for rejected in [
-        "opencode-priced-one",
-        "opencode-costless",
-        "opencode-jev-1-13-free",
+        "opencode-synthetic-chat",
+        "opencode-synthetic-priced",
+        "opencode-synthetic-costless",
+        "opencode-synthetic-decision",
     ] {
-        assert!(
-            !names.iter().any(|name| name == rejected),
-            "{rejected} must never be registered: {names:?}"
-        );
+        assert!(!names.iter().any(|name| name == rejected), "{names:?}");
     }
+    assert!(names.iter().any(|name| name == "anchor"));
 }
 
 #[tokio::test]
 async fn a_model_the_catalog_drops_disappears_without_a_config_change() {
     env();
-    let catalog = catalog_server(zen_catalog(vec![zen_entry(
-        "big-pickle",
-        "chat",
-        Some(0.0),
-        Some(0.0),
-    )]))
+    let catalog = catalog_server(json!({"data": [
+        kilo_entry("synthetic-chat", json!(true), Value::Null)
+    ]}))
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let server = start_app(&config("opencode_zen", &catalog.url), dir.path()).await;
+    let server = start_app(&config("kilo", &catalog.url), dir.path()).await;
     let http = client();
     let names = until_models(&http, &server.url(), |names| {
-        names.iter().any(|name| name == "opencode-big-pickle")
+        names.iter().any(|name| name == "kilo-synthetic-chat")
     })
     .await;
-    assert!(names.iter().any(|name| name == "opencode-big-pickle"));
-    catalog.set(zen_catalog(vec![]));
+    assert!(names.iter().any(|name| name == "kilo-synthetic-chat"));
+    catalog.set(json!({"data": []}));
     let names = until_models(&http, &server.url(), |names| {
-        !names.iter().any(|name| name == "opencode-big-pickle")
+        !names.iter().any(|name| name == "kilo-synthetic-chat")
     })
     .await;
     assert!(
-        !names.iter().any(|name| name == "opencode-big-pickle"),
+        !names.iter().any(|name| name == "kilo-synthetic-chat"),
         "dropped model still registered: {names:?}"
     );
     assert!(
@@ -278,52 +270,53 @@ async fn a_model_the_catalog_drops_disappears_without_a_config_change() {
 #[tokio::test]
 async fn a_dead_catalog_keeps_the_last_known_good_set() {
     env();
-    let catalog = catalog_server(zen_catalog(vec![zen_entry(
-        "big-pickle",
-        "chat",
-        Some(0.0),
-        Some(0.0),
-    )]))
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let server = start_app(&config("opencode_zen", &catalog.url), dir.path()).await;
-    let http = client();
-    let names = until_models(&http, &server.url(), |names| {
-        names.iter().any(|name| name == "opencode-big-pickle")
-    })
-    .await;
-    assert!(names.iter().any(|name| name == "opencode-big-pickle"));
-    // The catalog now serves garbage: nothing may change.
-    catalog.set(json!(null));
-    let before = model_names(&http, &server.url()).await;
-    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-    let after = model_names(&http, &server.url()).await;
-    assert_eq!(before, after, "a failed fetch must never change routing");
-    assert!(after.iter().any(|name| name == "opencode-big-pickle"));
-}
-
-#[tokio::test]
-async fn kilo_free_flags_are_discovered_and_expiry_is_honored() {
-    env();
     let catalog = catalog_server(json!({"data": [
-        kilo_entry("z-ai/glm-5.3:free", json!(true), json!(null)),
-        kilo_entry("old-one:free", json!(true), json!("2000-01-01")),
-        kilo_entry("metered", json!(false), json!(null)),
-        kilo_entry("unmarked", json!(null), json!(null)),
+        kilo_entry("synthetic-chat", json!(true), Value::Null)
     ]}))
     .await;
     let dir = tempfile::tempdir().unwrap();
     let server = start_app(&config("kilo", &catalog.url), dir.path()).await;
     let http = client();
     let names = until_models(&http, &server.url(), |names| {
-        names.iter().any(|name| name == "kilo-z-ai-glm-5.3-free")
+        names.iter().any(|name| name == "kilo-synthetic-chat")
+    })
+    .await;
+    assert!(names.iter().any(|name| name == "kilo-synthetic-chat"));
+    // The catalog now serves garbage: nothing may change.
+    catalog.set(json!(null));
+    let before = model_names(&http, &server.url()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let after = model_names(&http, &server.url()).await;
+    assert_eq!(before, after, "a failed fetch must never change routing");
+    assert!(after.iter().any(|name| name == "kilo-synthetic-chat"));
+}
+
+#[tokio::test]
+async fn kilo_free_flags_are_discovered_and_expiry_is_honored() {
+    env();
+    let catalog = catalog_server(json!({"data": [
+        kilo_entry("eligible-synthetic", json!(true), Value::Null),
+        kilo_entry("expired-synthetic", json!(true), json!("2000-01-01")),
+        kilo_entry("metered-synthetic", json!(false), Value::Null),
+        kilo_entry("unmarked-synthetic", Value::Null, Value::Null),
+    ]}))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_app(&config("kilo", &catalog.url), dir.path()).await;
+    let http = client();
+    let names = until_models(&http, &server.url(), |names| {
+        names.iter().any(|name| name == "kilo-eligible-synthetic")
     })
     .await;
     assert!(
-        names.iter().any(|name| name == "kilo-z-ai-glm-5.3-free"),
+        names.iter().any(|name| name == "kilo-eligible-synthetic"),
         "isFree lane missing: {names:?}"
     );
-    for rejected in ["kilo-old-one-free", "kilo-metered", "kilo-unmarked"] {
+    for rejected in [
+        "kilo-expired-synthetic",
+        "kilo-metered-synthetic",
+        "kilo-unmarked-synthetic",
+    ] {
         assert!(
             !names.iter().any(|name| name == rejected),
             "{rejected} must never be registered: {names:?}"
@@ -341,9 +334,9 @@ async fn a_restart_serves_the_cache_before_the_first_fetch() {
         serde_json::to_vec(&json!({
             "catalogs": {
                 "zen": {
-                    "fetched_at": "2026-12-16T00:00:00Z",
+                    "fetched_at": "2000-01-01T00:00:00Z",
                     "models": [
-                        {"upstream_id": "big-pickle", "max_context": 200000, "expires_at": null}
+                        {"upstream_id": "synthetic-cache", "max_context": 200000, "expires_at": null}
                     ]
                 }
             }
@@ -351,15 +344,11 @@ async fn a_restart_serves_the_cache_before_the_first_fetch() {
         .unwrap(),
     )
     .unwrap();
-    let server = start_app(
-        &config("opencode_zen", "http://127.0.0.1:9/models"),
-        dir.path(),
-    )
-    .await;
+    let server = start_app(&config("kilo", "http://127.0.0.1:9/models"), dir.path()).await;
     let http = client();
     let names = model_names(&http, &server.url()).await;
     assert!(
-        names.iter().any(|name| name == "opencode-big-pickle"),
+        names.iter().any(|name| name == "kilo-synthetic-cache"),
         "cached lane must serve from the first build: {names:?}"
     );
 }
@@ -368,89 +357,31 @@ async fn a_restart_serves_the_cache_before_the_first_fetch() {
 async fn a_repointed_catalog_serving_the_same_models_keeps_them() {
     env();
     let dir = tempfile::tempdir().unwrap();
-    let body = zen_catalog(vec![zen_entry("big-pickle", "chat", Some(0.0), Some(0.0))]);
+    let body = json!({"data": [kilo_entry("synthetic-chat", json!(true), Value::Null)]});
     let catalog_a = catalog_server(body.clone()).await;
-    let app_a = start_app(&config("opencode_zen", &catalog_a.url), dir.path()).await;
+    let app_a = start_app(&config("kilo", &catalog_a.url), dir.path()).await;
     let http = client();
     let names = until_models(&http, &app_a.url(), |names| {
-        names.iter().any(|name| name == "opencode-big-pickle")
+        names.iter().any(|name| name == "kilo-synthetic-chat")
     })
     .await;
     assert!(
-        names.iter().any(|name| name == "opencode-big-pickle"),
+        names.iter().any(|name| name == "kilo-synthetic-chat"),
         "first source must discover: {names:?}"
     );
     drop(app_a);
 
     // The operator repoints the id at a mirror serving the identical set.
     let catalog_b = catalog_server(body).await;
-    let app_b = start_app(&config("opencode_zen", &catalog_b.url), dir.path()).await;
+    let app_b = start_app(&config("kilo", &catalog_b.url), dir.path()).await;
     let names = until_models(&http, &app_b.url(), |names| {
-        names.iter().any(|name| name == "opencode-big-pickle")
+        names.iter().any(|name| name == "kilo-synthetic-chat")
     })
     .await;
     assert!(
-        names.iter().any(|name| name == "opencode-big-pickle"),
+        names.iter().any(|name| name == "kilo-synthetic-chat"),
         "a repoint serving the same models must follow its new source: {names:?}"
     );
-}
-
-#[tokio::test]
-async fn malformed_or_nonfree_cache_prices_never_register() {
-    env();
-    let dir = tempfile::tempdir().unwrap();
-    let mut malformed = zen_entry("malformed-cache", "chat", Some(0.0), Some(0.0));
-    malformed["cost"]["text"]["input"]["cache"]["read"] = json!("1");
-    let mut nonzero = zen_entry("nonzero-cache", "chat", Some(0.0), Some(0.0));
-    nonzero["cost"]["text"]["input"]["cache"]["read"] = json!(0.5);
-    let mut valid = zen_entry("valid-free", "chat", Some(0.0), Some(0.0));
-    valid["cost"]["text"]["input"]["cache"]["read"] = json!(0.0);
-    let catalog = catalog_server(zen_catalog(vec![malformed, nonzero, valid])).await;
-    let server = start_app(&config("opencode_zen", &catalog.url), dir.path()).await;
-    let http = client();
-    let names = until_models(&http, &server.url(), |names| {
-        names.iter().any(|name| name == "opencode-valid-free")
-    })
-    .await;
-    assert!(
-        names.iter().any(|name| name == "opencode-valid-free"),
-        "explicit zero cache price must register: {names:?}"
-    );
-    for rejected in ["opencode-malformed-cache", "opencode-nonzero-cache"] {
-        assert!(
-            !names.iter().any(|name| name == rejected),
-            "{rejected} must never enter free routing: {names:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_nonobject_cache_price_block_never_registers() {
-    env();
-    let dir = tempfile::tempdir().unwrap();
-    let mut scalar = zen_entry("scalar-cache", "chat", Some(0.0), Some(0.0));
-    scalar["cost"]["text"]["input"]["cache"] = json!("1");
-    let mut array = zen_entry("array-cache", "chat", Some(0.0), Some(0.0));
-    array["cost"]["text"]["input"]["cache"] = json!([]);
-    let mut nulled = zen_entry("null-cache", "chat", Some(0.0), Some(0.0));
-    nulled["cost"]["text"]["input"]["cache"] = json!(null);
-    let catalog = catalog_server(zen_catalog(vec![scalar, array, nulled])).await;
-    let server = start_app(&config("opencode_zen", &catalog.url), dir.path()).await;
-    let http = client();
-    let names = until_models(&http, &server.url(), |names| {
-        names.iter().any(|name| name == "opencode-null-cache")
-    })
-    .await;
-    assert!(
-        names.iter().any(|name| name == "opencode-null-cache"),
-        "an explicit null cache is the provider stating no cache pricing: {names:?}"
-    );
-    for rejected in ["opencode-scalar-cache", "opencode-array-cache"] {
-        assert!(
-            !names.iter().any(|name| name == rejected),
-            "{rejected} must fail closed: {names:?}"
-        );
-    }
 }
 
 /// The live `GET https://api.orcarouter.ai/api/free-package/public` answer
