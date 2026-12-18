@@ -225,7 +225,10 @@ a row whose write never committed SHALL NOT be treated as manually removed.
 A poll or reload release decision and its compare-and-clear SHALL apply to the
 same automatic-park outcome version: a threshold crossing registered or
 published after that decision is newer input and SHALL NOT be cleared as part
-of the older manual recovery.
+of the older manual recovery. While a row that can carry the automatic park is
+present, a poll or reload SHALL treat it as newer authority rather than clear
+the shared in-memory park; only the absence of a previously committed row is
+the manual recovery.
 
 #### Scenario: Rebuild preserves a free leg's failure streak
 
@@ -272,6 +275,14 @@ flight then reaches the automatic-park threshold before that release clears
 memory
 THEN the newer threshold park survives and the release clears only the older
 park version it decided on.
+
+#### Scenario: A retired generation's poll cannot unpark the replacement
+
+WHEN a reload has published a replacement executor, a threshold-crossing 5xx
+on that replacement has committed its automatic-park row, and a poll captured
+on the retired executor then applies the same file
+THEN the retired executor may apply the row to its own file park slot but
+SHALL NOT clear the shared automatic park used by the serving replacement.
 
 #### Scenario: An unwritten threshold failure still carries across a rebuild
 

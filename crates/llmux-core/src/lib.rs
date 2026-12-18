@@ -589,6 +589,18 @@ fn server_5xx_file_can_release(path: &std::path::Path, id: &str) -> bool {
     !server_5xx_write_pending(path, id) && server_5xx_write_committed(path, id)
 }
 
+/// Whether a leg row can carry the automatic 5xx park. The writer leaves
+/// that row reasonless for rollback compatibility; a legacy auth row can
+/// also have absorbed the automatic park through the file merge rule.
+fn row_covers_server_5xx_park(row: Option<&llmux_types::LegRow>) -> bool {
+    row.is_some_and(|row| {
+        row.state == LegState::Parked
+            && row
+                .park_reason()
+                .is_none_or(|reason| reason == ParkReason::Auth)
+    })
+}
+
 #[cfg(test)]
 type Server5xxReleaseTestGate = (
     std::path::PathBuf,
@@ -2102,22 +2114,16 @@ impl Executor {
                     (self.leg_state_path.as_deref(), confirmed_file.as_ref())
                 {
                     let row = file.leg(dep.id.as_ref());
-                    let row_is_auth_park = row.is_some_and(|row| {
-                        row.state == LegState::Parked && row.park_reason() == Some(ParkReason::Auth)
-                    });
-                    let row_is_parked = row.is_some_and(|row| {
-                        row.state == LegState::Parked && row.park_reason() != Some(ParkReason::Auth)
-                    });
+                    let row_covers_server_5xx = row_covers_server_5xx_park(row);
                     // The shared slot is the handoff for outcomes not yet
-                    // represented in the file. Once the row is file-backed,
-                    // the file slot owns the park; once a committed row is
-                    // gone, its removal owns the recovery. Keep the shared
-                    // Arc either way so a later outcome on the retired
-                    // executor still parks this generation.
+                    // represented in the file. A row that can carry the
+                    // automatic park is newer authority and is never cleared
+                    // here; once a committed row is gone, its removal owns
+                    // the recovery. Keep the shared Arc either way so a later
+                    // outcome on the retired executor still parks this
+                    // generation.
                     release_file_backed_server_5xx_park(path, dep.id.as_ref(), binding, || {
-                        !row_is_parked
-                            && !row_is_auth_park
-                            && server_5xx_file_can_release(path, dep.id.as_ref())
+                        !row_covers_server_5xx && server_5xx_file_can_release(path, dep.id.as_ref())
                     });
                 }
             }
@@ -2708,13 +2714,18 @@ impl Executor {
                 Self::set_file_park(binding, until);
                 changed += 1;
             }
-            // The automatic 5xx slot is only the handoff until its row is
-            // file-backed. Once the row is present, the file slot owns the
-            // park; once a committed row is removed, the same absence owns
-            // the recovery. A write still queued in this process is neither.
+            // The automatic 5xx slot is the handoff until every generation
+            // sharing it has had a chance to apply the file-backed row. A
+            // reasonless row is that automatic park; a legacy auth row can
+            // also have merged it. While either is present this poll must not
+            // clear the shared outcome: this executor may be retired, and its
+            // own file slot does not park the serving replacement. Once a
+            // committed row is removed, the same absence owns the recovery.
+            // A write still queued in this process is neither.
+            let automatic_5xx_row = row_covers_server_5xx_park(row);
             if let Some(path) = self.leg_state_path.as_deref() {
                 if release_file_backed_server_5xx_park(path, id, binding, || {
-                    !(parked && legacy_auth_row) && server_5xx_file_can_release(path, id)
+                    !automatic_5xx_row && server_5xx_file_can_release(path, id)
                 }) {
                     changed += 1;
                 }
