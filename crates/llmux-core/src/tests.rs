@@ -10120,6 +10120,31 @@ async fn a_late_threshold_5xx_parks_the_rebuilt_leg() {
 }
 
 #[tokio::test]
+async fn a_5xx_park_merged_into_a_legacy_auth_row_still_cools_the_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    let mut legacy_auth =
+        llmux_types::LegRow::parked("dep0", ParkReason::Auth, None, SystemTime::now());
+    legacy_auth.credential = Some("old-key".into());
+    llmux_types::LegStateFile::extend_park(&path, legacy_auth).unwrap();
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").unwrap();
+    assert_eq!(row.park_reason(), Some(ParkReason::Auth));
+    assert_eq!(row.credential.as_deref(), Some("old-key"));
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "an auth row for another credential must not swallow the automatic 5xx cooldown"
+    );
+}
+
+#[tokio::test]
 async fn an_unwritten_threshold_5xx_park_survives_a_rebuild() {
     use std::os::unix::io::AsRawFd;
 

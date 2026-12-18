@@ -2044,7 +2044,11 @@ impl Executor {
                 if let (Some(path), Some(file)) =
                     (self.leg_state_path.as_deref(), confirmed_file.as_ref())
                 {
-                    let row_is_parked = file.leg(dep.id.as_ref()).is_some_and(|row| {
+                    let row = file.leg(dep.id.as_ref());
+                    let row_is_auth_park = row.is_some_and(|row| {
+                        row.state == LegState::Parked && row.park_reason() == Some(ParkReason::Auth)
+                    });
+                    let row_is_parked = row.is_some_and(|row| {
                         row.state == LegState::Parked && row.park_reason() != Some(ParkReason::Auth)
                     });
                     // The shared slot is the handoff for outcomes not yet
@@ -2053,7 +2057,10 @@ impl Executor {
                     // gone, its removal owns the recovery. Keep the shared
                     // Arc either way so a later outcome on the retired
                     // executor still parks this generation.
-                    if !row_is_parked && server_5xx_file_can_release(path, dep.id.as_ref()) {
+                    if !row_is_parked
+                        && !row_is_auth_park
+                        && server_5xx_file_can_release(path, dep.id.as_ref())
+                    {
                         release_file_backed_server_5xx_park(binding);
                     }
                 }
@@ -2627,7 +2634,8 @@ impl Executor {
             // park; once a committed row is removed, the same absence owns
             // the recovery. A write still queued in this process is neither.
             if let Some(path) = self.leg_state_path.as_deref() {
-                if server_5xx_file_can_release(path, id)
+                if !(parked && legacy_auth_row)
+                    && server_5xx_file_can_release(path, id)
                     && release_file_backed_server_5xx_park(binding)
                 {
                     changed += 1;
