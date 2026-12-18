@@ -578,21 +578,35 @@ impl DeploymentLimits {
         )
     }
 
-    /// Carries the fixed-window usage of the limit set this one replaces. The
+    /// Carries the fixed-window usage of the limit set this one replaces. Each
     /// window is identified by its shape — unit, span, anchor, ceiling and
-    /// park level — and by the window index at `now`: an unchanged window keeps
+    /// park level — not by the position it holds: an unchanged window keeps
     /// what it spent, while a changed cap or anchor, and a boundary the clock
     /// has crossed, start a fresh window. Only the windows built from this
     /// leg's own quota carry; a borrowed window is one scope for several legs.
     pub(super) fn adopt_fixed_usage(&self, previous: &DeploymentLimits, now: Instant) {
         // The windows are built in one fixed order from the quota spec: the
-        // sliding ones, then the fixed ones. The k-th own window therefore
-        // stands where it stood before, and a changed spec shows up as a
-        // shape mismatch — never as a neighbour's usage.
+        // sliding ones, then the fixed ones. A minute cap added or dropped
+        // therefore moves the fixed daily window along that order while the
+        // provider still counts the same day, so each window is paired with
+        // the previous window of its own bucket — same kind, unit, span and
+        // anchor — never with the window that holds its old position, which
+        // would compare a sliding window with a fixed one and refill a spent
+        // daily allowance.
         let own = self.local.min(self.windows.len());
         let previously = previous.local.min(previous.windows.len());
-        for index in 0..own.min(previously) {
-            self.windows[index].adopt_fixed_usage(&previous.windows[index], now);
+        // Each previous window feeds at most one new window: pairing without
+        // that bookkeeping would let a second window of one bucket draw the
+        // same spend again and count one day's usage twice.
+        let mut paired = vec![false; previously];
+        for window in &self.windows[..own] {
+            let found = (0..previously).find(|&index| {
+                !paired[index] && window.same_fixed_bucket(&previous.windows[index])
+            });
+            if let Some(index) = found {
+                paired[index] = true;
+                window.adopt_fixed_usage(&previous.windows[index], now);
+            }
         }
     }
 
@@ -1434,6 +1448,25 @@ impl Window {
                 WindowGuard::Fixed(used)
             }
         }
+    }
+
+    /// Whether this window and `other` count one anchored bucket: both are
+    /// fixed windows over the same unit, at the same span and phase. Two
+    /// windows of one bucket can still state different ceilings or park
+    /// levels, so the bucket only says which counter a window replaced; the
+    /// shape decides whether the spend may carry.
+    fn same_fixed_bucket(&self, other: &Self) -> bool {
+        let (
+            WindowKind::Fixed { anchor, .. },
+            WindowKind::Fixed {
+                anchor: other_anchor,
+                ..
+            },
+        ) = (&self.kind, &other.kind)
+        else {
+            return false;
+        };
+        self.unit == other.unit && self.span == other.span && *anchor == *other_anchor
     }
 
     /// Whether this window and `other` describe one and the same counter:

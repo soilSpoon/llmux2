@@ -15,7 +15,7 @@ pub enum Support {
     No,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum AuthMaterial {
     Bearer(Arc<str>),
     Header {

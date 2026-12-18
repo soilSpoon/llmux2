@@ -1142,6 +1142,35 @@ fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -
             .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
 }
 
+/// The material a binding sends upstream, when it can name one now: a
+/// credential that cannot produce its material is not provably the account it
+/// was, so it never stands in for another.
+fn auth_material(binding: &Binding) -> Option<AuthMaterial> {
+    binding
+        .auth
+        .as_ref()
+        .and_then(|source| source.current().ok())
+}
+
+/// Whether a rebuilt leg still stands for the same upstream account as the leg
+/// it replaces: the same credential name, the same credential material, the
+/// same provider and the same base URL. A discovered leg's id comes from the
+/// catalog prefix and alias and never changes with the account behind it, so
+/// carrying usage on the id alone would hand a new account the spend of the
+/// old one. The leg id itself is compared by the caller, which owns the
+/// discovered-leg scope.
+fn same_upstream_account(
+    dep: &Deployment,
+    binding: &Binding,
+    previous_dep: &Deployment,
+    previous_binding: &Binding,
+) -> bool {
+    dep.credential == previous_dep.credential
+        && dep.provider == previous_dep.provider
+        && dep.base_url == previous_dep.base_url
+        && auth_material(binding) == auth_material(previous_binding)
+}
+
 impl Executor {
     pub fn validate(
         cfg: &RuntimeConfig,
@@ -1772,6 +1801,13 @@ impl Executor {
     /// every rebuild. Only legs the new config marks as catalog-discovered
     /// carry, so a written leg keeps today's behaviour; the windows themselves
     /// decide whether the cap, anchor and window index still match.
+    ///
+    /// A discovered leg's id is built from the catalog prefix and alias, so it
+    /// survives an account swap: an operator who points the same catalog at
+    /// another credential reloads onto the same leg id, and the previous
+    /// account's spend belongs to it. The carry therefore also requires the
+    /// same upstream account — credential name, credential material, provider
+    /// and base URL — and a leg that names a different one starts fresh.
     pub fn adopt_window_usage(&self, previous: &Executor) {
         let now = Instant::now();
         for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
@@ -1789,6 +1825,10 @@ impl Executor {
             let Some(previous_binding) = previous.bindings.get(index) else {
                 continue;
             };
+            let previous_dep = &previous.cfg.deployments[index];
+            if !same_upstream_account(dep, binding, previous_dep, previous_binding) {
+                continue;
+            }
             binding
                 .limits
                 .adopt_fixed_usage(&previous_binding.limits, now);
