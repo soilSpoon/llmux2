@@ -229,10 +229,12 @@ the older recovery. Once the row has committed, the file is the authority:
 a reasonless row is the automatic park itself, so the shared in-memory park
 SHALL converge to the row's end — an operator shortening it is a partial
 recovery — rather than being cleared while the row is present, which would
-release a serving replacement before it applies the file. A legacy auth row
-can carry a merged automatic park, but its end is the later of two causes,
-so the shared park is kept rather than converged. Only the absence of a
-previously committed row, or a row of another cause, is the full manual
+release a serving replacement before it applies the file. Any other parked
+row — a legacy auth row or a longer manual park — can carry the automatic
+outcome merged under its own reason and later end, since the file merge
+rule keeps the longer park's reason; the shared park SHALL be kept rather
+than converged or cleared while such a row is present. Only the absence of
+a previously committed row, or a row no longer parked, is the full manual
 recovery.
 
 The automatic-5xx channel is handed off through one runtime leg state file:
@@ -306,6 +308,14 @@ file
 THEN the shared automatic park converges to the row's new end, so the leg
 recovers at the shortened end even though the original end has not passed.
 
+
+#### Scenario: A merged manual row cannot unpark the replacement
+
+WHEN an automatic park's outcome has merged on disk into a longer manual
+park row of another reason, and a poll captured on a retired executor then
+applies that file
+THEN the retired executor may apply the row to its own file park slot but
+SHALL NOT clear the shared automatic park used by the serving replacement.
 
 #### Scenario: A reload pointing at a new state file starts fresh
 

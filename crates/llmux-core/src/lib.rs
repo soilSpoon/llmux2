@@ -609,9 +609,9 @@ static SERVER_5XX_RELEASE_TEST_GATE: std::sync::Mutex<Vec<Server5xxReleaseTestGa
 /// reasonless row is that automatic park itself, so the shared slot
 /// converges to the row's end: an operator shortening it is a partial
 /// recovery, and a generation still serving shares the same end. The row's
-/// absence, or a row of another cause, is the full recovery. A legacy auth
-/// row can carry a merged automatic park, but its end is the later of two
-/// causes, so the slot cannot converge to it and is simply kept. A row
+/// absence is the full recovery. Any other parked row — a legacy auth row
+/// or a longer manual park — can carry the automatic outcome merged under
+/// its own reason, so the slot cannot converge to it and is simply kept. A row
 /// still waiting in the writer, or one that never committed, is newer than
 /// this snapshot and decides nothing.
 fn reconcile_file_backed_server_5xx_park(
@@ -648,14 +648,18 @@ fn reconcile_file_backed_server_5xx_park(
         return false;
     }
     let target = match row {
-        Some(row)
-            if row.state == LegState::Parked && row.park_reason() == Some(ParkReason::Auth) =>
-        {
-            return false;
-        }
+        // A reasonless row is the automatic park itself: converge to its end.
         Some(row) if row.state == LegState::Parked && row.park_reason().is_none() => {
             epoch_nanos(park_until(row.parked_until))
         }
+        // Any other parked row can carry the automatic outcome merged under
+        // its own reason and longer end — the file merge rule keeps the
+        // longer park's reason, so the reasonless outcome is invisible in
+        // it. The slot cannot converge to such a row and is simply kept:
+        // clearing it would release a serving replacement whose own file
+        // slot has not applied the row yet. Only the row's absence — or a
+        // row no longer parked — is the manual recovery.
+        Some(row) if row.state == LegState::Parked => return false,
         _ => 0,
     };
     binding

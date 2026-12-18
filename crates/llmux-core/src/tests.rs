@@ -10429,6 +10429,51 @@ async fn a_reload_pointing_at_a_new_state_file_starts_the_5xx_channel_fresh() {
 }
 
 #[tokio::test]
+async fn a_retired_poll_applying_a_merged_manual_row_keeps_the_replacement_parked() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+
+    // The replacement crosses the threshold and its reasonless row commits.
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, None);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.set_leg_state_path(path.clone());
+    rebuilt.adopt_runtime_usage(&executor);
+    all_503(&mut rebuilt, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+
+    // A longer manual park then merges with the automatic outcome on disk:
+    // the row keeps the manual park's reason and later end.
+    let manual_end = SystemTime::now() + Duration::from_secs(7200);
+    llmux_types::LegStateFile::extend_park(
+        &path,
+        llmux_types::LegRow::parked(
+            "dep0",
+            ParkReason::Balance402,
+            Some(manual_end),
+            SystemTime::now(),
+        ),
+    )
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").unwrap();
+    assert_eq!(row.park_reason(), Some(ParkReason::Balance402));
+
+    // A poll captured on the retired executor applies that file. The manual
+    // row parks the retired executor's own file slot, but it must not retract
+    // the shared automatic outcome the serving replacement still uses.
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a merged manual row must not unpark the serving replacement"
+    );
+}
+
+#[tokio::test]
 async fn a_rebuilt_free_ledger_still_enforces_its_cap() {
     let (executor, adapter, _server) = fixture_with_leg_state_full_billing_recheck(
         ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 899),
