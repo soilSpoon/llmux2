@@ -43,8 +43,13 @@ pub enum UpstreamError {
     /// access for this deployment (for example a plan without an API
     /// allowance). Retrying can never succeed until the config or the
     /// plan changes, so the deployment is parked until a reload.
+    /// `detail` names why: one of [`not_provisioned::PLAN`] (the plan or
+    /// config gives no access), or [`not_provisioned::CHECKIN_PROOF_REQUIRED`]
+    /// for DeepAI Code's `machine_required` / `check_in_refused` (the
+    /// check-in and proof headers are not implemented yet; the leg parks,
+    /// no retry, the key untouched).
     #[error("deployment not provisioned")]
-    NotProvisioned,
+    NotProvisioned { detail: &'static str },
     /// The upstream refuses this client's protocol or app version (HTTP 426
     /// `lane_version_unsupported`). The credential is valid; the leg cannot
     /// serve until the gateway sends the version the provider expects, so
@@ -84,6 +89,18 @@ pub enum UpstreamError {
     NonSseStream,
 }
 
+/// Why a deployment is [`UpstreamError::NotProvisioned`]: the reason the
+/// request log keeps next to the kind, so a park that waits on an operator
+/// reads differently from one that waits on a plan.
+pub mod not_provisioned {
+    /// The plan or config gives this deployment no API access.
+    pub const PLAN: &str = "not_provisioned";
+    /// DeepAI Code's `machine_required` / `check_in_refused`: the client
+    /// cannot attest a machine. The check-in and proof headers are not
+    /// implemented yet, so the leg parks until they are.
+    pub const CHECKIN_PROOF_REQUIRED: &str = "checkin_proof_required";
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -109,7 +126,7 @@ impl UpstreamError {
             Self::QuotaExhausted { .. }
             | Self::DeploymentQuotaExhausted { .. }
             | Self::BalanceSpent { .. } => ErrorKind::QuotaExhausted,
-            Self::NotProvisioned => ErrorKind::NotProvisioned,
+            Self::NotProvisioned { .. } => ErrorKind::NotProvisioned,
             Self::ClientVersion => ErrorKind::ClientVersion,
             Self::Auth { .. } => ErrorKind::Auth,
             Self::BadRequest { .. }

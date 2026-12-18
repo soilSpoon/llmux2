@@ -1676,7 +1676,12 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
         ),
         ("426 client version", UpstreamError::ClientVersion),
         ("401 auth", UpstreamError::Auth { refreshable: false }),
-        ("403 not provisioned", UpstreamError::NotProvisioned),
+        (
+            "403 not provisioned",
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            },
+        ),
     ];
     for (name, error) in cases {
         // dep0 and dep1 share a credential; dep2 is on another. An account
@@ -2015,7 +2020,12 @@ async fn free_only_request_refused_by_a_provider_moves_to_the_next_free_leg_and_
         ),
         ("426 client version", UpstreamError::ClientVersion),
         ("401 auth", UpstreamError::Auth { refreshable: false }),
-        ("403 not provisioned", UpstreamError::NotProvisioned),
+        (
+            "403 not provisioned",
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            },
+        ),
         (
             "429 free quota spent (Arrearage 400 classifies the same)",
             UpstreamError::QuotaExhausted {
@@ -2349,7 +2359,9 @@ async fn context_preflight_ignores_parked_deployments() {
     // split_routes gives dep1 its own upstream model so dep0's missing
     // allowance parks only dep0's leg.
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [Some(4000), Some(100), Some(100)],
         &[("model", &[0, 1])],
@@ -4673,7 +4685,9 @@ async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
         .stream_errors
         .lock()
         .unwrap()
-        .push_back(UpstreamError::NotProvisioned);
+        .push_back(UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        });
     let routed = executor
         .execute(GatewayRequest {
             model: "a".into(),
@@ -4689,7 +4703,12 @@ async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
     let events: Vec<_> = events.collect().await;
     assert!(matches!(
         events.as_slice(),
-        [Ok(_), Err(UpstreamError::NotProvisioned)]
+        [
+            Ok(_),
+            Err(UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN
+            })
+        ]
     ));
     assert_eq!(adapter.calls.lock().unwrap().len(), 1, "no stream replay");
     assert!(executor.bindings[0].limits.not_provisioned());
@@ -5415,7 +5434,9 @@ async fn a_not_provisioned_deployment_is_skipped_until_reload() {
     // split_routes gives dep1 its own upstream model: a missing allowance on
     // dep0 parks only dep0, even though both draw on credential "first".
     let (mut executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [None; 3],
         &[("model", &[0, 1, 2])],
@@ -5463,7 +5484,9 @@ async fn a_not_provisioned_deployment_is_skipped_until_reload() {
 #[tokio::test]
 async fn an_all_not_provisioned_model_exhausts_immediately() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [None; 3],
         &[("model", &[0])],
@@ -5477,7 +5500,9 @@ async fn an_all_not_provisioned_model_exhausts_immediately() {
     .await;
     assert!(matches!(
         executor.execute(request()).await,
-        Err(GatewayError::Client(UpstreamError::NotProvisioned))
+        Err(GatewayError::Client(UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN
+        }))
     ));
     // Later requests short-circuit: no attempt, no retry hint.
     assert!(matches!(

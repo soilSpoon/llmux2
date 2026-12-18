@@ -100,6 +100,16 @@ pub struct TrackedVersion {
     pub source: String,
     /// Unix epoch milliseconds of the last successful read.
     pub observed_at_ms: u64,
+    /// SHA-256 of the release bundle's proof helper (`t3-resource-monitor`),
+    /// lowercase hex. Read from the same bundle bytes as the lane, so a
+    /// change to the helper is seen before a 426 names it. `None` when the
+    /// bundle carries no helper (nothing is invented).
+    #[serde(default)]
+    pub helper_sha256: Option<String>,
+    /// The helper hash the previous release carried, set only on the read
+    /// that saw it change. `None` on a read that keeps the helper.
+    #[serde(default)]
+    pub helper_changed_from: Option<String>,
 }
 
 /// The bundle client uses a resolver whose answers are the addresses the
@@ -315,6 +325,29 @@ impl FileClientVersionTracker {
                 value: value.to_owned(),
                 source: "test".into(),
                 observed_at_ms: 1,
+                helper_sha256: None,
+                helper_changed_from: None,
+            },
+        )
+        .unwrap();
+    }
+
+    /// Writes a state file with a helper hash, for tests that need a
+    /// previous release's helper on disk.
+    pub fn persist_with_helper_for_test(
+        path: &Path,
+        value: &str,
+        source: &str,
+        helper_sha256: &str,
+    ) {
+        Self::persist(
+            path,
+            &TrackedVersion {
+                value: value.to_owned(),
+                source: source.into(),
+                observed_at_ms: 1,
+                helper_sha256: Some(helper_sha256.to_owned()),
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -329,6 +362,15 @@ impl FileClientVersionTracker {
             *self.current.write().unwrap() = Some(value.clone());
         }
         self.current.read().unwrap().clone()
+    }
+
+    /// The helper hash change recorded in the state file, if the last read
+    /// saw one: `(previous, current)`. `None` when the last read kept the
+    /// helper or the bundle named none.
+    pub fn helper_change(&self) -> Option<(String, String)> {
+        let tracked = Self::read_state(&self.state_path)?;
+        let previous = tracked.helper_changed_from?;
+        Some((previous, tracked.helper_sha256?))
     }
 }
 
@@ -570,6 +612,8 @@ mod tests {
                 value: "8".into(),
                 source: "test".into(),
                 observed_at_ms: 1,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -647,6 +691,8 @@ mod tests {
                 value: "8".into(),
                 source: "other".into(),
                 observed_at_ms: 2,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -737,6 +783,8 @@ mod tests {
                 value: "8".into(),
                 source: "dmg 0.3.56".into(),
                 observed_at_ms: 1,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -750,6 +798,8 @@ mod tests {
                 value: "9".into(),
                 source: "dmg 0.3.57".into(),
                 observed_at_ms: 2,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -1081,6 +1131,8 @@ mod tests {
                 value: "8".into(),
                 source: "dmg 0.3.56".into(),
                 observed_at_ms: 1,
+                helper_sha256: None,
+                helper_changed_from: None,
             },
         )
         .unwrap();
@@ -1146,5 +1198,103 @@ mod tests {
             "the reader stopped at the cap after {:?}, not after the whole body",
             started.elapsed()
         );
+    }
+
+    /// (D2-4) The lane tracker also reads the proof helper's bytes from the
+    /// release bundle. When a release changes those bytes, the change is
+    /// recorded with the lane, before any 426 arrives.
+    #[tokio::test]
+    async fn a_changed_helper_is_recorded_with_the_lane() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // The release the feed names: 0 = 0.3.56 (helper v1), 1 = 0.3.57
+        // (helper v2). The lane stays "8" in both.
+        let release = Arc::new(AtomicU8::new(0));
+        let feed_release = Arc::clone(&release);
+        // The bundle bytes for a helper: the lane constant, then the helper's
+        // name, a NUL and the helper's bytes. A plain fn so no closure is
+        // moved into the route handlers.
+        fn bundle(helper: &[u8]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(br#"..."X-DeepAI-Code-Theos":"8"..."#);
+            bytes.extend_from_slice(crate::version_lane::HELPER_NAME);
+            bytes.push(0);
+            bytes.extend_from_slice(helper);
+            bytes
+        }
+        let server = llmux_testkit::TestServer::start(
+            Router::new()
+                .route(
+                    "/latest-mac.yml",
+                    get(move || {
+                        let release = Arc::clone(&feed_release);
+                        async move {
+                            let version = if release.load(Ordering::Relaxed) == 0 {
+                                "0.3.56"
+                            } else {
+                                "0.3.57"
+                            };
+                            (
+                                [(http::header::CONTENT_TYPE, "text/yaml")],
+                                format!(
+                                    "version: {version}\nfiles:\n  - url: DeepAI-Code-{version}.dmg\n"
+                                ),
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/DeepAI-Code-0.3.56.dmg",
+                    get(|| async { axum::body::Bytes::from(bundle(b"PROOF-HELPER-V1")) }),
+                )
+                .route(
+                    "/DeepAI-Code-0.3.57.dmg",
+                    get(|| async { axum::body::Bytes::from(bundle(b"PROOF-HELPER-V2")) }),
+                ),
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deepai_code.json");
+        let tracker = FileClientVersionTracker::new(
+            "x-deepai-code-theos",
+            path.clone(),
+            VersionSource::Lane {
+                feed: format!("{}/latest-mac.yml", server.url()),
+            },
+        );
+        tracker.refresh().await.unwrap();
+        let first: TrackedVersion = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(first.helper_sha256.is_some(), "the helper is hashed");
+        assert!(first.helper_changed_from.is_none(), "no prior helper");
+
+        // A later release changes the helper's bytes but keeps the lane.
+        release.store(1, Ordering::Relaxed);
+        let lane = tracker.refresh().await.unwrap();
+        assert_eq!(lane.as_deref(), Some("8"), "the lane is unchanged");
+        let second: TrackedVersion =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_ne!(
+            first.helper_sha256, second.helper_sha256,
+            "the helper changed"
+        );
+        assert_eq!(
+            second.helper_changed_from.as_deref(),
+            first.helper_sha256.as_deref(),
+            "the change is recorded with the release that changed it"
+        );
+        // Same release again: the recorded change is kept and nothing is read.
+        tracker.refresh().await.unwrap();
+        let third: TrackedVersion = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(third.helper_changed_from, second.helper_changed_from);
+    }
+
+    /// A bundle without the helper yields no hash: nothing is invented.
+    #[test]
+    fn a_bundle_without_the_helper_yields_no_hash() {
+        use FileClientVersionTracker as T;
+        assert!(T::helper_sha256_from_bundle(br#""X-DeepAI-Code-Theos":"8""#).is_none());
+        assert!(T::helper_sha256_from_bundle(b"t3-resource-monitor").is_none());
     }
 }
