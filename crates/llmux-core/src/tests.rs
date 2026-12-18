@@ -10097,6 +10097,19 @@ async fn upstream_accounts_distinguish_static_credential_headers() {
 }
 
 #[tokio::test]
+async fn upstream_accounts_distinguish_organization_headers() {
+    let (executor, _adapter, _server) = free_leg_fixture().await;
+    let first = route_leg(0, "named", "org-one", 10);
+    let second = route_leg(0, "named", "org-two", 10);
+    let first_account = upstream_account(&first, &executor.bindings[0]);
+    let second_account = upstream_account(&second, &executor.bindings[0]);
+    assert!(
+        !first_account.same_as(&second_account),
+        "changing an organization header changes the upstream account"
+    );
+}
+
+#[tokio::test]
 async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
     let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);

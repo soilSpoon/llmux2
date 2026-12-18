@@ -1189,12 +1189,25 @@ fn same_identity(left: &Option<AccountIdentity>, right: &Option<AccountIdentity>
     }
 }
 
+/// All static headers as one ordering-independent comparison key. Headers can
+/// select the upstream account even when they are not credential material —
+/// an organization is the common case — and config maps do not promise a
+/// stable insertion order.
+fn headers_key(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
+    let mut key: Vec<_> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    key.sort_unstable();
+    key
+}
+
 impl UpstreamAccount<'_> {
     fn same_as(&self, previous: &Self) -> bool {
         self.credential == previous.credential
             && self.provider == previous.provider
             && same_base_endpoint(self.base_url, previous.base_url)
-            && request_log::account_key(self.headers) == request_log::account_key(previous.headers)
+            && headers_key(self.headers) == headers_key(previous.headers)
             && same_identity(&self.identity, &previous.identity)
     }
 }
