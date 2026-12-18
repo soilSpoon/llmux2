@@ -208,7 +208,7 @@ onto the same leg only when the leg id and upstream account still match
 upstream model, and automatic-park billing class); a leg whose account,
 endpoint, upstream model, or automatic-park billing class changed starts
 fresh. An upstream outcome from a request already in flight through the
-rebuild is newer than the rebuild and SHALL apply to the carried count.
+rebuild is newer than the rebuild and SHALL apply to the carried count. When that outcome reaches the automatic-park threshold, the timed park SHALL apply to the replacement executor as well.
 
 #### Scenario: Rebuild preserves a free leg's failure streak
 
@@ -231,6 +231,14 @@ THEN the carried count resets before any later upstream 5xx.
 WHEN a leg changes between a billed class and a free or included-capacity
 class across a routing rebuild
 THEN the replacement leg starts a fresh consecutive-5xx count.
+
+#### Scenario: Late threshold failure parks the replacement leg
+
+WHEN a free leg answers consecutive upstream 5xx below the automatic-park
+threshold, routing is rebuilt while another request on that leg is in flight,
+and that in-flight request then answers the threshold-crossing 5xx on the
+prior routing generation
+THEN the replacement leg parks for the configured free-5xx park interval.
 
 ### Requirement: Unprovisioned deployments park until reload
 

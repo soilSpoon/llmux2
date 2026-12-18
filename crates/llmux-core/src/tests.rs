@@ -10084,6 +10084,26 @@ async fn a_success_after_rebuild_resets_the_carried_5xx_count() {
 }
 
 #[tokio::test]
+async fn a_late_threshold_5xx_parks_the_rebuilt_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
+        one_503(&mut executor, &adapter).await;
+    }
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.adopt_runtime_usage(&executor);
+    // The threshold-crossing answer belongs to a request that was already in
+    // flight through the rebuild, so it lands on the retired executor.
+    one_503(&mut executor, &adapter).await;
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the park is a fact of the upstream leg, not only of the retired routing generation"
+    );
+}
+
+#[tokio::test]
 async fn upstream_accounts_distinguish_static_credential_headers() {
     let (executor, _adapter, _server) = free_leg_fixture().await;
     let first = route_leg(0, "", "Bearer account-one", 10);

@@ -1893,11 +1893,13 @@ impl Executor {
                 && matches!(previous_dep.billing, Billing::Free | Billing::Included)
                 && dep.upstream_model == previous_dep.upstream_model
             {
-                // The streak is a fact of the upstream leg, not of one routing
-                // generation. Share the counter itself so a request already in
-                // flight through the rebuild still resets or extends the count
-                // its outcome belongs to when it lands on the prior executor.
+                // The streak and the park it trips are facts of the upstream
+                // leg, not of one routing generation. Share both slots so a
+                // request already in flight through the rebuild still resets
+                // or extends the count — and parks the serving generation when
+                // it crosses the threshold — when it lands on the prior executor.
                 binding.consecutive_5xx = Arc::clone(&previous_binding.consecutive_5xx);
+                binding.budget_parked_until = Arc::clone(&previous_binding.budget_parked_until);
             }
         }
     }
