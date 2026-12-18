@@ -1081,3 +1081,256 @@ poll_interval_secs = 30
         "the replacement account has spent nothing and must be admitted"
     );
 }
+
+/// The config the two reload tests share: the same anchor, shared quota and
+/// catalog shape as `orca_config`, plus a dashboard key so the test can drive
+/// `/admin/reload` itself instead of waiting for a catalog re-poll.
+fn fix4_config(
+    catalog_url: &str,
+    gateway: &str,
+    credentials: &str,
+    catalog_credential: &str,
+) -> String {
+    std::env::set_var("LLMUX_FIX4_ADMIN", "fix4-admin");
+    format!(
+        r#"[server]
+client_keys = ["env:LLMUX_FREE_CATALOG_CLIENT"]
+dashboard_key = "env:LLMUX_FIX4_ADMIN"
+[[shared_quotas]]
+name = "catalog-free"
+rpm = 5
+{credentials}[[models]]
+name = "anchor"
+[[models.deployments]]
+id = "anchor"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.invalid/v1"
+upstream_model = "anchor"
+billing = "free"
+shared_quota = "catalog-free"
+[[free_catalogs]]
+id = "orca"
+kind = "orcarouter_free"
+catalog_url = "{catalog_url}"
+base_url = "{gateway}"
+credential = "{catalog_credential}"
+shared_quota = "catalog-free"
+poll_interval_secs = 30
+"#
+    )
+}
+
+/// Daily-only caps on the first alias of the fixture payload.
+fn fix4_payload() -> Value {
+    let alias = "deepseek/deepseek-v4.1-flash-1214-free";
+    let mut payload = orca_payload();
+    let entry = payload["data"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["free_alias"] == json!(alias))
+        .unwrap();
+    entry["daily_limit"] = json!(2);
+    entry["minute_limit"] = json!(0);
+    payload
+}
+
+async fn fix4_upstream() -> (Arc<OrcaUpstream>, TestServer) {
+    let upstream = Arc::new(OrcaUpstream {
+        authorization: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+    });
+    let server = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(orca_chat))
+            .with_state(Arc::clone(&upstream)),
+    )
+    .await
+    .unwrap();
+    (upstream, server)
+}
+
+async fn fix4_reload(http: &HttpClient, server: &TestServer) {
+    let response = http
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{}/admin/reload", server.url()))
+                .header(header::AUTHORIZATION, "Bearer fix4-admin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from("{}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "the reload must apply");
+}
+
+/// FIX4 A: the adapters join their path suffix onto `base.path().trim_end_matches('/')`,
+/// so `/v1` and `/v1/` reach the same endpoint. A reload that only respells
+/// the base URL of the same account must not refill its spent daily window.
+#[tokio::test]
+async fn a_trailing_slash_on_the_same_endpoint_keeps_its_spent_daily_window() {
+    env();
+    std::env::set_var("LLMUX_FIX4_KEY_A", "key-a");
+    let catalog = catalog_server(fix4_payload()).await;
+    let (upstream, upstream_server) = fix4_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = r#"[[credentials]]
+id = "orca-key-a"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_FIX4_KEY_A"
+"#;
+    let plain = format!("{}/v1", upstream_server.url());
+    let slashed = format!("{plain}/");
+    let server = start_app(
+        &fix4_config(&catalog.url, &plain, credentials, "orca-key-a"),
+        dir.path(),
+    )
+    .await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the stated daily allowance of two must be spent"
+    );
+    assert_eq!(
+        upstream.bodies.lock().unwrap().len(),
+        2,
+        "a refused request must not reach the upstream"
+    );
+
+    // The operator respells the same endpoint with a trailing slash: the URL
+    // the adapters join onto is unchanged, so the account is unchanged.
+    std::fs::write(
+        dir.path().join("llmux.toml"),
+        fix4_config(&catalog.url, &slashed, credentials, "orca-key-a"),
+    )
+    .unwrap();
+    fix4_reload(&http, &server).await;
+
+    // Control: the rebuilt generation serves, so the refusal below is the
+    // carried spend and not a dead generation.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the uncapped lane must serve after the reload"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a trailing slash on the same endpoint must not refill a spent daily window"
+    );
+}
+
+/// FIX4 B: a rebuild starts a fresh OAuth source, which exchanges the refresh
+/// token for a new access token. The account behind the credential did not
+/// change, so the spent daily window must stay spent even though the bearer
+/// the gateway sends really did change.
+#[tokio::test]
+async fn an_oauth_refresh_on_reload_keeps_its_spent_daily_window() {
+    env();
+    std::env::set_var("LLMUX_FIX4_REFRESH", "refresh-secret");
+    let catalog = catalog_server(fix4_payload()).await;
+    let (upstream, upstream_server) = fix4_upstream().await;
+    // A token endpoint that hands out a new access token on every exchange,
+    // as a provider does each time a refresh token is presented again.
+    let issued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let endpoint_issued = Arc::clone(&issued);
+    let token_server = TestServer::start(Router::new().route(
+        "/token",
+        post(move || {
+            let issued = Arc::clone(&endpoint_issued);
+            async move {
+                let index = issued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Json(json!({
+                    "access_token": format!("access-{index}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = format!(
+        r#"[[credentials]]
+id = "orca-oauth"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "{}/token"
+client_id = "fix4-client"
+refresh_token = "env:LLMUX_FIX4_REFRESH"
+"#,
+        token_server.url()
+    );
+    let gateway = format!("{}/v1", upstream_server.url());
+    let server = start_app(
+        &fix4_config(&catalog.url, &gateway, &credentials, "orca-oauth"),
+        dir.path(),
+    )
+    .await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the stated daily allowance of two must be spent"
+    );
+    let before = upstream.authorization.lock().unwrap().clone();
+    assert_eq!(before.len(), 2, "two spent requests left the gateway");
+    let before_token = before.last().cloned().unwrap();
+    assert!(
+        before.iter().all(|sent| sent == &before_token),
+        "one access token serves the day: {before:?}"
+    );
+
+    // Reloading the same config starts a fresh source, which exchanges the
+    // refresh token again: the bearer changes, the account does not.
+    fix4_reload(&http, &server).await;
+
+    // Control: the rebuilt generation serves, and the bearer it sends is the
+    // freshly issued one, so the reload really did exchange the token.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the uncapped lane must serve after the reload"
+    );
+    let after = upstream.authorization.lock().unwrap().clone();
+    assert_eq!(
+        after.len(),
+        3,
+        "the control lane made exactly one call: {after:?}"
+    );
+    let after_token = after.last().cloned().unwrap();
+    assert!(
+        after_token != before_token,
+        "the reload must exchange the refresh token for a new access token: {after:?}"
+    );
+
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a new access token for the same account must not refill a spent daily window"
+    );
+}
