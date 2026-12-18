@@ -1890,6 +1890,7 @@ impl Executor {
                     .adopt_fixed_usage(&previous_binding.limits, now);
             }
             if matches!(dep.billing, Billing::Free | Billing::Included)
+                && matches!(previous_dep.billing, Billing::Free | Billing::Included)
                 && dep.upstream_model == previous_dep.upstream_model
             {
                 // The streak is a fact of the upstream leg, not of one routing

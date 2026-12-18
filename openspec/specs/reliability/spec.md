@@ -204,8 +204,11 @@ failover and cooldown behavior without this automatic park.
 A reload or catalog-driven routing rebuild is not an upstream outcome, so it
 SHALL NOT reset the count. The replacement executor SHALL carry the count
 onto the same leg only when the leg id and upstream account still match
-(credential, account identity, static headers, provider, base endpoint, and upstream model);
-a leg whose account, endpoint or upstream model changed starts fresh. An upstream outcome from a request already in flight through the rebuild is newer than the rebuild and SHALL apply to the carried count.
+(credential, account identity, static headers, provider, base endpoint,
+upstream model, and automatic-park billing class); a leg whose account,
+endpoint, upstream model, or automatic-park billing class changed starts
+fresh. An upstream outcome from a request already in flight through the
+rebuild is newer than the rebuild and SHALL apply to the carried count.
 
 #### Scenario: Rebuild preserves a free leg's failure streak
 
@@ -222,6 +225,12 @@ WHEN a free leg answers consecutive upstream 5xx below the automatic-park
 threshold, routing is rebuilt while another request on that leg is in flight,
 and that in-flight request then succeeds on the prior routing generation
 THEN the carried count resets before any later upstream 5xx.
+
+#### Scenario: Automatic-park billing class changes start fresh
+
+WHEN a leg changes between a billed class and a free or included-capacity
+class across a routing rebuild
+THEN the replacement leg starts a fresh consecutive-5xx count.
 
 ### Requirement: Unprovisioned deployments park until reload
 

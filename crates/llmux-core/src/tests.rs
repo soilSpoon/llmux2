@@ -10110,6 +10110,44 @@ async fn upstream_accounts_distinguish_organization_headers() {
 }
 
 #[tokio::test]
+async fn a_billed_leg_that_becomes_free_starts_a_fresh_5xx_streak() {
+    let (mut billed, adapter, _credential, server) =
+        fixture_with_restricted_routes([Billing::Billed; 3], |cfg, _| {
+            cfg.models[0].deployments = vec![DeploymentIdx(0)].into();
+        })
+        .await;
+    billed.free_5xx_park = Duration::from_secs(3600);
+    let base_url = server.url();
+    let (free_cfg, _unused_adapter, _unused_credential, _unused_server) =
+        fixture_with_restricted_routes(
+            [Billing::Free, Billing::Free, Billing::Billed],
+            |cfg, _| {
+                cfg.models[0].deployments = vec![DeploymentIdx(0)].into();
+                for dep in cfg.deployments.iter_mut() {
+                    dep.base_url = base_url.parse().unwrap();
+                }
+            },
+        )
+        .await;
+    let mut free = rebuild_free_leg_executor(&free_cfg, &adapter);
+    free.free_5xx_park = Duration::from_secs(3600);
+    free.adopt_runtime_usage(&billed);
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
+        one_503(&mut free, &adapter).await;
+    }
+    // A request already in flight through the reload fails on the retired,
+    // still-billed generation. That old-generation outcome must not erase the
+    // new free leg's own streak.
+    one_503(&mut billed, &adapter).await;
+    one_503(&mut free, &adapter).await;
+    assert_eq!(
+        free.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the billed-to-free reload starts a fresh streak rather than sharing one outcome stream"
+    );
+}
+
+#[tokio::test]
 async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
     let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);
