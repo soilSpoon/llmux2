@@ -207,7 +207,7 @@ pub(crate) async fn perform_reload(state: &Arc<AppState>) -> Result<Value, (&'st
             ))
         }
     };
-    let (config, executor, guard_auth) = build(
+    let (config, mut executor, guard_auth) = build(
         config,
         devin,
         state.catalog.live(),

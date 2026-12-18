@@ -205,7 +205,7 @@ A reload or catalog-driven routing rebuild is not an upstream outcome, so it
 SHALL NOT reset the count. The replacement executor SHALL carry the count
 onto the same leg only when the leg id and upstream account still match
 (credential, account identity, provider, base endpoint, and upstream model);
-a leg whose account, endpoint or upstream model changed starts fresh.
+a leg whose account, endpoint or upstream model changed starts fresh. An upstream outcome from a request already in flight through the rebuild is newer than the rebuild and SHALL apply to the carried count.
 
 #### Scenario: Rebuild preserves a free leg's failure streak
 
@@ -215,6 +215,13 @@ the same leg then answers enough further consecutive 5xx to reach the
 threshold
 THEN it parks for the free-5xx park interval instead of restarting the count
 at the rebuild.
+
+#### Scenario: Late success resets a carried failure streak
+
+WHEN a free leg answers consecutive upstream 5xx below the automatic-park
+threshold, routing is rebuilt while another request on that leg is in flight,
+and that in-flight request then succeeds on the prior routing generation
+THEN the carried count resets before any later upstream 5xx.
 
 ### Requirement: Unprovisioned deployments park until reload
 

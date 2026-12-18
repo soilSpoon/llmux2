@@ -10055,6 +10055,35 @@ async fn a_consecutive_5xx_count_survives_an_executor_rebuild() {
 }
 
 #[tokio::test]
+async fn a_success_after_rebuild_resets_the_carried_5xx_count() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
+        one_503(&mut executor, &adapter).await;
+    }
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.adopt_runtime_usage(&executor);
+    // A request already in flight through the rebuild succeeds on the prior
+    // routing generation. That upstream outcome is newer than the rebuild.
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+    one_503(&mut rebuilt, &adapter).await;
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "the success after the rebuild resets the streak before the later 5xx"
+    );
+}
+
+#[tokio::test]
 async fn a_free_leg_is_not_parked_before_the_5xx_threshold() {
     let (mut executor, adapter, _server) = free_leg_fixture().await;
     executor.free_5xx_park = Duration::from_secs(3600);

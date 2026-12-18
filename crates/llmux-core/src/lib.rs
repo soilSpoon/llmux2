@@ -203,7 +203,7 @@ struct Binding {
     budget_parked_until: Arc<AtomicU64>,
     /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
     /// park of a free leg. Reset by a success or any other outcome.
-    consecutive_5xx: AtomicU32,
+    consecutive_5xx: Arc<AtomicU32>,
     resetless_402: Option<Arc<Resetless402>>,
     /// The park the runtime leg state file installed, as nanoseconds since
     /// the Unix epoch; 0 is none. The runtime also writes it for a cause
@@ -1589,7 +1589,7 @@ impl Executor {
                         },
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
-                    consecutive_5xx: AtomicU32::new(0),
+                    consecutive_5xx: Arc::new(AtomicU32::new(0)),
                     resetless_402: (matches!(dep.billing, Billing::Free | Billing::Included)
                         && !is_restricted_opencode_free_route(
                             &dep.provider,
@@ -1848,9 +1848,9 @@ impl Executor {
     /// same upstream account — credential name, account identity, provider and
     /// the endpoint the base URL reaches — and, for a 5xx streak, the same
     /// upstream model; a leg that names a different one starts fresh.
-    pub fn adopt_runtime_usage(&self, previous: &Executor) {
+    pub fn adopt_runtime_usage(&mut self, previous: &Executor) {
         let now = Instant::now();
-        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter_mut()) {
             let Some(index) = previous
                 .cfg
                 .deployments
@@ -1876,10 +1876,11 @@ impl Executor {
             if matches!(dep.billing, Billing::Free | Billing::Included)
                 && dep.upstream_model == previous_dep.upstream_model
             {
-                binding.consecutive_5xx.fetch_max(
-                    previous_binding.consecutive_5xx.load(Ordering::Relaxed),
-                    Ordering::Relaxed,
-                );
+                // The streak is a fact of the upstream leg, not of one routing
+                // generation. Share the counter itself so a request already in
+                // flight through the rebuild still resets or extends the count
+                // its outcome belongs to when it lands on the prior executor.
+                binding.consecutive_5xx = Arc::clone(&previous_binding.consecutive_5xx);
             }
         }
     }
