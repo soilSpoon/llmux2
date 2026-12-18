@@ -1334,3 +1334,240 @@ refresh_token = "env:LLMUX_FIX4_REFRESH"
         "a new access token for the same account must not refill a spent daily window"
     );
 }
+
+/// FIX6 A: a file-backed OAuth login (`refresh_token = "file:<path>"`) names
+/// the account behind the credential. An operator who signs in as ANOTHER
+/// account and replaces the token in that same file reloads onto the same leg
+/// id, but the replacement has spent nothing: its stated daily allowance is
+/// still available, so the lane answers 200 instead of inheriting A's 429.
+#[tokio::test]
+async fn a_replacement_login_at_the_same_file_starts_fresh() {
+    env();
+    let catalog = catalog_server(fix4_payload()).await;
+    let (upstream, upstream_server) = fix4_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("refresh");
+    std::fs::write(&token_path, "account-a").unwrap();
+    // The exchange names the bearer after the account that presented the
+    // refresh token, so the control proves the reload really serves B.
+    let token_server = TestServer::start(Router::new().route(
+        "/token",
+        post(move |body: String| async move {
+            let presented = body
+                .split('&')
+                .find_map(|field| field.strip_prefix("refresh_token="))
+                .unwrap_or("");
+            let access = match presented {
+                "account-a" => "access-a",
+                "account-b" => "access-b",
+                other => other,
+            };
+            Json(json!({
+                "access_token": access,
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }))
+        }),
+    ))
+    .await
+    .unwrap();
+    let credentials = format!(
+        r#"[[credentials]]
+id = "orca-oauth"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "{}/token"
+client_id = "fix4-client"
+refresh_token = "file:{}"
+"#,
+        token_server.url(),
+        token_path.display()
+    );
+    let gateway = format!("{}/v1", upstream_server.url());
+    let config = fix4_config(&catalog.url, &gateway, &credentials, "orca-oauth");
+    let server = start_app(&config, dir.path()).await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    // Account A spends the stated allowance of two.
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "account A's stated daily allowance of two must be spent"
+    );
+    let before = upstream.authorization.lock().unwrap().clone();
+    assert!(
+        before.iter().all(|sent| sent == "Bearer access-a"),
+        "account A's bearer served the day: {before:?}"
+    );
+
+    // The operator signs in as account B and replaces the login in place: the
+    // same refresh-token file, now holding B's token.
+    std::fs::write(&token_path, "account-b").unwrap();
+    std::fs::write(dir.path().join("llmux.toml"), &config).unwrap();
+    fix4_reload(&http, &server).await;
+
+    // Control: the rebuilt generation serves, and it really exchanged account
+    // B's token, so any refusal below is carried spend and not a dead lane.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the uncapped lane must serve after the reload"
+    );
+    let after = upstream.authorization.lock().unwrap().clone();
+    assert_eq!(
+        after.last().map(String::as_str),
+        Some("Bearer access-b"),
+        "the reload must send account B's bearer: {after:?}"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::OK,
+        "account B has spent nothing: a replacement login at the same file must not inherit A's daily spend"
+    );
+}
+
+/// FIX6 B: the same file holding the SAME account's rotated refresh token is
+/// the same login. The gateway writes those rotations itself, so a reload must
+/// keep the spent daily window instead of refilling it.
+#[tokio::test]
+async fn a_rotated_refresh_token_at_the_same_file_keeps_its_spent_daily_window() {
+    env();
+    let catalog = catalog_server(fix4_payload()).await;
+    let (upstream, upstream_server) = fix4_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("refresh");
+    std::fs::write(&token_path, "account-a").unwrap();
+    // A provider rotating the refresh token on every exchange: the gateway
+    // writes each new token into the sidecar file, as it does for a real login.
+    // The endpoint also records the token it was presented, so the test can
+    // prove a reload exchanged the token the old build wrote and not the
+    // operator's first one.
+    let issued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let presented = Arc::new(Mutex::new(Vec::new()));
+    let endpoint_issued = Arc::clone(&issued);
+    let endpoint_presented = Arc::clone(&presented);
+    let token_server = TestServer::start(Router::new().route(
+        "/token",
+        post(move |body: String| {
+            let issued = Arc::clone(&endpoint_issued);
+            let presented = Arc::clone(&endpoint_presented);
+            async move {
+                let index = issued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let seen = body
+                    .split('&')
+                    .find_map(|field| field.strip_prefix("refresh_token="))
+                    .unwrap_or("")
+                    .to_owned();
+                presented.lock().unwrap().push(seen);
+                Json(json!({
+                    "access_token": format!("access-{index}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": format!("rotated-{}", index + 1),
+                }))
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let credentials = format!(
+        r#"[[credentials]]
+id = "orca-oauth"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "{}/token"
+client_id = "fix4-client"
+refresh_token = "file:{}"
+"#,
+        token_server.url(),
+        token_path.display()
+    );
+    let gateway = format!("{}/v1", upstream_server.url());
+    let config = fix4_config(&catalog.url, &gateway, &credentials, "orca-oauth");
+    let server = start_app(&config, dir.path()).await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    // Control: the startup exchange rotated the login's own refresh token, and
+    // the gateway wrote the new one into the shared sidecar file, so the file
+    // no longer holds the operator's token.
+    let first_file = std::fs::read_to_string(&token_path).unwrap();
+    assert!(
+        first_file != "account-a" && first_file.starts_with("rotated-"),
+        "the exchange must write the gateway's rotated token into the sidecar: \
+         file={first_file:?} presented={:?}",
+        presented.lock().unwrap()
+    );
+
+    // The account spends the stated allowance of two.
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the stated daily allowance of two must be spent"
+    );
+    let before = upstream.authorization.lock().unwrap().clone();
+    let spent = before.last().cloned().unwrap();
+    assert!(
+        before[before.len().saturating_sub(3)..]
+            .iter()
+            .all(|sent| sent == &spent),
+        "one access token serves the spent day: {before:?}"
+    );
+    let file_before_reload = std::fs::read_to_string(&token_path).unwrap();
+
+    // Reloading the same config reads the rotated token from the file and
+    // exchanges it again: the bearer changes, the account does not.
+    fix4_reload(&http, &server).await;
+
+    // Control: the rebuilt generation serves, and the bearer it sends is a
+    // freshly issued one, so the reload really exchanged the rotated token.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the uncapped lane must serve after the reload"
+    );
+    let after = upstream.authorization.lock().unwrap().clone();
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "the control lane made exactly one call: after={after:?} before={before:?}"
+    );
+    let reloaded = after.last().cloned().unwrap();
+    assert!(
+        reloaded != spent,
+        "the reload must exchange the rotated refresh token for a new access token: {after:?}"
+    );
+    let seen = presented.lock().unwrap().clone();
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some(file_before_reload.as_str()),
+        "the reload must present the refresh token the gateway wrote into the file: \
+         presented={seen:?} file_before_reload={file_before_reload:?}"
+    );
+    let reload_file = std::fs::read_to_string(&token_path).unwrap();
+    assert!(
+        reload_file != file_before_reload,
+        "the reload's own exchange must rotate the file again: \
+         {file_before_reload:?} -> {reload_file:?}"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the same account's rotated refresh token must not refill a spent daily window"
+    );
+}
