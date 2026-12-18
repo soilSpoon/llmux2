@@ -1184,6 +1184,19 @@ the Antigravity client, those scopes plus `cclog` and `experimentsandconfigs`,
 and `/oauth-callback`. Errors never include authorization URLs, tokens, client
 secrets, or endpoint response bodies.
 
+#### Scenario: A file-backed OAuth login names the account, not just the path
+
+WHEN an `oauth` credential sets `refresh_token = "file:<path>"`
+THEN the account a rebuild compares is that path plus the fingerprints of the
+refresh tokens the gateway has owned there: the token the source read when it
+started and every rotation it wrote back. A reload carries a leg's spent
+allowance only when the lineages share a token, so the gateway's own rotation of
+one login keeps its spent daily window, while a token the operator drops in
+from another sign-in starts fresh. Re-signing in as the same account at the
+same path may start fresh (an over-start), and a provider whose tokens carry no
+account claim is still named by this lineage rather than by an unverified
+claim. Tokens are kept as fingerprints only, never in errors or logs.
+
 #### Scenario: OAuth bearer comes from a configurable token response field
 
 WHEN an `oauth` credential sets `token_field` (default `access_token`)

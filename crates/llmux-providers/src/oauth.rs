@@ -1,6 +1,6 @@
 //! OAuth 2.0 refresh-token grant credentials (RFC 6749 section 6).
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{header, HeaderValue, Request, StatusCode, Uri};
@@ -105,9 +105,14 @@ struct Inner {
     sidecar_open: Arc<Semaphore>,
     token_read: Arc<Semaphore>,
     changed: Notify,
-    /// The account a rebuild compares, captured before the refresh token moved
-    /// into the rotating state.
-    identity: AccountIdentity,
+    /// The coordinates a rebuild compares, captured before the refresh token
+    /// moved into the rotating state: the token endpoint, the client, the
+    /// bearer field and the refresh token's home.
+    identity_parts: Vec<String>,
+    /// Fingerprints of every refresh token this source has owned. A rebuild
+    /// compares them so its own rotation carries while a login the operator
+    /// dropped into the same file starts fresh.
+    lineage: ArcSwap<Vec<String>>,
 }
 
 /// A cached credential source. `start` fetches the initial token; subsequent
@@ -139,18 +144,30 @@ impl OAuthCredentialSource {
         // The account a rebuild compares: the token endpoint, the client, the
         // field the bearer is read from and the refresh token's home. The
         // access token is deliberately absent because it changes on every
-        // exchange. A sidecar file is named by its path, since a rotated token
-        // lands there; without one, the configured refresh token is the anchor.
-        let identity = AccountIdentity::from_coordinates([
+        // exchange. A sidecar file is named by its path, since the operator
+        // replaces the login there; the token it holds joins as a fingerprint
+        // below, because a rotation stays the same login while another login
+        // dropped into the same file is a new one. Only fingerprints are kept.
+        let identity_parts = vec![
             "oauth".to_owned(),
             config.token_url.clone(),
             config.client_id.clone(),
             config.token_field.clone(),
             match &config.refresh_token_path {
                 Some(path) => format!("refresh-file:{}", path.display()),
-                None => format!("refresh-token:{}", config.refresh_token),
+                None => format!("refresh-token:{}", token_fingerprint(&config.refresh_token)),
             },
-        ]);
+        ];
+        // A file-backed login takes its lineage from the file itself: the
+        // first reload read seeds it with the token that is really there, so a
+        // replacement made between the config load and this start is not
+        // mistaken for the login the config named. Without a file the
+        // configured refresh token is the only token it will ever own.
+        let lineage = ArcSwap::from_pointee(if config.refresh_token_path.is_some() {
+            Vec::new()
+        } else {
+            vec![token_fingerprint(&config.refresh_token)]
+        });
         let refresh_token = std::mem::take(&mut config.refresh_token);
         let last_disk_token = config
             .refresh_token_path
@@ -171,7 +188,8 @@ impl OAuthCredentialSource {
             }),
             sidecar_open: Arc::new(Semaphore::new(1)),
             token_read: Arc::new(Semaphore::new(1)),
-            identity,
+            identity_parts,
+            lineage,
         });
         inner.refresh().await?;
         let task = tokio::spawn(background(Arc::downgrade(&inner)));
@@ -202,7 +220,10 @@ impl CredentialSource for OAuthCredentialSource {
     }
 
     fn account_identity(&self) -> Option<AccountIdentity> {
-        Some(self.inner.identity.clone())
+        Some(
+            AccountIdentity::from_coordinates(self.inner.identity_parts.iter().cloned())
+                .with_lineage(self.inner.lineage.load().iter().cloned()),
+        )
     }
 }
 
@@ -224,6 +245,31 @@ impl Inner {
         state.result = result;
         self.generation.fetch_add(1, Ordering::Release);
         result
+    }
+
+    /// Record that this source now owns `token`: the file's token it started
+    /// from, a rotation it received, or a token a reload read from the file.
+    /// A rebuild compares the lineages, so the token this build writes for the
+    /// same login matches the one the next build reads, while a token the
+    /// operator dropped in from another login shares none. Only fingerprints
+    /// are kept.
+    fn note_token(&self, token: &str) {
+        let fingerprint = token_fingerprint(token);
+        let current = self.lineage.load();
+        if current.iter().any(|owned| owned == &fingerprint) {
+            return;
+        }
+        let mut next = Vec::with_capacity(current.len() + 1);
+        next.extend(current.iter().cloned());
+        next.push(fingerprint);
+        // A rebuild compares against the token the previous build wrote last;
+        // older fingerprints only lengthen the list.
+        const KEEP: usize = 8;
+        if next.len() > KEEP {
+            let excess = next.len() - KEEP;
+            next.drain(..excess);
+        }
+        self.lineage.store(Arc::new(next));
     }
 
     async fn refresh_shared(&self, state: &mut RefreshState) -> Result<(), AuthError> {
@@ -289,12 +335,17 @@ impl Inner {
             return Ok(false);
         };
         let token = raw.trim_end_matches(['\r', '\n']);
-        // An unchanged file can be behind memory after a failed write.
         if raw.len() as u64 > MAX_TOKEN_FILE_BYTES
             || token.is_empty()
             || !token.bytes().all(|byte| byte.is_ascii_graphic())
-            || state.last_disk_token.as_deref() == Some(token)
         {
+            return Ok(false);
+        }
+        // The token the file holds now is one this login owns, whichever
+        // build wrote it; a rebuild reads the same one and carries the spend.
+        self.note_token(token);
+        // An unchanged file can be behind memory after a failed write.
+        if state.last_disk_token.as_deref() == Some(token) {
             return Ok(false);
         }
         state.last_disk_token = Some(token.to_owned());
@@ -332,6 +383,7 @@ impl Inner {
                     Ok(Ok(()))
                 ) {
                     state.last_disk_token = Some(state.refresh_token.clone());
+                    self.note_token(&state.refresh_token);
                 }
             }
         }
@@ -445,6 +497,15 @@ impl Inner {
 
 fn persist_token(path: &Path, token: &str) -> std::io::Result<()> {
     llmux_types::atomic_write(path, token.as_bytes())
+}
+
+/// A stable, non-reversible name for a refresh token. An account identity may
+/// be compared but never shown, and the token itself is a secret.
+fn token_fingerprint(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(token.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
 }
 
 async fn lock_token_file(path: PathBuf, permit: OwnedSemaphorePermit) -> Option<fs::File> {
@@ -1123,6 +1184,11 @@ mod tests {
             config.refresh_token_path = Some(path.to_path_buf());
             OAuthCredentialSource::start(config)
         };
+        let same = |left: &OAuthCredentialSource, right: &OAuthCredentialSource| {
+            left.account_identity()
+                .unwrap()
+                .same_account(&right.account_identity().unwrap())
+        };
         let first = source(&one).await.unwrap();
         let second = source(&one).await.unwrap();
         // The exchange wrote a rotated token back into the shared file.
@@ -1132,8 +1198,22 @@ mod tests {
             "the second source must have rotated the shared sidecar"
         );
         assert!(first.current().unwrap() != second.current().unwrap());
-        assert!(first.account_identity() == second.account_identity());
+        assert!(
+            same(&first, &second),
+            "two builds of one rotating login name one account"
+        );
         let elsewhere = source(&two).await.unwrap();
-        assert!(first.account_identity() != elsewhere.account_identity());
+        assert!(
+            !same(&first, &elsewhere),
+            "a different file names a different account"
+        );
+        // A token this login never owned, dropped into the same file by another
+        // sign-in, is a different account even though the path is unchanged.
+        std::fs::write(&one, "another-login").unwrap();
+        let replacement = source(&one).await.unwrap();
+        assert!(
+            !same(&first, &replacement),
+            "a replacement login at the same file starts fresh"
+        );
     }
 }

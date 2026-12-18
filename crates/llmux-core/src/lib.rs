@@ -1178,12 +1178,22 @@ struct UpstreamAccount<'a> {
     identity: Option<AccountIdentity>,
 }
 
+/// Whether two optional account identities stand for one account. Two absent
+/// identities are equal, as before; a present one is asked whether it names
+/// the same account, which for a rotating login also checks the token lineage.
+fn same_identity(left: &Option<AccountIdentity>, right: &Option<AccountIdentity>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same_account(right),
+        _ => left == right,
+    }
+}
+
 impl UpstreamAccount<'_> {
     fn same_as(&self, previous: &Self) -> bool {
         self.credential == previous.credential
             && self.provider == previous.provider
             && same_base_endpoint(self.base_url, previous.base_url)
-            && self.identity == previous.identity
+            && same_identity(&self.identity, &previous.identity)
     }
 }
 

@@ -31,14 +31,25 @@ pub enum AuthMaterial {
 
 /// What a rebuild compares to decide whether two credential sources stand for
 /// the same upstream account. A source that rotates its bearer names the
-/// account by coordinates that do not rotate with it; every other source falls
-/// back to the material it sends.
+/// account by coordinates that do not rotate with it, plus the fingerprints of
+/// the rotating tokens it has owned; every other source falls back to the
+/// material it sends. `same_account` answers the runtime question, while
+/// equality compares the two snapshots exactly.
 ///
 /// Deliberately not `Debug` or `Display`: an identity may hold a secret, so it
 /// may only ever be compared.
 #[derive(Clone, PartialEq)]
 pub struct AccountIdentity {
     parts: Vec<IdentityPart>,
+    /// Fingerprints of the rotating credential tokens a source has owned,
+    /// newest last: the token it read when it started and every rotation it
+    /// received afterwards. A source whose token lives in a file the operator
+    /// can replace declares one so a rebuild can tell its own rotation from
+    /// another login dropped into the same file. Only fingerprints are kept:
+    /// the lineage is compared, never shown. `None` means the source names no
+    /// lineage and is compared by its coordinates alone; `Some` empty means it
+    /// has read no token it can prove, which never stands in for another login.
+    lineage: Option<Vec<Arc<str>>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -53,6 +64,7 @@ impl AccountIdentity {
     pub fn from_material(material: AuthMaterial) -> Self {
         Self {
             parts: vec![IdentityPart::Material(material)],
+            lineage: None,
         }
     }
 
@@ -64,6 +76,36 @@ impl AccountIdentity {
                 .into_iter()
                 .map(|part| IdentityPart::Coordinate(part.into()))
                 .collect(),
+            lineage: None,
+        }
+    }
+
+    /// Declare the fingerprints of the credential tokens the source has owned,
+    /// which also says the source names accounts by its token lineage, not by
+    /// its coordinates alone.
+    pub fn with_lineage(mut self, tokens: impl IntoIterator<Item = String>) -> Self {
+        self.lineage = Some(tokens.into_iter().map(Arc::from).collect());
+        self
+    }
+
+    /// Whether two identities name the same upstream account. The coordinates
+    /// must match. A source that declares a lineage must also share a token
+    /// with the other one, so the login that replaced a spent one never stands
+    /// in for it, and a source that can prove no token it read never carries
+    /// another login's spend. Two identities that declare none compare by
+    /// their coordinates alone, as before.
+    pub fn same_account(&self, other: &Self) -> bool {
+        if self.parts != other.parts {
+            return false;
+        }
+        match (&self.lineage, &other.lineage) {
+            (Some(owned), Some(theirs)) => {
+                owned.iter().any(|fingerprint| theirs.contains(fingerprint))
+            }
+            (None, None) => true,
+            // One side names a lineage and the other does not: neither is
+            // provably the same account, so the allowance starts fresh.
+            _ => false,
         }
     }
 }
