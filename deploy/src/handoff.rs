@@ -1064,7 +1064,7 @@ balance_consuming = true
         };
         assert_eq!(hosts, BTreeSet::from(["free.example.invalid".to_owned()]));
         assert!(
-            routes.get("metered-only").is_none(),
+            !routes.contains_key("metered-only"),
             "a metered-only model is no free route"
         );
     }
