@@ -235,6 +235,14 @@ so the shared park is kept rather than converged. Only the absence of a
 previously committed row, or a row of another cause, is the full manual
 recovery.
 
+The automatic-5xx channel is handed off through one runtime leg state file:
+the streak's park commits there, and that file's rows own its recovery. A
+reload pointing at a different state file SHALL NOT inherit the carried
+streak or park — none of the first file's rows committed there, so the
+carried park could be neither owned nor released; the replacement starts the
+channel fresh. Both generations having no state file is the memory-only
+channel the carry exists for.
+
 #### Scenario: Rebuild preserves a free leg's failure streak
 
 WHEN a free leg answers consecutive upstream 5xx below the automatic-park
@@ -297,6 +305,15 @@ its end in the runtime leg state file, and a poll or reload then applies the
 file
 THEN the shared automatic park converges to the row's new end, so the leg
 recovers at the shortened end even though the original end has not passed.
+
+
+#### Scenario: A reload pointing at a new state file starts fresh
+
+WHEN a free leg's automatic 5xx park has committed to one runtime leg state
+file and routing is rebuilt pointing at a different state file
+THEN the replacement executor starts a fresh consecutive-5xx count with no
+carried park, because the new file can neither own nor release the first
+file's outcome.
 
 #### Scenario: An unwritten threshold failure still carries across a rebuild
 

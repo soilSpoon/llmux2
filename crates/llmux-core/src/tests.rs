@@ -10403,6 +10403,32 @@ async fn a_shortened_committed_5xx_cooldown_ends_the_park_at_its_new_end() {
 }
 
 #[tokio::test]
+async fn a_reload_pointing_at_a_new_state_file_starts_the_5xx_channel_fresh() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first-leg-state.toml");
+    executor.set_leg_state_path(first.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&first).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+
+    // The reload points at another state file. None of the first file's
+    // rows ever committed there, so that file can neither own nor release
+    // the carried park: the replacement starts the channel fresh instead.
+    let second = dir.path().join("second-leg-state.toml");
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, None);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.set_leg_state_path(second);
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "a state file the park never committed to cannot own or release it"
+    );
+}
+
+#[tokio::test]
 async fn a_rebuilt_free_ledger_still_enforces_its_cap() {
     let (executor, adapter, _server) = fixture_with_leg_state_full_billing_recheck(
         ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 899),

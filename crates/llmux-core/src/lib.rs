@@ -2059,9 +2059,15 @@ impl Executor {
             .bindings
             .iter()
             .any(|binding| binding.server_5xx_parked_until.load(Ordering::Relaxed) != 0);
-        let same_state_path = has_server_5xx_park
-            && self.leg_state_path.is_some()
-            && self.leg_state_path == previous.leg_state_path;
+        // The automatic 5xx channel is handed off through one state file:
+        // the streak's park commits there, and that file's rows own its
+        // recovery. A reload pointing at another file must not inherit it —
+        // none of the first file's rows committed there, so the carried
+        // park could be neither owned nor released. Both executors having
+        // no state file is the memory-only channel this carry exists for.
+        let same_state_domain = self.leg_state_path == previous.leg_state_path;
+        let same_state_path =
+            has_server_5xx_park && self.leg_state_path.is_some() && same_state_domain;
         let mut confirmed_file = None;
         let _adopt_lock = if same_state_path {
             let path = self.leg_state_path.as_deref().expect("checked above");
@@ -2100,7 +2106,8 @@ impl Executor {
                     .limits
                     .adopt_fixed_usage(&previous_binding.limits, now);
             }
-            if matches!(dep.billing, Billing::Free | Billing::Included)
+            if same_state_domain
+                && matches!(dep.billing, Billing::Free | Billing::Included)
                 && matches!(previous_dep.billing, Billing::Free | Billing::Included)
                 && dep.upstream_model == previous_dep.upstream_model
             {
