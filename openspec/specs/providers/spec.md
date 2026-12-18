@@ -26,7 +26,19 @@ changes again, the gateway SHALL retry once with the changed token within the
 same refresh timeout. Grant timeouts on an adopted token SHALL NOT disable the
 credential, even across refreshes, until the token succeeds or is definitively
 rejected. A file that has not changed SHALL NOT supersede an in-memory rotation
-that could not be persisted.
+that could not be persisted. Using a changed token SHALL NOT claim it: the
+source SHALL record, under the same lock, which token each rotation replaced in
+a sidecar beside the file that holds fingerprints only, and a changed token
+SHALL join the source's account lineage only when those recorded edges walk
+back to a token it already owns. A token with no such chain (a sign-in that
+replaced the file) SHALL NOT join it. The sidecar SHALL be created only where
+nothing exists or where the file already holds this gateway's own edge list, and
+SHALL NOT replace any other file at that path, because another credential can
+name it as its secret. A rotation that echoes the token it was given SHALL
+record no edge, and a sidecar the gateway cannot write SHALL NOT prevent the
+rotated token from being stored. The token and its sidecar SHALL be read within
+the same refresh deadline, so a stalled sidecar cannot outlive the refresh that
+holds the token file's lock.
 
 #### Scenario: A shared OAuth token lock remains held at the refresh deadline
 
@@ -155,21 +167,61 @@ on that credit — even when every free leg is exhausted.
 
 ### Requirement: Runtime free-catalog discovery
 
-For a provider whose catalog marks its free models machine-readably, the
-gateway SHALL discover additions and removals at runtime from
-`[[free_catalogs]]` entries rather than operator-edited per-model config.
-Each entry names a `kind` whose parsing rule is fixed in code (OpenCode Zen
-first, Kilo second); a catalog URL is HTTPS or loopback HTTP and SHALL never
-be `openrouter.ai` or its subdomains. The fetcher SHALL fail closed: only a
-model whose free signal is explicit in the provider's own metadata (Zen: chat
-type with an explicit zero input and output price, any stated cache price
-zero; Kilo: an explicit `isFree` true with no expiry at or before now) may be
-registered as a `billing = "free"` leg, and a missing, ambiguous or
-unparseable signal SHALL never register. The last known good discovered set
-SHALL be persisted beside the config file and a failed or malformed fetch
-SHALL leave routing exactly as it was. Generated names SHALL yield to the
-written config: a static model or deployment of the same name wins and the
-discovered duplicate is skipped.
+For a provider whose catalog terms permit external free routing and whose
+catalog marks those models machine-readably, the gateway SHALL discover
+additions and removals at runtime from `[[free_catalogs]]` entries rather than
+operator-edited per-model config. Each eligible entry names a `kind` whose
+parsing rule is fixed in code (Kilo or OrcaRouter's anonymous free package);
+a catalog URL is HTTPS or loopback HTTP and SHALL never be `openrouter.ai` or
+its subdomains. The fetcher SHALL fail closed: only a model whose free signal
+is explicit in the provider's own metadata (Kilo: an explicit `isFree` true
+with no expiry at or before now; OrcaRouter: a `success` answer marking the
+package active, an explicit `is_free_tier` true, and a non-empty `free_alias`
+other than the package's own rotating `orcarouter/free`) may be registered as
+a `billing = "free"` leg, and a missing, ambiguous or unparseable signal SHALL
+never register. The last known good discovered set SHALL be persisted beside
+the config file and a failed or malformed fetch SHALL leave routing exactly as
+it was. Generated names SHALL yield to the written config: a static model or
+deployment of the same name wins and the discovered duplicate is skipped. An
+`orcarouter_free` entry whose discovered legs would dial the default
+`api.orcarouter.ai` gateway SHALL declare a credential: the package read stays
+anonymous, but that gateway requires a bearer key for inference, so a
+credential-less entry aimed there SHALL fail the config load instead of
+registering lanes no buyer can call. The host comparison SHALL normalize case
+and a trailing dot, as the openrouter host check already does. An
+operator-supplied `base_url` keeps its own auth policy.
+
+The legacy `opencode_zen` kind SHALL remain accepted for config compatibility,
+but SHALL NOT be polled or overlaid from cache: OpenCode's zero-price catalog
+does not grant external clients free-chat eligibility.
+
+A discovered lane SHALL carry the limits its catalog states, so a catalog edit
+can cap or end an offer with no code edit. For OrcaRouter's free package, the
+package-level `claim_end` SHALL become the lane's `expires_at` (a positive
+epoch second, rendered as RFC 3339): an absent, null or zero value SHALL mean
+"no end stated", and a value at or before now, negative, fractional or of a
+type the parser does not expect SHALL register nothing rather than keep an
+expired lane. A positive per-alias `minute_limit` SHALL become the leg's
+`quota.rpm`, and a positive `daily_limit` SHALL become one fixed `requests`
+window of 86,400 seconds anchored at the epoch so every reset falls on UTC
+midnight, with the default parking level. A zero cap SHALL mean "no cap stated"
+and register exactly as an uncapped lane did before, and a negative,
+fractional, string, bool or otherwise unreadable cap SHALL skip that entry,
+never fall back to unlimited and never invent a zero budget.
+
+#### Scenario: A catalog edit caps a discovered lane
+
+WHEN the free package states `minute_limit` 10 and `daily_limit` 500 for an
+alias
+THEN the next rebuild registers that lane with `rpm = 10` and one daily
+`requests` window of 500 that resets at UTC midnight, with no config edit.
+
+#### Scenario: A catalog end removes a discovered lane
+
+WHEN the free package states a `claim_end` that has passed, or a value the
+parser cannot read
+THEN that package registers no lanes and routing drops them at the next poll,
+instead of keeping a lane the catalog no longer backs.
 
 #### Scenario: A catalog addition appears without a config edit
 
@@ -189,45 +241,113 @@ logs the failure.
 WHEN a catalog entry carries a positive price, no price, or a non-chat type
 THEN it is never registered as a free leg.
 
-### Requirement: OpenCode CLI-shaped anonymous inference
+#### Scenario: OpenCode free discovery remains inert
 
-An `opencode` deployment SHALL use the native provider adapter, accept
-`auth = "none"` with no credential, and default to
-`https://opencode.ai/inference/openai/v1` when `base_url` is omitted. The
-adapter SHALL reproduce the pinned OpenCode CLI v2.4.2 request shape recorded in
-its embedded protocol artifact: the official leading system prompt followed by
-caller system content, caller tools, OpenAI Chat Completions fields with
-`stream_options.include_usage`, `max_completion_tokens` rather than
-`max_tokens`, no `store` or `prompt_cache_key`, the anonymous public bearer, and
-the recorded CLI identity header set. It SHALL support OpenAI Chat Completions
-passthrough and SHALL pass OpenAI-shaped SSE data frames through without
-reordering, including fragmented tool calls and the `usage.opencode` billing
-block.
+WHEN an `opencode_zen` entry or its stale cache contains zero-priced chat
+models
+THEN the gateway does not poll or register those models, while other eligible
+catalog kinds continue to work.
 
-Free-tier quota evidence (`FreeUsageLimitError` in any supported envelope, or
-HTTP 402) SHALL be classified as exhausted quota and SHALL NOT fall back to a
-billed or OmniRoute leg for any caller, including an unrestricted key.
+#### Scenario: A credential-less OrcaRouter entry cannot register
+
+WHEN an `orcarouter_free` entry names no `credential` and no `base_url`
+override
+THEN the config load fails because the default gateway requires a bearer key,
+and no anonymous OrcaRouter leg is registered.
+
+### Requirement: OpenCode requests use ordinary gateway identity
+
+An `opencode` deployment SHALL use the OpenAI-compatible Chat Completions
+adapter and default to `https://opencode.ai/inference/openai/v1` when
+`base_url` is omitted. The adapter SHALL pass configured authentication
+normally and SHALL NOT add the public bearer, OpenCode client identity headers,
+derived session or project identifiers, or a pinned first-party system prompt.
+Caller messages and tools SHALL NOT be replaced by OpenCode-specific rewrites,
+and OpenAI-shaped SSE data frames SHALL pass through without reordering,
+including fragmented tool calls and the `usage.opencode` billing block.
+
+Provider quota evidence (`FreeUsageLimitError` in any supported envelope, or
+HTTP 402/429) SHALL be terminal and SHALL NOT fall back to a billed or
+OmniRoute leg for any caller, including an unrestricted key.
 For request formats the leg supports, the terminal quota cooldown SHALL
 include any leg-local reset-less 402 cooldown or park without changing the
 credential cooldown. The gateway SHALL NOT advertise a retry time earlier
 than the terminal quota cooldown based on a billed or fallback leg that
-the cooldown blocks. A 403
-free-tier client-gate refusal SHALL be surfaced to the caller rather than
-treated as a refreshable credential failure. Image inputs SHALL fail as a
-terminal invalid request before any upstream call or fallback because
-`big-pickle` has no image input support. This provider-contract refusal SHALL
-NOT use per-leg unsupported-conversion fallback; ordinary conversion
-incompatibility remains non-terminal for other providers. Client cancellation
-SHALL close the upstream response
-without a compensating request or immediate replay. The adapter SHALL NOT claim
-that the provider's free-tier admission gate is proven; the embedded artifact
-records only the pinned public CLI shape.
+the cooldown blocks. A 403 client-gate refusal SHALL be surfaced to the caller
+rather than treated as a refreshable credential failure. Image inputs SHALL
+fail as a terminal invalid request before any upstream call or fallback
+because the OpenCode chat contract does not accept them. This provider-contract
+refusal SHALL NOT use per-leg unsupported-conversion fallback; ordinary
+conversion incompatibility remains non-terminal for other providers. Client
+cancellation SHALL close the upstream response without a compensating request
+or immediate replay. A zero-price model listing or an `auth = "none"`
+deployment SHALL NOT be treated as proof of external free-tier eligibility.
 
-#### Scenario: Anonymous deployment opt-in
+A static free deployment to `opencode.ai`, or an `opencode` free deployment
+using an `/inference/` base path, SHALL be excluded before transmission and
+shall not count as free supply. A model whose deployments are only restricted
+OpenCode free routes and billed fallbacks SHALL not be listed or routed. If
+another eligible route keeps the model routable, a billed fallback SHALL not
+silently replace the restricted route; equal-priority affinity SHALL be
+computed only across routable candidates. Explicit billed non-fallback
+OpenCode routes and other eligible provider routes SHALL remain available.
+When a model has configured upgrades, its upgrade-aware free-before-billed
+ordering SHALL remain active even if every upgrade deployment is restricted.
+Restricted routes and billed fallbacks excluded from routing SHALL also be
+excluded from context-limit and retry-recovery candidate calculations.
+
+#### Scenario: An eligible fallback remains available without paid fallback
+
+WHEN a model has a restricted OpenCode free route, a billed fallback, and an
+eligible non-billed fallback
+THEN the restricted route and billed fallback are not sent, while the
+non-billed fallback remains routable.
+
+#### Scenario: Restricted routes do not consume affinity slots
+
+WHEN equal-priority eligible routes share a routing group with a restricted
+OpenCode free route
+THEN the restricted route is excluded before affinity rotation, so it does
+not bias the eligible routes' starting slots.
+
+#### Scenario: Restricted upgrades do not restore billed priority
+
+WHEN a model has a configured upgrade set containing only restricted OpenCode
+free routes, an eligible free direct route, and a higher-priority billed direct
+route
+THEN the eligible free route is tried first and a successful request does not
+send the billed route.
+
+#### Scenario: A blocked billed fallback does not widen the context limit
+
+WHEN a prompt exceeds the eligible free route's context limit but fits only a
+billed fallback behind a restricted OpenCode free route
+THEN middle-out preflight uses the eligible route's context limit and does not
+treat the blocked fallback as a reason to skip shortening.
+
+#### Scenario: A blocked billed fallback does not set the retry hint
+
+WHEN the eligible free route is rate limited and its billed fallback is blocked
+by a restricted OpenCode free route
+THEN the blocked fallback does not contribute a zero-duration retry hint.
+
+#### Scenario: Anonymous deployment does not imply free eligibility
 
 WHEN a deployment sets `provider = "opencode"` and `auth = "none"`
 THEN the configuration loads without a credential and uses the OpenCode base
-URL if none is configured.
+URL if none is configured, but the request does not impersonate the OpenCode
+client or create free catalog eligibility.
+
+#### Scenario: Paid OpenCode route keeps configured authentication
+
+WHEN an explicit paid `opencode` deployment has a configured credential
+THEN the adapter sends that credential and no first-party client identity.
+
+#### Scenario: Restricted trial lanes stay out of the general free sample
+
+WHEN the free-provider example is loaded
+THEN it contains no OpenCode free route or NVIDIA hosted trial route, while
+other eligible providers remain configured.
 
 #### Scenario: Existing configuration remains inert
 
@@ -248,13 +368,56 @@ WHEN a deployment uses the `deepai_code` provider kind
 THEN the gateway SHALL send the credential as `Api-Key`, never as
 Authorization, and SHALL forward the deployment's configured
 `x-deepai-code-theos` header unchanged, because the lane refuses a request
-without it.
+without it. A client-version tracker MAY supply that value: the deployment's
+configured value is sent when the tracker has none, and the tracker value is
+sent in its place when it has one.
 AND a `403` whose code or type is `theos_exhausted` SHALL be classified as a
 spent credential quota rather than an unusable credential, while
 `theos_insufficient` SHALL be classified as deployment-scoped quota exhaustion.
 When the error carries the lane's RFC3339 `refresh_at`, that timestamp SHALL be
-the reset hint. `social_login_required` and `machine_required` SHALL remain
-credential refusals.
+the reset hint. `social_login_required` SHALL remain a credential refusal.
+AND the check-in and proof refusals `machine_required` and `check_in_refused`
+SHALL park that leg as `not_provisioned` with the detail
+`checkin_proof_required`, while `machine_bound`, `network_bound`, and a `401`
+`not_available` or `not_available_region` SHALL park it with the detail
+`not_provisioned`. Neither refusal is a credential failure and neither retries
+with the same lane. The request log's leg `error_detail` SHALL carry that
+detail, so a park names the missing check-in proof and is not read as a plan
+refusal.
+
+#### Scenario: Check-in header slot is empty by default
+
+WHEN a client-version tracker supplies no check-in or proof header
+THEN the adapter SHALL add none, and the request carries only the deployment's
+configured headers, so an unwired slot sends exactly what the deployment
+states.
+
+#### Scenario: A release's proof helper is read from its bundle
+
+WHEN the release feed names an app version that has not been recorded
+THEN the gateway SHALL read the lane constant and the proof helper's SHA-256
+from that release's bundle, not from a configured model name or a byte scan of
+the zip. The bundle SHALL be walked to its `app.asar` entry, the entry inflated
+once, and the helper's bytes taken at the path the asar header names: the fixed
+path `apps/desktop/prod-resources/resource-monitor/t3-resource-monitor`. A
+release that moves or leaves out the helper SHALL yield no hash rather than a
+hash of another file that carries the name; the tree copy outside the asar is a
+different file and is not the baseline.
+AND the helper hash SHALL be recorded on the read that saw the release, and a
+change from the previous release SHALL be reported once, by the poll that sees
+it, ahead of any `426`. Later polls of the same release SHALL NOT report the
+change again.
+AND a state file written before the helper was read SHALL be completed once: the
+next poll of the same release SHALL read the bundle to record the baseline,
+after which polls of that release skip the download.
+AND the download SHALL accept the release's whole size: a published `0.3.60`
+bundle is 398,799,583 bytes, and a read SHALL NOT stop below the bundle reader's
+own limit.
+
+> Note: this reader follows no HTTP redirects, and the public release bundle URL
+> currently answers `307`; a live refresh therefore does not observe a release
+> until that is addressed separately. The bundle format above is the format the
+> published `0.3.60` release has.
 
 #### Scenario: DeepAI text response
 
@@ -966,6 +1129,23 @@ WHEN two OAuth connections of the same provider are imported
 THEN the model carries one deployment per connection, each tracked against
 its own account quota window rather than a shared one.
 
+A deployment-scoped quota refusal parks the configured row only, unless the
+provider adapter's quota signal names one upstream model
+(`deployment_quota_parks_supply_unit`, default false). An adapter that opts in
+SHALL read the scope from the route identity — its own provider kind and an
+exact upstream model — never from a provider, model or endpoint list, so every
+alias of the same provider, credential, static headers, base URL and upstream
+model parks together. A catch-all `*` row forwards the request's own model and
+names no single unit, so it keeps the route-local cooldown.
+
+#### Scenario: A deployment quota signal parks by supply-unit identity
+
+WHEN an adapter classifies a provider refusal as deployment-scoped quota
+exhaustion and the route pins one exact upstream model
+THEN the refusal parks that supply unit rather than only the configured row,
+and a `*` row or an adapter that does not opt in keeps the route-local
+cooldown.
+
 ### Requirement: Persistent credential disable
 
 A credential MAY set `disabled = true`; the gateway SHALL treat it exactly
@@ -1059,6 +1239,33 @@ the Antigravity client, those scopes plus `cclog` and `experimentsandconfigs`,
 and `/oauth-callback`. Errors never include authorization URLs, tokens, client
 secrets, or endpoint response bodies.
 
+#### Scenario: A file-backed OAuth login names the account, not just the path
+
+WHEN an `oauth` credential sets `refresh_token = "file:<path>"`
+THEN the account a rebuild compares is that path plus the fingerprints of the
+refresh tokens the source owns: the token its config named (for this
+credential, the token the loader read from the file at start) and every
+rotation the token endpoint issued for a token it already owned. A token the
+file merely holds does not join the lineage: a sign-in that replaced the file
+leaves no trace, so a running build that reads and exchanges a replacement
+login's token before the reload still starts fresh after it. Gateways that
+share the file rotate the login in turn, so each rotation also records which
+token it replaced in a `<token>.lineage` sidecar beside the file, written under
+the same advisory lock and holding a bounded window of token fingerprints only
+(never a token), mode 0600. A changed token joins the lineage only when those
+edges walk back to a token this source owns; a chain that ends outside the
+lineage, an absent, unreadable, over-long or unrecognized sidecar, or a build
+that predates it proves nothing and starts fresh. The sidecar is best effort:
+a destination that cannot be replaced costs only the proof, never the rotated
+token, and an issuer that echoes the token it was given records no edge. A reload carries a leg's spent allowance
+only when the lineages share a token, so the gateway's own rotation and a
+peer's rotation of the shared login both keep their spent daily window, while a
+token the operator drops in from another sign-in starts fresh. Re-signing in as
+the same account at the same path may start fresh (an over-start), and a
+provider whose tokens carry no account claim is still named by this lineage
+rather than by an unverified claim. Tokens are kept as fingerprints only,
+never in errors or logs.
+
 #### Scenario: OAuth bearer comes from a configurable token response field
 
 WHEN an `oauth` credential sets `token_field` (default `access_token`)
@@ -1134,20 +1341,24 @@ WHEN the end-user feature is off or the request has no identifier
 THEN Anthropic still copies a client `user` into `metadata.user_id` and does not
 invent one.
 
-### Requirement: Single-shot Big Pickle probe harness
+### Requirement: Single-shot OpenCode probe harness
 
 The repository SHALL provide a development-only probe harness, separate from the
-gateway runtime, that builds its request through the merged OpenCode adapter and
-its pinned protocol artifact and sends at most one upstream request. It SHALL
-default to a dry run that opens no connection, require an explicit execute flag
-plus a run id and a validated target row, enforce a 20-second total timeout and
-a 10-second stream-idle timeout that may only be shortened, capture at most
-64 KiB of response data, and record redacted evidence with separate sha256
-values for the exact unredacted outbound bytes and the canonical redacted copy.
-It SHALL record exactly one design §6.7 terminal class and SHALL exit non-zero
-for every class other than `free zero-cost streaming success`. It SHALL NOT be
-wired into gateway config, keysync, runtime defaults, the server binary, or a
-deployment path, and it SHALL NOT retry or fall back.
+gateway runtime, that builds a standard OpenAI Chat Completions request through
+the OpenCode adapter without client impersonation and sends at most one
+upstream request. An execute request SHALL set
+`stream_options.include_usage = true` so endpoints that emit usage only when
+requested can provide the evidence the probe classifies. It SHALL default to a
+dry run that opens no connection,
+require an explicit execute flag plus a run id and a validated target row,
+enforce a 20-second total timeout and a 10-second stream-idle timeout that may
+only be shortened, capture at most 64 KiB of response data, and record redacted
+evidence with separate sha256 values for the exact unredacted outbound bytes
+and the canonical redacted copy. It SHALL record exactly one design §6.7
+terminal class and SHALL exit non-zero for every class other than
+`free zero-cost streaming success`. It SHALL NOT be wired into gateway config,
+keysync, runtime defaults, the server binary, or a deployment path, and it
+SHALL NOT retry or fall back.
 
 #### Scenario: Dry run opens no connection
 

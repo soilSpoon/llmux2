@@ -285,6 +285,36 @@ async fn listed(gateway: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// The catalog entries as `(id, billing)`. The deploy handoff counts
+/// canonical `billing = "free"` entries, so the label is part of the
+/// contract a free-only upgrade relies on, not decoration.
+async fn catalog(gateway: &str, key: &str) -> Vec<(String, String)> {
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::get(format!("{gateway}/v1/models"))
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let listing: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    listing["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["id"].as_str().unwrap().to_owned(),
+                entry["billing"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn models_listing_is_filtered_by_the_requesting_key_policy() {
     let (_dir, _remote, gateway, _seen) = fixture().await;
@@ -407,6 +437,196 @@ async fn free_only_key_sees_no_billed_only_models() {
     let response = client.request(messages("mixed", "ci-key")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(seen_models(&seen), ["up-mixed-free"]);
+}
+
+/// K at the HTTP boundary: a leg marked free whose provider meter draws a
+/// prepaid balance is money, so a free-only key must not see it in the
+/// catalog or reach it, while a key without the free-only policy still
+/// routes it.
+#[tokio::test]
+async fn balance_gate_a_free_only_key_does_not_see_or_reach_a_metered_free_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&metered_free_config(&remote.url(), dir.path())).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    // The free-only key is not offered the metered leg: it is absent from
+    // the list, and naming it is unknown (404) without an upstream call.
+    assert_eq!(listed(&gateway, "ci-key").await, ["free-servable"]);
+    assert_eq!(
+        listed(&gateway, "owner-key").await,
+        ["free-servable", "metered-free"]
+    );
+    // The aggregate label answers "is every non-fallback leg marked free",
+    // which is the deploy handoff's count (`billing = "free"` entries). A
+    // metered leg changes only the free-only offer, so an ordinary caller
+    // still reads the class the config states.
+    assert_eq!(
+        catalog(&gateway, "owner-key").await,
+        [
+            ("free-servable".to_owned(), "free".to_owned()),
+            ("metered-free".to_owned(), "free".to_owned())
+        ]
+    );
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let messages = |model: &str, key: &str| {
+        Request::post(format!("{gateway}/v1/chat/completions"))
+            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                json!({"model":model,"messages":[{"role":"user","content":"hi"}]}).to_string(),
+            )))
+            .unwrap()
+    };
+    let response = client
+        .request(messages("metered-free", "ci-key"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(seen.lock().unwrap().is_empty(), "no upstream call");
+
+    // Without the free-only policy the leg still serves, unchanged.
+    let response = client
+        .request(messages("metered-free", "owner-key"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(seen_models(&seen), ["up-metered-free"]);
+}
+
+/// Devin review: a model with one `billing = "free"` leg whose meter draws a
+/// prepaid balance and one unmarked free leg still answers a free-only chat
+/// through the unmarked leg. The deploy handoff counts canonical
+/// `billing = "free"` entries, so the aggregate label must stay `free`:
+/// relabeling it `billed` reads as a lost free model on upgrade.
+#[tokio::test]
+async fn balance_gate_a_mixed_model_keeps_the_free_label_the_handoff_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let remote = TestServer::start(
+        Router::new()
+            .route("/v1/chat/completions", post(upstream))
+            .with_state(seen.clone()),
+    )
+    .await
+    .unwrap();
+    let gateway = TestServer::start(
+        llmux_server::app(
+            RuntimeConfig::parse(&mixed_free_config(&remote.url(), dir.path())).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let gateway = gateway.url();
+
+    assert_eq!(
+        catalog(&gateway, "ci-key").await,
+        [("mixed".to_owned(), "free".to_owned())]
+    );
+    assert_eq!(
+        catalog(&gateway, "owner-key").await,
+        [("mixed".to_owned(), "free".to_owned())]
+    );
+
+    // The metered leg is first in candidate order. A free-only key must skip
+    // it and still answer through the unmarked free leg.
+    let (status, _) = chat(&gateway, "ci-key", "mixed").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen_models(&seen), ["up-mixed-free"]);
+}
+
+fn mixed_free_config(url: &str, dir: &std::path::Path) -> String {
+    for (file, value) in [("owner", "owner-key"), ("ci", "ci-key")] {
+        std::fs::write(dir.join(file), value).unwrap();
+    }
+    let dir = dir.display();
+    format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/owner", "file:{dir}/ci"]
+
+[[server.key_policies]]
+key = "file:{dir}/ci"
+free_only = true
+
+[[models]]
+name = "mixed"
+[[models.deployments]]
+id = "mixed-metered"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-mixed-metered"
+billing = "free"
+balance_consuming = true
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+[[models.deployments]]
+id = "mixed-free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-mixed-free"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+"#
+    )
+}
+
+fn metered_free_config(url: &str, dir: &std::path::Path) -> String {
+    for (file, value) in [("owner", "owner-key"), ("ci", "ci-key")] {
+        std::fs::write(dir.join(file), value).unwrap();
+    }
+    let dir = dir.display();
+    format!(
+        r#"
+[server]
+client_keys = ["file:{dir}/owner", "file:{dir}/ci"]
+
+[[server.key_policies]]
+key = "file:{dir}/ci"
+free_only = true
+
+[[models]]
+name = "free-servable"
+[[models.deployments]]
+id = "free"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-free"
+billing = "free"
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+[[models]]
+name = "metered-free"
+[[models.deployments]]
+id = "metered"
+auth = "none"
+provider = "openai_compat"
+base_url = "{url}/v1"
+upstream_model = "up-metered-free"
+billing = "free"
+balance_consuming = true
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
+"#
+    )
 }
 
 /// The plain unknown-allowance case at the HTTP boundary: the free leg is

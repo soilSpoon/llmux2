@@ -11,7 +11,8 @@ use bytes::Bytes;
 use http::{header, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{
-    http_client, is_https_or_loopback_http, AuthError, AuthMaterial, CredentialSource, HttpClient,
+    http_client, is_https_or_loopback_http, AccountIdentity, AuthError, AuthMaterial,
+    CredentialSource, HttpClient,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -145,6 +146,16 @@ impl CredentialSource for DahlCredentialSource {
             .as_ref()
             .map(|token| token.auth.clone())
             .ok_or(AuthError::Unavailable)
+    }
+
+    /// The state file and the device fingerprint name the Dahl account; the
+    /// key recorded inside the file rotates.
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        Some(AccountIdentity::from_coordinates([
+            "dahl".to_owned(),
+            self.inner.config.state_path.display().to_string(),
+            self.inner.config.fingerprint.to_string(),
+        ]))
     }
 
     async fn refresh(&self) -> Result<(), AuthError> {

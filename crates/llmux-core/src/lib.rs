@@ -15,7 +15,7 @@ mod tests;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
-use http::{HeaderMap, HeaderValue, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper_util::{
     client::legacy::Client,
@@ -24,12 +24,13 @@ use hyper_util::{
 use limits::{
     CreditLedger, DeploymentLimits, Gate, ObservedSlot, Permit, Resetless402, Window, WindowSource,
 };
-use llmux_config::{BudgetGuard, RuntimeConfig};
+use llmux_config::{is_restricted_opencode_free_route, BudgetGuard, RuntimeConfig};
 use llmux_types::{
     leg_state::{park_until, LegStateFile, ParkReason},
-    provider, AuthMaterial, Billing, BuildError, CredentialSource, Deployment, DeploymentIdx,
-    FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState, ProviderAdapter,
-    ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment, SseEvent, Support, UpstreamError,
+    provider, AccountIdentity, AuthMaterial, Billing, BuildError, CredentialSource, Deployment,
+    DeploymentIdx, FreeQuotaLedger, GatewayRequest, GatewayResponse, InboundFormat, LegState,
+    ProviderAdapter, ProviderKind, ProviderRegistry, QuotaSpec, SpooledBody, SseCommitment,
+    SseEvent, Support, UpstreamError,
 };
 use machine::Outcome;
 pub use request_log::RequestLog;
@@ -249,6 +250,10 @@ impl Binding {
             .observed
             .spent_until(now)
             .map_or(ready, |reset| ready.max(reset));
+        let ready = self
+            .observed
+            .deployment_quota_until(now)
+            .map_or(ready, |reset| ready.max(reset));
         let wall = SystemTime::now();
         if let Some(until) = self.budget_parked_until(wall) {
             ready.max(now + until.duration_since(wall).unwrap_or_default())
@@ -280,9 +285,12 @@ impl Binding {
         {
             return Some(deny_reason(denial));
         }
-        self.limits
-            .cooldown_until(now)
-            .map(|_| SkipReason::Cooldown)
+        if self.limits.cooldown_until(now).is_some()
+            || self.observed.deployment_quota_until(now).is_some()
+        {
+            return Some(SkipReason::Cooldown);
+        }
+        None
     }
 
     fn quota_402_parked(&self, now: Instant) -> bool {
@@ -399,7 +407,11 @@ impl Binding {
 
 struct ModelOrder {
     next: AtomicUsize,
+    /// Direct route candidates after removing restricted OpenCode free legs
+    /// and billed fallbacks that could silently replace one.
+    routable_deployments: Box<[DeploymentIdx]>,
     groups: Box<[Range<usize>]>,
+    has_restricted_free_route: bool,
     /// Smallest deployment context window; requests within it skip per-deployment checks.
     min_context: u32,
     /// Whether any candidate is a free leg whose allowance the config does
@@ -450,6 +462,12 @@ pub struct Executor {
     /// balance): the resolved leg state file, or `None` when the build was
     /// given the state directly and names no path, so nothing is written.
     leg_state_path: Option<std::path::PathBuf>,
+    /// The model name each discovered leg's own answers stand for, keyed by
+    /// deployment id: pinned from the leg's first readable successful answer
+    /// and read back from the file beside the leg state file at build. A
+    /// written leg is not here; its registered `upstream_model` is its
+    /// identity.
+    observed_models: Mutex<HashMap<Arc<str>, Arc<str>>>,
     /// Free-limit ledgers (G6), one per `[[ledger]]` row of the state file,
     /// in file order. A deployment is covered by the row whose `id` is its
     /// own id, else its `shared_quota` family, else its credential.
@@ -540,6 +558,22 @@ fn auth_write_pending(path: &std::path::Path, key: &str) -> bool {
 fn auth_clear_pending(path: &std::path::Path, credential: &str) -> bool {
     let key = auth_pending_key("", Some(credential));
     park_lanes().lane(path).auth_clear_pending(&key)
+}
+
+/// The model names discovered legs answered under, read from the file beside
+/// the leg state file at `leg_state` (see `llmux_types::observed_models`).
+/// No path is no memory on disk; the names are then pinned per process.
+fn observed_models_from(leg_state: Option<&std::path::Path>) -> Mutex<HashMap<Arc<str>, Arc<str>>> {
+    let remembered = leg_state.map(|path| {
+        llmux_types::observed_models::read(&llmux_types::observed_models::path_for(path))
+    });
+    Mutex::new(
+        remembered
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, model)| (Arc::from(id.as_str()), Arc::from(model.as_str())))
+            .collect(),
+    )
 }
 
 /// A queued park row with the number of writes it has lost. A row gets
@@ -1109,6 +1143,69 @@ fn fits_output(dep: &Deployment, stream: bool, max_output_tokens: Option<u32>) -
             .is_none_or(|limit| max_output_tokens.is_none_or(|asked| asked <= limit))
 }
 
+/// The account a binding's credential speaks for, when it can name one now: a
+/// credential that cannot name its account is not provably the account it was,
+/// so it never stands in for another.
+fn account_identity(binding: &Binding) -> Option<AccountIdentity> {
+    binding
+        .auth
+        .as_ref()
+        .and_then(|source| source.account_identity())
+}
+
+/// Whether two base URLs name the same endpoint. The adapters join their path
+/// suffix onto `base.path().trim_end_matches('/')`, so a trailing slash reaches
+/// the same endpoint and must not read as a new account. Nothing else is
+/// normalized: a different scheme, host, port, query or spelling is a
+/// different upstream.
+fn same_base_endpoint(left: &Uri, right: &Uri) -> bool {
+    left.scheme_str() == right.scheme_str()
+        && left.authority() == right.authority()
+        && left.path().trim_end_matches('/') == right.path().trim_end_matches('/')
+        && left.query() == right.query()
+}
+
+/// The facts about one deployment that decide whether a rebuilt leg still
+/// stands for the same upstream account as the leg it replaces. A discovered
+/// leg's id comes from the catalog prefix and alias and never changes with the
+/// account behind it, so carrying usage on the id alone would hand a new
+/// account the spend of the old one. The leg id itself is compared by the
+/// caller, which owns the discovered-leg scope.
+struct UpstreamAccount<'a> {
+    credential: &'a str,
+    provider: &'a ProviderKind,
+    base_url: &'a Uri,
+    identity: Option<AccountIdentity>,
+}
+
+/// Whether two optional account identities stand for one account. Two absent
+/// identities are equal, as before; a present one is asked whether it names
+/// the same account, which for a rotating login also checks the token lineage.
+fn same_identity(left: &Option<AccountIdentity>, right: &Option<AccountIdentity>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same_account(right),
+        _ => left == right,
+    }
+}
+
+impl UpstreamAccount<'_> {
+    fn same_as(&self, previous: &Self) -> bool {
+        self.credential == previous.credential
+            && self.provider == previous.provider
+            && same_base_endpoint(self.base_url, previous.base_url)
+            && same_identity(&self.identity, &previous.identity)
+    }
+}
+
+fn upstream_account<'a>(dep: &'a Deployment, binding: &Binding) -> UpstreamAccount<'a> {
+    UpstreamAccount {
+        credential: &dep.credential,
+        provider: &dep.provider,
+        base_url: &dep.base_url,
+        identity: account_identity(binding),
+    }
+}
+
 impl Executor {
     pub fn validate(
         cfg: &RuntimeConfig,
@@ -1245,6 +1342,9 @@ impl Executor {
                 }
             }
         });
+        // The leg's own windows lead `windows`; the rest are scopes it
+        // shares, which a rebuild must not carry.
+        let local_len = local.len();
         let mut windows = local;
         windows.extend(key.iter().cloned());
         if let Some(family) = shared_group {
@@ -1259,18 +1359,17 @@ impl Executor {
             windows.extend(guard_windows.iter().cloned());
         }
         let gate = guard.map(|(_, gate)| gate.clone());
-        // `with_gate` would rebuild private local windows from `dep.quota`;
-        // pass only `concurrent` so the deduped route-local set is used.
+        // The route-local windows were built once above and deduped by
+        // route, so they are handed over as built; `local_len` records that
+        // they, and not the shared scopes after them, are the leg's own.
         let limits = Arc::new(match route {
             // Another account's leg of a route already seen: the route's
             // cooldowns, strikes and in-flight count, this account's windows.
-            Some(route) => route.on_route_of(windows, dep.quota.concurrent),
-            None => DeploymentLimits::with_gate(
-                QuotaSpec {
-                    concurrent: dep.quota.concurrent,
-                    ..Default::default()
-                },
-                &windows,
+            Some(route) => route.on_route_of(windows, local_len, dep.quota.concurrent),
+            None => DeploymentLimits::with_scoped_windows(
+                windows,
+                local_len,
+                dep.quota.concurrent,
                 gate,
             ),
         });
@@ -1491,8 +1590,13 @@ impl Executor {
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
                     consecutive_5xx: AtomicU32::new(0),
-                    resetless_402: matches!(dep.billing, Billing::Free | Billing::Included)
-                        .then(Arc::default),
+                    resetless_402: (matches!(dep.billing, Billing::Free | Billing::Included)
+                        && !is_restricted_opencode_free_route(
+                            &dep.provider,
+                            dep.billing,
+                            &dep.base_url,
+                        ))
+                    .then(Arc::default),
                     file_parked_until: Arc::new(AtomicU64::new(0)),
                     auth_parked_until: Arc::new(AtomicU64::new(0)),
                     limits: Self::shared_limits(
@@ -1516,7 +1620,12 @@ impl Executor {
                     key_peers: Arc::default(),
                     trip: trips.get(&dep.credential).cloned(),
                     stats: cfg.server.dashboard_key.is_some().then(Arc::default),
-                    free: dep.billing == Billing::Free,
+                    free: dep.billing == Billing::Free
+                        && !is_restricted_opencode_free_route(
+                            &dep.provider,
+                            dep.billing,
+                            &dep.base_url,
+                        ),
                 })
             })
             .collect::<Result<Box<[_]>, _>>()?;
@@ -1617,9 +1726,27 @@ impl Executor {
             .iter()
             .enumerate()
             .map(|(model_idx, model)| {
-                let mut start = 0;
-                let groups = model
+                let has_restricted_free_route = cfg.deployment_candidates(model_idx).any(|idx| {
+                    let dep = &cfg.deployments[idx.0 as usize];
+                    is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
+                });
+                let routable_deployments: Vec<DeploymentIdx> = model
                     .deployments
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        let dep = &cfg.deployments[idx.0 as usize];
+                        !is_restricted_opencode_free_route(
+                            &dep.provider,
+                            dep.billing,
+                            &dep.base_url,
+                        ) && !(has_restricted_free_route
+                            && dep.fallback
+                            && dep.billing == Billing::Billed)
+                    })
+                    .collect();
+                let mut start = 0;
+                let groups = routable_deployments
                     .chunk_by(|a, b| {
                         cfg.deployments[a.0 as usize].priority
                             == cfg.deployments[b.0 as usize].priority
@@ -1633,7 +1760,9 @@ impl Executor {
                     .collect();
                 ModelOrder {
                     next: AtomicUsize::new(0),
+                    routable_deployments: routable_deployments.into_boxed_slice(),
                     groups,
+                    has_restricted_free_route,
                     min_context: cfg
                         .deployment_candidates(model_idx)
                         .filter_map(|idx| cfg.deployments[idx.0 as usize].max_context)
@@ -1641,7 +1770,13 @@ impl Executor {
                         .unwrap_or(u32::MAX),
                     has_unknown_free: cfg.deployment_candidates(model_idx).any(|idx| {
                         let dep = &cfg.deployments[idx.0 as usize];
-                        dep.billing == Billing::Free && !free_allowance_stated_for(&cfg, dep)
+                        dep.billing == Billing::Free
+                            && !is_restricted_opencode_free_route(
+                                &dep.provider,
+                                dep.billing,
+                                &dep.base_url,
+                            )
+                            && !free_allowance_stated_for(&cfg, dep)
                     }),
                 }
             })
@@ -1654,6 +1789,7 @@ impl Executor {
             .pool_idle_timeout(Duration::from_secs(30))
             .retry_canceled_requests(false);
         let leg_state_path = cfg.server.leg_state_path.clone();
+        let observed_models = observed_models_from(leg_state_path.as_deref());
         // Read before `cfg` moves into the struct.
         let ledger_recheck = cfg.server.ledger_recheck;
         Ok(Self {
@@ -1669,6 +1805,7 @@ impl Executor {
             request_log: request_log.map(Arc::new),
             leg_state_file: Arc::new(ArcSwap::from_pointee(leg_state_file)),
             leg_state_path,
+            observed_models,
             ledgers,
             ledger_index: ledger_of,
             ledger_recheck,
@@ -1684,9 +1821,56 @@ impl Executor {
 
     /// The resolved leg state file the gateway writes runtime park rows to.
     /// The server sets it because it owns the default (next to the config
-    /// file); `None` writes nothing.
+    /// file); `None` writes nothing. The names discovered legs answered
+    /// under are remembered beside it, so setting the path re-reads them.
     pub fn set_leg_state_path(&mut self, path: std::path::PathBuf) {
+        self.observed_models = observed_models_from(Some(&path));
         self.leg_state_path = Some(path);
+    }
+
+    /// Carry the spent fixed-window budget of catalog-discovered legs from the
+    /// executor a reload replaces onto the one it builds. A catalog re-poll or
+    /// an operator reload rebuilds the windows from the config, and a
+    /// discovered leg has no ledger row to remember what it spent: without
+    /// this, a package that states a daily cap hands out a fresh allowance on
+    /// every rebuild. Only legs the new config marks as catalog-discovered
+    /// carry, so a written leg keeps today's behaviour; the windows themselves
+    /// decide whether the cap, anchor and window index still match.
+    ///
+    /// A discovered leg's id is built from the catalog prefix and alias, so it
+    /// survives an account swap: an operator who points the same catalog at
+    /// another credential reloads onto the same leg id, and the previous
+    /// account's spend belongs to it. The carry therefore also requires the
+    /// same upstream account — credential name, account identity, provider and
+    /// the endpoint the base URL reaches — and a leg that names a different
+    /// one starts fresh.
+    pub fn adopt_window_usage(&self, previous: &Executor) {
+        let now = Instant::now();
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
+            if !self.cfg.is_discovered_leg(&dep.id) {
+                continue;
+            }
+            let Some(index) = previous
+                .cfg
+                .deployments
+                .iter()
+                .position(|other| other.id == dep.id)
+            else {
+                continue;
+            };
+            let Some(previous_binding) = previous.bindings.get(index) else {
+                continue;
+            };
+            let previous_dep = &previous.cfg.deployments[index];
+            if !upstream_account(dep, binding)
+                .same_as(&upstream_account(previous_dep, previous_binding))
+            {
+                continue;
+            }
+            binding
+                .limits
+                .adopt_fixed_usage(&previous_binding.limits, now);
+        }
     }
 
     /// Record a spent balance on a leg in the runtime leg state file: a
@@ -1749,22 +1933,109 @@ impl Executor {
     /// Record a leg whose upstream says its model is gone (HTTP 410, or an
     /// answer the provider states is model_not_found) in the runtime leg
     /// state file: a parked row with reason gone and no end, because only
-    /// a catalog relist (or an operator dropping the row) revives it. The
-    /// in-memory park goes in the file's slot, the same one a poll clears
-    /// when the row leaves the file: the budget guard's slot would keep
-    /// the leg parked for the life of the process, which is the one thing
-    /// the row's recovery signal cannot end. Same writer and same merge
-    /// rule as the spent-balance row: an end already in the file is never
-    /// shortened.
+    /// a catalog relist (or an operator dropping the row) revives it.
     fn record_gone(&self, id: &str, upstream_model: &str) {
+        self.record_operator_park(id, upstream_model, ParkReason::Gone);
+    }
+
+    /// Record a leg whose only recovery is an operator in the runtime leg
+    /// state file: a parked row with `reason` and no end, because no timer
+    /// and no provider signal revives it. The in-memory park goes in the
+    /// file's slot, the same one a poll clears when the row leaves the
+    /// file: the budget guard's slot would keep the leg parked for the
+    /// life of the process, which is the one thing the row's recovery
+    /// signal cannot end. Same writer and same merge rule as the
+    /// spent-balance row: a park already in the file with a later end is
+    /// never shortened.
+    fn record_operator_park(&self, id: &str, upstream_model: &str, reason: ParkReason) {
         if let Some(idx) = self.binding_index(id) {
             self.bindings[idx]
                 .file_parked_until
                 .fetch_max(epoch_nanos(park_until(None)), Ordering::Relaxed);
         }
         if let Some(writer) = self.balance_spent_writer() {
-            writer.record(id, upstream_model, ParkReason::Gone, None);
+            writer.record(id, upstream_model, reason, None);
         }
+    }
+
+    /// Judge a successful free leg's own answer. The leg stands for the one
+    /// upstream model id it is registered as: an answer that reports a
+    /// different model means the alias now serves something else, so the
+    /// leg parks until an operator reviews it (fail-closed). Only a
+    /// readable report counts: absent, empty, non-string or unparseable
+    /// evidence parks nothing. A catch-all (`upstream_model = "*"`) and a
+    /// billed or included leg are not judged, and the buyer's answer is
+    /// never changed.
+    fn note_reported_model(&self, dep: &Deployment, reported: Option<&str>) {
+        if dep.billing != Billing::Free || dep.upstream_model.as_ref() == "*" {
+            return;
+        }
+        let Some(reported) = reported else {
+            return;
+        };
+        // A discovered leg is registered under a catalog alias, and no
+        // catalog publishes the name the upstream answers under: its own
+        // first success is that evidence. The name is remembered (on disk
+        // too) and every later answer is judged against it, so the first
+        // success cannot park the leg while a name that changes later still
+        // does. A written leg keeps the id in its config as its identity.
+        let discovered = self
+            .cfg
+            .is_discovered_leg(dep.id.as_ref())
+            .then(|| self.pin_observed_model(dep.id.as_ref(), reported));
+        let registered = discovered.as_deref().unwrap_or(dep.upstream_model.as_ref());
+        if names_registered_model(registered, reported) {
+            return;
+        }
+        self.record_operator_park(
+            dep.id.as_ref(),
+            dep.upstream_model.as_ref(),
+            ParkReason::CanonicalDrift,
+        );
+    }
+
+    /// The name a discovered leg's answers stand for: the remembered one
+    /// when the leg was seen before, else the name this answer reports,
+    /// remembered now. The file beside the leg state file is the memory that
+    /// outlives the process; one bounded read-and-write per leg, once, on
+    /// its first readable answer. A file that cannot be written falls back
+    /// to the process's own memory and says so, never parking the leg for
+    /// it: the next run pins again.
+    fn pin_observed_model(&self, id: &str, reported: &str) -> Arc<str> {
+        {
+            let pins = self
+                .observed_models
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(pin) = pins.get(id) {
+                return Arc::clone(pin);
+            }
+        }
+        let model = match self
+            .leg_state_path
+            .as_deref()
+            .map(llmux_types::observed_models::path_for)
+        {
+            Some(path) => match llmux_types::observed_models::remember(&path, id, reported) {
+                Ok(model) => model,
+                Err(err) => {
+                    eprintln!(
+                        "llmux: could not remember the model {id} answered under in {} ({err})",
+                        path.display()
+                    );
+                    reported.to_owned()
+                }
+            },
+            None => reported.to_owned(),
+        };
+        let mut pins = self
+            .observed_models
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        Arc::clone(
+            pins.entry(Arc::from(id))
+                .or_insert_with(|| Arc::from(model.as_str())),
+        )
     }
 
     /// The writer for a spent balance, owned by a stream that outlives the
@@ -1795,6 +2066,7 @@ impl Executor {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
         dep.billing == Billing::Free
+            && !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
             && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
             && self.free_allowance_stated_for(dep)
             // A leg a ledger meters lends free-only traffic an allowance
@@ -2500,6 +2772,10 @@ impl Executor {
                         .as_ref()
                         .and_then(|quota| quota.cooldown_until(now));
                     let upstream_cooldown = binding.limits.cooldown_until(now);
+                    // A shared supply-unit park can be the only reason an
+                    // alias is skipped, so the snapshot must report it too.
+                    let supply_cooldown = binding.observed.deployment_quota_until(now);
+                    let cooldown_end = local_cooldown.max(upstream_cooldown).max(supply_cooldown);
                     Some(
                         binding.stats.as_ref()?.snapshot(
                             &model.name,
@@ -2511,10 +2787,11 @@ impl Executor {
                                     .credential_config_disabled(dep.credential.as_ref()),
                                 credential_admin_enabled: self
                                     .credential_admin_enabled(dep.credential.as_ref()),
-                                cooldown_ms: local_cooldown
-                                    .max(upstream_cooldown)
+                                cooldown_ms: cooldown_end
                                     .map(|end| (end.duration_since(now).as_millis() as u64).max(1)),
-                                cooldown_scope: if local_cooldown > upstream_cooldown {
+                                cooldown_scope: if supply_cooldown.max(local_cooldown)
+                                    > upstream_cooldown
+                                {
                                     Some("deployment")
                                 } else {
                                     binding.limits.cooldown_scope(now)
@@ -2570,7 +2847,7 @@ impl Executor {
                 error_kind: Some(request_log::error_kind(error)),
                 last_upstream_error_kind: None,
                 build_error: None,
-                candidate_selection: None,
+                candidate_selection: self.refusal_selection(req),
                 quota_remaining: None,
                 usage: None,
             });
@@ -2911,9 +3188,28 @@ impl Executor {
             }
         };
 
+        // The model the upstream reported, read before the rewrite below:
+        // `restore_response_model` (main) would otherwise hide what the leg
+        // actually served. The judgement is about the upstream's model, not
+        // the SKU the buyer asked for.
+        let reported_before_rewrite = match &response {
+            GatewayResponse::Complete { status, body, .. } if status.is_success() => {
+                reported_model(body).map(str::to_owned)
+            }
+            _ => None,
+        };
+        let response = restore_response_model(req, response);
         let response = match response {
             GatewayResponse::Complete { .. } if !req.stream => {
-                if let GatewayResponse::Complete { headers, body, .. } = &response {
+                if let GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body,
+                } = &response
+                {
+                    if status.is_success() {
+                        self.note_reported_model(dep, reported_before_rewrite.as_deref());
+                    }
                     if let Some(id) = binding.adapter.upstream_request_id(headers, Some(body)) {
                         trace.upstream_request_id = Some(id);
                     }
@@ -2939,6 +3235,10 @@ impl Executor {
                         }
                     }
                 };
+                // The commit frame opens the answer: its own model report is
+                // the evidence this response carries before bytes reach the
+                // buyer, and the buyer's stream is passed through unchanged.
+                self.note_reported_model(dep, reported_model(first.data.as_bytes()));
                 let idle_timeout = self.cfg.server.request_timeout.min(dep.timeout);
                 let cooldown = (
                     self.cfg.cooldown.default,
@@ -2946,6 +3246,7 @@ impl Executor {
                     self.cfg.cooldown.quota_max,
                 );
                 let billing = dep.billing;
+                let supply_scoped_model = binding.adapter.deployment_quota_parks_supply_unit(dep);
                 let resetless_402 = binding
                     .resetless_402
                     .as_ref()
@@ -3046,7 +3347,13 @@ impl Executor {
                             }
                             UpstreamError::DeploymentQuotaExhausted { reset_at, .. } => {
                                 cool_deployment(
-                                    &limits, *reset_at, cooldown.0, cooldown.1, cooldown.2,
+                                    &limits,
+                                    &observed,
+                                    supply_scoped_model,
+                                    *reset_at,
+                                    cooldown.0,
+                                    cooldown.1,
+                                    cooldown.2,
                                 );
                             }
                             UpstreamError::QuotaExhausted { reset_at, .. } => {
@@ -3071,7 +3378,7 @@ impl Executor {
                                     );
                                 }
                             }
-                            UpstreamError::NotProvisioned | UpstreamError::ClientVersion => {
+                            UpstreamError::NotProvisioned { .. } | UpstreamError::ClientVersion => {
                                 limits.mark_not_provisioned();
                             }
                             _ => {}
@@ -3186,6 +3493,31 @@ fn epoch_nanos(at: SystemTime) -> u64 {
     })
 }
 
+/// The model id an answer reports, when it names one: the `model` field of a
+/// complete body or a stream's first commit frame, and only when it is a
+/// non-empty string. An absent, empty, non-string or unparseable value is
+/// not evidence of a different model, and parks nothing.
+fn reported_model(body: &[u8]) -> Option<&str> {
+    #[derive(serde::Deserialize)]
+    struct Answer<'a> {
+        #[serde(default)]
+        model: Option<&'a str>,
+    }
+    serde_json::from_slice::<Answer<'_>>(body)
+        .ok()?
+        .model
+        .filter(|model| !model.is_empty())
+}
+
+/// Whether `reported` names the registered `upstream` model under the config's
+/// identity rules: another case or separator, the provider-qualified form, the
+/// `:free` price suffix, a `-fast`-style serving variant, and the approved eco
+/// pair all name one model. The normalization lives in `llmux-config` so the
+/// probe classifier, the config and this judgement cannot drift apart.
+fn names_registered_model(upstream: &str, reported: &str) -> bool {
+    llmux_config::same_serving_model(upstream, reported)
+}
+
 /// A refused admission is a cooldown when the deployment is cooling — even
 /// one that landed after the caller's own check — and a quota or concurrency
 /// limit otherwise.
@@ -3252,13 +3584,26 @@ fn park_account(limits: &DeploymentLimits, peers: &[Arc<DeploymentLimits>]) {
 
 fn cool_deployment(
     limits: &DeploymentLimits,
+    observed: &ObservedSlot,
+    supply_scoped_model: bool,
     reset_at: Option<SystemTime>,
     default: Duration,
     max: Duration,
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    limits.deployment_quota_limited(hint, default, max, quota_max);
+    let (_, park_until) = limits.deployment_quota_limited(hint, default, max, quota_max);
+    // A deployment-scoped quota belonging to one upstream model is the exact
+    // supply unit's, not the configured row's: every alias resolving to the
+    // same provider, credential, static headers, base URL and upstream model
+    // shares this park, while sibling models and other accounts keep serving.
+    // The park uses the refusal's own reset, never the route's existing
+    // maximum (a longer cooldown from another header variant is no part of
+    // this unit). An adapter that cannot name the unit (the `*` catch-all, or
+    // one that does not opt in) keeps the narrower route-local cooldown.
+    if supply_scoped_model {
+        observed.park_deployment_quota(park_until);
+    }
 }
 
 fn cool_credential(
@@ -3876,6 +4221,77 @@ fn draining_before_expiry(dep: &Deployment, now: SystemTime) -> bool {
                     .is_ok_and(|left| left <= DRAIN_BEFORE_EXPIRY)
         }
         None => false,
+    }
+}
+
+/// The `model` field an event reports, and the slot that holds it. An
+/// upstream chat event carries `model` at the root; an event translated for
+/// `/v1/messages` nests it under `message`, and one translated for
+/// `/v1/responses` nests it under `response`. Only a string value counts, so
+/// a content object that happens to have a `model` key is never treated as
+/// the served name.
+fn event_model_slot(value: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
+    if value.get("model").is_some_and(serde_json::Value::is_string) {
+        return value.get_mut("model");
+    }
+    for parent in ["message", "response"] {
+        let nested = value
+            .get(parent)
+            .and_then(|body| body.get("model"))
+            .is_some_and(serde_json::Value::is_string);
+        if nested {
+            return value.get_mut(parent).and_then(|body| body.get_mut("model"));
+        }
+    }
+    None
+}
+
+/// Restores the response `model` to the requested SKU when the eco leg
+/// answered with its own name (see `llmux_config::restored_response_model`).
+/// Complete bodies and stream events are both rewritten, including the
+/// envelopes `/v1/messages` and `/v1/responses` streams translate the
+/// upstream chat event into; any other upstream answer is left untouched.
+fn restore_response_model(req: &GatewayRequest, response: GatewayResponse) -> GatewayResponse {
+    let request_model = req.model.to_string();
+    let restore = move |data: &str| -> Option<String> {
+        let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
+        let served = event_model_slot(&mut value)?.as_str()?.to_string();
+        let restored = llmux_config::restored_response_model(&request_model, &served)?;
+        let slot = event_model_slot(&mut value)?;
+        *slot = serde_json::Value::String(restored.into());
+        Some(value.to_string())
+    };
+    match response {
+        GatewayResponse::Complete {
+            status,
+            headers,
+            body,
+        } => {
+            let rewritten = std::str::from_utf8(&body).ok().and_then(&restore);
+            match rewritten {
+                Some(body) => GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body: Bytes::from(body),
+                },
+                None => GatewayResponse::Complete {
+                    status,
+                    headers,
+                    body,
+                },
+            }
+        }
+        GatewayResponse::Stream(events) => GatewayResponse::Stream(Box::pin(events.map(
+            move |event: Result<SseEvent, UpstreamError>| {
+                event.map(|event| match restore(&event.data) {
+                    Some(data) => SseEvent {
+                        event: event.event,
+                        data,
+                    },
+                    None => event,
+                })
+            },
+        ))),
     }
 }
 

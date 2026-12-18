@@ -221,6 +221,13 @@ pub enum ChatRequestField {
     Provider,
     ServiceTier,
     WebSearchOptions,
+    /// The whole nested `extra_body` object: aggregators read the client
+    /// fallbacks and route hints inside it as the same spend knobs as the
+    /// top-level fields.
+    ExtraBody,
+    /// A top-level routing hint an aggregator accepts as a fallback/spend
+    /// knob.
+    Route,
 }
 
 #[derive(Debug)]
@@ -275,10 +282,10 @@ pub struct Deployment {
     /// The provider's meter shows a price on this leg's rows even though
     /// the leg is marked `free`: each call draws down a prepaid balance
     /// (OpenDesign `glm-5.4`, `hy4-flash`: "Not counted toward Coding Plan
-    /// quota", measured 2026-12-04) rather than an unlimited benefit. A
-    /// marker only in this change: routing, ordering and advertisement
-    /// still go by `billing`; the free/included/metered rule is the next
-    /// change. Read with the ledger cap, whose source is the dashboard
+    /// quota", measured 2026-12-04) rather than an unlimited benefit. The
+    /// free gate reads it through [`free_only_eligible`], so free-only
+    /// traffic never spends a balance; ordering and advertisement go by the
+    /// same answer. Read with the ledger cap, whose source is the dashboard
     /// reading time, as no API reports the balance.
     pub balance_consuming: bool,
 }
@@ -382,6 +389,22 @@ impl Billing {
             Self::OwnedSubscription => !free_only || owned_subscription,
         }
     }
+}
+
+/// Whether a leg is supply a free-only request could use: its billing class
+/// must pass the free gate, and a leg the provider's meter prices although
+/// it is marked free draws on a prepaid balance, so it is money rather than
+/// an allowance and no free supply. Every reader of the free gate — the
+/// router, the config's structural check and catalog, and the server's
+/// catalog and billing label — asks this one question, so a new billing
+/// class or a newly marked leg is placed by its answer, never by a
+/// hand-written name list.
+pub fn free_only_eligible(
+    billing: Billing,
+    balance_consuming: bool,
+    owned_subscription: bool,
+) -> bool {
+    billing.eligible(true, owned_subscription) && !balance_consuming
 }
 
 /// Account-wide ceiling for an owned subscription, sized to one person's use:

@@ -10,7 +10,8 @@
 //! - `SERVING_200`: at least one 200 in the window.
 //! - `ZERO_200_BLOCKED_BILLED`: no 200, and a free-declared leg that
 //!   free-only traffic cannot reach structurally (fallback, catch-all,
-//!   disabled credential, expired) — supply that is connected but hidden.
+//!   disabled credential, or expired) — supply that is connected but
+//!   hidden.
 //! - `MANUALLY_DISABLED`: a leg whose credential is `disabled = true` in
 //!   config. A person switched it off; the runtime never switches it back
 //!   on, and it is not a runtime park. When `free_only_eligible` is true
@@ -18,9 +19,12 @@
 //! - `ZERO_200_ERR`: no 200, and at least one failed leg in the window.
 //! - `ZERO_200_IDLE`: no 200 and no traffic in the window.
 //! - `BILLING_DISAGREES_WITH_PROVIDER`: a leg whose `billing` contradicts
-//!   the class its provider's metadata states for the model. Registered
-//!   free, it is advertised as free supply and can only answer a billing
-//!   error; registered billed, free-only routing never chooses it.
+//!   the class its provider's metadata states for the model, or a `free`
+//!   word on a leg the operator marked `balance_consuming` (the meter
+//!   prices what the word calls free; `free_only_eligible` is false).
+//!   Registered free, it is advertised as free supply and can only answer
+//!   a billing error; registered billed, free-only routing never chooses
+//!   it.
 //! - `ADVERTISED_NO_FREE_LEG`: a model name a free-only key's list
 //!   advertises that has no free leg for it. A name the key may serve on a
 //!   billed leg through `billed_allow` has supply and is not named.
@@ -147,7 +151,8 @@ pub struct Row {
     pub error_count_24h: u64,
     /// Whether free-only traffic can structurally reach this supply: a free
     /// billing marker on a non-fallback, non-catch-all leg whose credential
-    /// is enabled and not expired.
+    /// is enabled, that is not expired and that its provider's meter does
+    /// not price as drawing a prepaid balance.
     pub free_only_eligible: bool,
     /// Last error kind seen in the window, oldest to newest by log order.
     pub last_error_class: Option<String>,
@@ -286,8 +291,11 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                     .map(|error| error.class.clone());
                 // A free marker reaches free-only traffic from a regular
                 // leg whose credential is enabled and that is unexpired at
-                // the report's reference time. An unstated allowance lowers
-                // its rank; it no longer hides the leg.
+                // the report's reference time, and whose provider meter does
+                // not draw a prepaid balance: a marked leg the meter prices
+                // is money to the same gate routing uses, so the doctor must
+                // not call it reachable. An unstated allowance lowers its
+                // rank; it no longer hides the leg.
                 // Switched off by hand: every leg's credential is disabled
                 // in config. Checked before the traffic statuses because a
                 // leg that cannot run always has no traffic.
@@ -305,6 +313,7 @@ fn build_report(inventory: &ConfigInventory, traffic: &Traffic, now: OffsetDateT
                 // state is left out of the test for that row alone.
                 let free_only_eligible = deployments.iter().any(|dep| {
                     dep.billing == Billing::Free
+                        && !dep.balance_consuming
                         && !dep.fallback
                         && dep.upstream_model.as_ref() != "*"
                         && (manually_disabled
@@ -490,6 +499,72 @@ billing = "billed"
         assert!(
             report.is_err(),
             "a time before 1970 is a usage error, not a panic: {report:?}"
+        );
+    }
+
+    /// K: a leg marked `free` whose provider meter draws a prepaid balance is
+    /// money, so free-only traffic cannot reach it. The doctor reads the same
+    /// answer routing does and reports the leg as unreachable free supply,
+    /// instead of counting a priced leg as free supply the operator only has
+    /// to uncover. The row's status keeps the precedence the report already
+    /// had: a balance marker on a `free` word is a billing disagreement
+    /// (`ConfigInventory::billing_disagreements`), which outranks the
+    /// reachability status and names the mislabel more precisely.
+    #[test]
+    fn a_metered_free_marker_is_not_free_only_supply() {
+        let inventory = ConfigInventory::parse(
+            r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[models]]
+name = "metered"
+[[models.deployments]]
+id = "metered-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "metered-upstream"
+billing = "free"
+balance_consuming = true
+
+[[models]]
+name = "plain"
+[[models.deployments]]
+id = "plain-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "plain-upstream"
+billing = "free"
+"#,
+        )
+        .expect("the config loads");
+        let traffic = Traffic {
+            served: HashMap::new(),
+            errored: HashMap::new(),
+            last_error: HashMap::new(),
+        };
+        let report = build_report(&inventory, &traffic, OffsetDateTime::now_utc());
+        let row = |model: &str| {
+            report
+                .rows
+                .iter()
+                .find(|row| row.model == model)
+                .expect("the model has a row")
+        };
+        assert!(
+            !row("metered").free_only_eligible,
+            "a metered free marker is not reachable free supply"
+        );
+        assert_eq!(
+            row("metered").status,
+            Status::BillingDisagreesWithProvider,
+            "the balance marker on a `free` word is a billing disagreement"
+        );
+        assert!(
+            row("plain").free_only_eligible,
+            "an unmarked free leg stays reachable"
         );
     }
 }

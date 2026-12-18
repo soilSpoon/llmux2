@@ -32,6 +32,14 @@ pub trait ClientVersionTracker: Send + Sync {
     /// records it (state file included) before returning; an unconfigured one
     /// returns `Err(Unconfigured)` without touching anything.
     async fn refresh(&self) -> Result<Option<Arc<str>>, TrackerError>;
+
+    /// The check-in and proof headers a request carries, once the client has
+    /// checked in with the upstream. Empty until a check-in state exists:
+    /// nothing here imitates the app's check-in, and no value is invented.
+    /// Must not do network I/O.
+    fn checkin_headers(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
 }
 
 /// A tracker with no source. `current()` is always `None`, so adapters keep

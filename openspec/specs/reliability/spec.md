@@ -114,6 +114,26 @@ least `max_ms`), so a real reset horizon is not silently shortened to the
 backoff cap. An unhinted quota exhaustion keeps the estimate cap, and a reset
 reported by rate-limit headers uses the same quota cap.
 
+A deployment-scoped quota refusal stays local to the configured deployment row
+unless the provider adapter marks its quota signal as naming one upstream model
+(`deployment_quota_parks_supply_unit`, default false). When it does, the park
+belongs to the exact upstream supply unit — provider, credential, static
+headers, base URL and upstream model — so every configured alias of that unit
+is skipped for the same cooldown, including aliases whose local `quota` or
+`shared_quota` bindings differ. Sibling upstream models, other credentials and
+other endpoints stay eligible, and a `*` catch-all row keeps the route-local
+cooldown because it names no single unit.
+
+#### Scenario: A deployment quota park covers every alias of one supply unit
+
+WHEN one leg reports deployment-scoped quota exhaustion and its adapter marks
+that signal as supply-scoped, and a second configured alias of the same
+provider, credential, static headers, base URL and upstream model differs only
+in its local quota binding
+THEN both are skipped until the park ends and the second alias makes no
+upstream call, a leg on a sibling upstream model keeps serving, and the local
+limit windows of the leg that answered still apply as before.
+
 #### Scenario: A Cloudflare daily quota cools until UTC midnight
 
 WHEN a 429 body carries Cloudflare Workers AI's daily-quota signature — an

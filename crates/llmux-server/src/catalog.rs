@@ -139,7 +139,13 @@ pub(crate) fn listed_ids<'a>(
     config: &'a RuntimeConfig,
     live: Option<&HashSet<Arc<str>>>,
 ) -> Vec<&'a str> {
-    let mut ids: Vec<&str> = config.model_names.keys().map(AsRef::as_ref).collect();
+    let mut ids: Vec<&str> = config
+        .model_names
+        .iter()
+        .filter_map(|(id, &index)| {
+            (!config.has_only_restricted_opencode_free_routes(index)).then_some(id.as_ref())
+        })
+        .collect();
     if let Some(live) = live {
         ids.retain(|id| {
             let Some(&index) = config.model_names.get(*id) else {

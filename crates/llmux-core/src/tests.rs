@@ -107,6 +107,10 @@ impl ProviderAdapter for Adapter {
             .unwrap_or_else(|| dep.upstream_model.clone())
     }
 
+    fn deployment_quota_parks_supply_unit(&self, dep: &Deployment) -> bool {
+        llmux_types::pins_upstream_model(dep)
+    }
+
     async fn build_request(
         &self,
         req: &GatewayRequest,
@@ -360,6 +364,44 @@ async fn fixture_full_billing_cooldown(
     static_auth: [Option<&'static str>; 3],
     cooldown: llmux_config::CooldownConfig,
 ) -> Fixture {
+    fixture_full_billing_cooldown_configured(
+        errors,
+        refresh_fails,
+        max_context,
+        models,
+        shared_quota,
+        second_quota,
+        split_routes,
+        request_log,
+        expiry,
+        boost,
+        billing,
+        static_auth,
+        cooldown,
+        ProviderKind("test".into()),
+        |_, _| {},
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fixture_full_billing_cooldown_configured(
+    errors: Vec<UpstreamError>,
+    refresh_fails: bool,
+    max_context: [Option<u32>; 3],
+    models: &[(&str, &[u32])],
+    shared_quota: llmux_types::QuotaSpec,
+    second_quota: llmux_types::QuotaSpec,
+    split_routes: bool,
+    request_log: Option<std::path::PathBuf>,
+    expiry: [Option<SystemTime>; 3],
+    boost: [Option<(i32, SystemTime)>; 3],
+    billing: [Billing; 3],
+    static_auth: [Option<&'static str>; 3],
+    cooldown: llmux_config::CooldownConfig,
+    provider: ProviderKind,
+    configure: impl FnOnce(&mut RuntimeConfig, &llmux_testkit::TestServer),
+) -> Fixture {
     let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
     let served_status = status.clone();
     let wire_calls = Arc::new(AtomicUsize::new(0));
@@ -372,7 +414,7 @@ async fn fixture_full_billing_cooldown(
     .await
     .unwrap();
     let adapter = Arc::new(Adapter {
-        kind: ProviderKind("test".into()),
+        kind: provider,
         errors: Mutex::new(errors.into()),
         build_errors: Mutex::new(VecDeque::new()),
         observed: Mutex::new(None),
@@ -448,8 +490,9 @@ async fn fixture_full_billing_cooldown(
             balance_consuming: false,
         })
         .collect();
-    let cfg = RuntimeConfig {
+    let mut cfg = RuntimeConfig {
         free_catalogs: Box::new([]),
+        discovered_legs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
@@ -517,6 +560,7 @@ async fn fixture_full_billing_cooldown(
         budget_guards: Box::new([]),
         free_allowance_unknown: Box::new([]),
     };
+    configure(&mut cfg, &server);
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
     let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
@@ -548,6 +592,66 @@ async fn fixture_full_billing_cooldown(
         credential,
         server,
     )
+}
+
+async fn fixture_with_restricted_routes(
+    billing: [Billing; 3],
+    configure: impl FnOnce(&mut RuntimeConfig, &llmux_testkit::TestServer),
+) -> Fixture {
+    fixture_full_billing_cooldown_configured(
+        vec![],
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        billing,
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        configure,
+    )
+    .await
+}
+
+async fn fixture_with_restricted_billed_fallback(
+    errors: Vec<UpstreamError>,
+    max_context: [Option<u32>; 3],
+) -> Fixture {
+    fixture_full_billing_cooldown_configured(
+        errors,
+        false,
+        max_context,
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Free, Billing::Billed],
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            cfg.deployments[2].fallback = true;
+        },
+    )
+    .await
 }
 
 fn request() -> GatewayRequest {
@@ -936,6 +1040,165 @@ async fn expired_deployments_are_skipped() {
     let response = executor.execute(request()).await.unwrap();
     assert_eq!(response.deployment.as_ref(), "dep1");
     assert_eq!(response.attempts, 1);
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())]
+    );
+}
+
+#[tokio::test]
+async fn restricted_primary_does_not_fall_through_to_billed_before_free_fallback() {
+    let (executor, adapter, _, _server) = fixture_with_restricted_routes(
+        [Billing::Free, Billing::Billed, Billing::Free],
+        |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            cfg.deployments[1].fallback = true;
+            cfg.deployments[2].fallback = true;
+        },
+    )
+    .await;
+
+    let response = executor.execute(request()).await.unwrap();
+
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())],
+        "the restricted primary and billed fallback must not be sent"
+    );
+}
+
+#[tokio::test]
+async fn restricted_routes_do_not_consume_equal_priority_affinity_slots() {
+    let (executor, adapter, _, _server) =
+        fixture_with_restricted_routes([Billing::Free; 3], |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            for deployment in cfg.deployments.iter_mut() {
+                deployment.priority = 0;
+            }
+        })
+        .await;
+
+    for _ in 0..6 {
+        let response = executor
+            .execute(GatewayRequest {
+                client_key: None,
+                ..request()
+            })
+            .await
+            .unwrap();
+        assert_ne!(response.deployment.as_ref(), "dep0");
+    }
+
+    let calls = adapter.calls.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(
+        calls.iter().filter(|(id, _)| id.as_ref() == "dep0").count(),
+        0
+    );
+    assert_eq!(
+        calls.iter().filter(|(id, _)| id.as_ref() == "dep1").count(),
+        3
+    );
+    assert_eq!(
+        calls.iter().filter(|(id, _)| id.as_ref() == "dep2").count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn restricted_upgrade_does_not_put_a_higher_priority_billed_route_first() {
+    let (executor, adapter, _, _server) = fixture_full_billing_cooldown_configured(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free, Billing::Billed, Billing::Free],
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        |cfg, _| {
+            cfg.deployments[0].base_url =
+                "https://opencode.ai/inference/openai/v1".parse().unwrap();
+            cfg.deployments[1].priority = 0;
+            cfg.deployments[2].priority = 10;
+            cfg.model_upgrade_deployments
+                .insert(0, vec![DeploymentIdx(0)].into_boxed_slice());
+        },
+    )
+    .await;
+
+    let response = executor.execute(request()).await.unwrap();
+
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep2".into(), "0".into())],
+        "the restricted upgrade must not make the billed direct route win"
+    );
+}
+
+#[tokio::test]
+async fn restricted_billed_fallback_does_not_widen_middle_out_context_limit() {
+    let (executor, adapter, _, _server) =
+        fixture_with_restricted_billed_fallback(Vec::new(), [Some(800), Some(1_000), Some(5_000)])
+            .await;
+    let result = executor
+        .execute(GatewayRequest {
+            context_overflow: Some(ContextOverflow::MiddleOut),
+            ..sized_request(2_000, None)
+        })
+        .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("expected a context-length rejection for the eligible free route"),
+    };
+
+    assert!(
+        matches!(
+            &error,
+            GatewayError::ContextLengthExceeded {
+                limit: 1_000,
+                middle_out: true,
+                ..
+            }
+        ),
+        "the blocked billed fallback must not widen the eligible free route's limit: {error:?}"
+    );
+    assert!(adapter.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restricted_billed_fallback_does_not_supply_a_zero_retry_hint() {
+    let (executor, adapter, _, _server) = fixture_with_restricted_billed_fallback(
+        vec![UpstreamError::RateLimited {
+            retry_after: Some(Duration::from_secs(3)),
+        }],
+        [None; 3],
+    )
+    .await;
+    let result = executor.execute(request()).await;
+
+    let retry_after = match result {
+        Err(GatewayError::AllCandidatesExhausted {
+            attempts: 1,
+            retry_after: Some(retry_after),
+        }) => retry_after,
+        _ => panic!("expected exhaustion with the eligible free route's cooldown"),
+    };
+    assert!(retry_after > Duration::from_secs(2), "{retry_after:?}");
     assert_eq!(
         *adapter.calls.lock().unwrap(),
         vec![("dep1".into(), "0".into())]
@@ -1413,7 +1676,12 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
         ),
         ("426 client version", UpstreamError::ClientVersion),
         ("401 auth", UpstreamError::Auth { refreshable: false }),
-        ("403 not provisioned", UpstreamError::NotProvisioned),
+        (
+            "403 not provisioned",
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            },
+        ),
     ];
     for (name, error) in cases {
         // dep0 and dep1 share a credential; dep2 is on another. An account
@@ -1752,7 +2020,12 @@ async fn free_only_request_refused_by_a_provider_moves_to_the_next_free_leg_and_
         ),
         ("426 client version", UpstreamError::ClientVersion),
         ("401 auth", UpstreamError::Auth { refreshable: false }),
-        ("403 not provisioned", UpstreamError::NotProvisioned),
+        (
+            "403 not provisioned",
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            },
+        ),
         (
             "429 free quota spent (Arrearage 400 classifies the same)",
             UpstreamError::QuotaExhausted {
@@ -2086,7 +2359,9 @@ async fn context_preflight_ignores_parked_deployments() {
     // split_routes gives dep1 its own upstream model so dep0's missing
     // allowance parks only dep0's leg.
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [Some(4000), Some(100), Some(100)],
         &[("model", &[0, 1])],
@@ -2590,6 +2865,7 @@ async fn fixture_shared_group_credit(
         .collect();
     let cfg = RuntimeConfig {
         free_catalogs: Box::new([]),
+        discovered_legs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
@@ -3496,6 +3772,7 @@ fn a_credit_pool_with_a_budget_states_a_free_legs_allowance() {
     leg.shared_quota = Some("coding".into());
     let config = |pools: HashMap<Arc<str>, llmux_config::CreditPool>| RuntimeConfig {
         free_catalogs: Box::new([]),
+        discovered_legs: Box::new([]),
         model_allowed_keys: Default::default(),
         credential_disabled: Default::default(),
         server: llmux_config::ServerConfig {
@@ -4215,6 +4492,177 @@ async fn committed_stream_deployment_quota_cools_only_that_deployment_without_re
     assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn deployment_supply_quota_parks_every_alias_of_one_unit() {
+    let (mut executor, adapter, _, _server) =
+        fixture_supply_aliases(["upstream", "upstream", "other"]).await;
+    // The reset window is opened only after the fixture is ready, and the
+    // clock is paused, so only the explicit advance below can consume it:
+    // processing time cannot expire the park before the assertions run.
+    let reset = SystemTime::now() + Duration::from_millis(250);
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(reset),
+            body: Bytes::new(),
+        });
+
+    let first = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.deployment.as_ref(), "dep2");
+    let served = supply_calls(&adapter);
+    assert_eq!(
+        served,
+        ["dep0", "dep2"],
+        "the second alias of the refusing unit is skipped, not retried"
+    );
+
+    executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    let during = supply_calls(&adapter);
+    assert_eq!(
+        during,
+        ["dep0", "dep2", "dep2"],
+        "neither alias of the parked unit is retried while the supply park is active"
+    );
+
+    // The admin snapshot must report the alias as parked: it is skipped solely
+    // by the shared supply-unit deadline, not by a cooldown of its own row.
+    for binding in &mut executor.bindings {
+        binding.stats = Some(Default::default());
+    }
+    let stats = serde_json::to_value(executor.deployment_stats()).unwrap();
+    let cooldown = |id: &str| {
+        stats
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|dep| dep["id"] == id)
+            .unwrap()["cooldown_ms"]
+            .clone()
+    };
+    assert!(
+        cooldown("dep0").is_number(),
+        "the refusing row reports its park"
+    );
+    assert!(
+        cooldown("dep1").is_number(),
+        "the shared alias reports the same supply park"
+    );
+    assert!(cooldown("dep2").is_null(), "a sibling unit stays available");
+
+    tokio::time::advance(Duration::from_millis(350)).await;
+    let recovered = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.deployment.as_ref(),
+        "dep0",
+        "the unit becomes eligible again after its park expires"
+    );
+}
+
+#[tokio::test]
+async fn deployment_supply_park_is_only_for_deployment_quota_refusals() {
+    let (executor, adapter, _, _server) =
+        fixture_supply_aliases(["upstream", "upstream", "other"]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::RateLimited { retry_after: None });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        supply_calls(&adapter),
+        ["dep0", "dep1"],
+        "a rate limit cools only the deployed leg; the alias keeps serving"
+    );
+}
+
+#[tokio::test]
+async fn deployment_supply_park_keeps_catch_all_rows_route_local() {
+    let (executor, adapter, _, _server) = fixture_supply_aliases(["*", "*", "other"]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
+            body: Bytes::new(),
+        });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        supply_calls(&adapter),
+        ["dep0", "dep1"],
+        "a `*` row names no unit of its own, so its refusal leaves the alias eligible"
+    );
+}
+
+/// dep0 and dep1 resolve to one supply unit (provider, credential, static
+/// headers, base URL and upstream model) but bind different local quotas;
+/// dep2 is a separate unit that keeps serving.
+async fn fixture_supply_aliases(upstreams: [&str; 3]) -> Fixture {
+    fixture_shared_group(
+        &[("a", &[0, 1, 2])],
+        &[],
+        [None; 3],
+        ["first", "first", "second"],
+        upstreams,
+        [
+            Default::default(),
+            llmux_types::QuotaSpec {
+                rpm: Some(5),
+                ..Default::default()
+            },
+            Default::default(),
+        ],
+        None,
+    )
+    .await
+}
+
+fn supply_calls(adapter: &Adapter) -> Vec<String> {
+    adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect()
+}
+
 #[tokio::test]
 async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
     // The plan-missing error can arrive after the response commits: it must
@@ -4237,7 +4685,9 @@ async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
         .stream_errors
         .lock()
         .unwrap()
-        .push_back(UpstreamError::NotProvisioned);
+        .push_back(UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        });
     let routed = executor
         .execute(GatewayRequest {
             model: "a".into(),
@@ -4253,7 +4703,12 @@ async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
     let events: Vec<_> = events.collect().await;
     assert!(matches!(
         events.as_slice(),
-        [Ok(_), Err(UpstreamError::NotProvisioned)]
+        [
+            Ok(_),
+            Err(UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN
+            })
+        ]
     ));
     assert_eq!(adapter.calls.lock().unwrap().len(), 1, "no stream replay");
     assert!(executor.bindings[0].limits.not_provisioned());
@@ -4979,7 +5434,9 @@ async fn a_not_provisioned_deployment_is_skipped_until_reload() {
     // split_routes gives dep1 its own upstream model: a missing allowance on
     // dep0 parks only dep0, even though both draw on credential "first".
     let (mut executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [None; 3],
         &[("model", &[0, 1, 2])],
@@ -5027,7 +5484,9 @@ async fn a_not_provisioned_deployment_is_skipped_until_reload() {
 #[tokio::test]
 async fn an_all_not_provisioned_model_exhausts_immediately() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [None; 3],
         &[("model", &[0])],
@@ -5041,7 +5500,9 @@ async fn an_all_not_provisioned_model_exhausts_immediately() {
     .await;
     assert!(matches!(
         executor.execute(request()).await,
-        Err(GatewayError::Client(UpstreamError::NotProvisioned))
+        Err(GatewayError::Client(UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN
+        }))
     ));
     // Later requests short-circuit: no attempt, no retry hint.
     assert!(matches!(
@@ -5223,6 +5684,204 @@ async fn request_log_explains_zero_attempt_free_only_billed_skip() {
             "free_only": true,
             "skip_reasons": {"free_only_billed": 1},
         })
+    );
+}
+
+/// K: a leg marked free whose provider meter draws a prepaid balance is
+/// money, not an allowance. A free-only key must not reach it, and the
+/// request log must name why (J) instead of filing the refusal as an
+/// unclassified model.
+#[tokio::test]
+async fn balance_gate_a_free_only_request_never_uses_a_leg_that_spends_a_balance() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (mut executor, adapter, _credential, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].balance_consuming = true;
+    }
+
+    let error = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            ..request()
+        })
+        .await
+        .err()
+        .expect("a free-only request must not spend a prepaid balance");
+    assert!(
+        matches!(
+            &error,
+            GatewayError::AllCandidatesExhausted { attempts: 0, .. }
+        ),
+        "{error:?}"
+    );
+    let calls = adapter.calls.lock().unwrap().clone();
+    assert!(calls.is_empty(), "no leg was called: {calls:?}");
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0]["candidate_selection"],
+        serde_json::json!({
+            "total": 3,
+            "considered": 3,
+            "max_attempts": 4,
+            "free_only": true,
+            "skip_reasons": {"free_only_billed": 2, "free_only_balance_consuming": 1},
+        })
+    );
+}
+
+/// K's boundary: `Included` capacity is already paid for as a flat rate,
+/// so it stays free supply for a free-only key.
+#[tokio::test]
+async fn balance_gate_an_included_leg_still_serves_a_free_only_request() {
+    let (executor, adapter, _credential, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Included; 3],
+        [None; 3],
+    )
+    .await;
+
+    let response = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
+/// K's boundary: a request that is not free-only may still use a leg that
+/// draws a prepaid balance, exactly as before.
+#[tokio::test]
+async fn balance_gate_an_ordinary_request_still_uses_a_leg_that_spends_a_balance() {
+    let (mut executor, adapter, _credential, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].balance_consuming = true;
+    }
+
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep1");
+    assert_eq!(adapter.calls.lock().unwrap().len(), 1);
+}
+
+/// J: a refusal before routing carries a reason per candidate, and a name
+/// the config does not know carries none, so statistics can tell a
+/// structural free-only refusal from an unknown model.
+#[tokio::test]
+async fn balance_gate_a_free_only_refusal_records_why_each_leg_was_unusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requests.jsonl");
+    let (mut executor, _adapter, _credential, _server) = fixture_full_billing(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        Some(path.clone()),
+        [None; 3],
+        [None; 3],
+        [Billing::Billed, Billing::Free, Billing::Billed],
+        [None; 3],
+    )
+    .await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[1].balance_consuming = true;
+        // A catch-all lets `resolve_model` answer for a name `model_names`
+        // does not hold, but the server's pre-routing check never admits
+        // such a name. The refusal record for it must stay without
+        // candidates instead of borrowing the catch-all's supply.
+        cfg.catch_all = Some(0);
+    }
+
+    executor.record_refusal(
+        &GatewayRequest {
+            free_only: true,
+            ..request()
+        },
+        &GatewayError::UnknownModel,
+    );
+    executor.record_refusal(
+        &GatewayRequest {
+            model: "unconfigured-model".into(),
+            free_only: true,
+            ..request()
+        },
+        &GatewayError::UnknownModel,
+    );
+    drop(executor);
+
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["error_kind"], "unknown_model");
+    assert_eq!(
+        lines[0]["candidate_selection"],
+        serde_json::json!({
+            "total": 3,
+            "considered": 0,
+            "max_attempts": 4,
+            "free_only": true,
+            "skip_reasons": {"free_only_billed": 2, "free_only_balance_consuming": 1},
+        })
+    );
+    assert!(
+        lines[1].get("candidate_selection").is_none(),
+        "a name the config does not know has no selection: {}",
+        lines[1]
     );
 }
 
@@ -7409,6 +8068,7 @@ fn leg_state_cfg() -> llmux_types::LegStateFile {
                 state: LegState::Active,
                 reason: None,
                 park_cause: None,
+                drift_cause: None,
                 parked_until: None,
                 free_until: None,
                 free_until_source: None,
@@ -7696,6 +8356,7 @@ async fn removing_a_file_park_keeps_a_live_park_from_another_cause() {
         state: LegState::Active,
         reason: None,
         park_cause: None,
+        drift_cause: None,
         parked_until: None,
         free_until: None,
         free_until_source: None,
@@ -7892,6 +8553,13 @@ async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Execut
     let cfg = executor.cfg.clone();
     let mut registry = ProviderRegistry::default();
     registry.register(adapter);
+    let credentials = test_credentials();
+    Executor::with_leg_state(cfg, &registry, &credentials, None, None, None)
+}
+
+/// The two credentials the fixtures declare, for a build outside
+/// `fixture_full`.
+fn test_credentials() -> HashMap<Arc<str>, Arc<dyn CredentialSource>> {
     let credential = || {
         Arc::new(Credential {
             refreshes: AtomicUsize::new(0),
@@ -7901,11 +8569,10 @@ async fn executor_from_leg_state_path(path: std::path::PathBuf) -> Result<Execut
             label: std::sync::OnceLock::new(),
         }) as Arc<dyn CredentialSource>
     };
-    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = HashMap::from([
+    HashMap::from([
         (Arc::from("first"), credential()),
         (Arc::from("second"), credential()),
-    ]);
-    Executor::with_leg_state(cfg, &registry, &credentials, None, None, None)
+    ])
 }
 
 #[tokio::test]
@@ -8182,6 +8849,7 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
             state: LegState::Active,
             reason: None,
             park_cause: None,
+            drift_cause: None,
             parked_until: None,
             free_until: None,
             free_until_source: None,
@@ -9696,6 +10364,659 @@ async fn a_catalog_relist_revives_a_leg_parked_because_its_model_is_gone() {
     assert_eq!(next.deployment.as_ref(), "dep0");
 }
 
+// --- A free leg whose answer names another model is parked ---------------
+//
+// A free leg is registered against one upstream model id (its alias). When
+// a successful answer reports a different model, the alias now serves
+// something else: the leg parks fail-closed until an operator reviews it,
+// and the buyer still gets that answer. Only a readable report counts:
+// an absent, empty, non-string or unparseable model parks nothing, and the
+// answer that names the registered model (exactly, vendor-qualified, or
+// with the `:free` price suffix) keeps the leg active. Billed legs and
+// catch-alls (`upstream_model = "*"`) are not judged. The tests assert the
+// behaviour and the file's wire text, never the new reason's Rust name.
+
+/// One complete answer that reports `model`, so each request answers with
+/// the same body an upstream would return.
+fn answer_reporting_model(model: &str) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"model":"{model}","choices":[{{"message":{{"content":"hi"}}}}]}}"#
+    ))
+}
+
+/// A request for one canonical model, the rest as `request()`.
+fn request_for(model: &str) -> GatewayRequest {
+    GatewayRequest {
+        model: model.into(),
+        ..request()
+    }
+}
+
+/// One canonical model served by `dep0` under `upstream`, with a stated
+/// allowance so a request routes to that free leg. The upstream answer is
+/// the test's.
+async fn free_leg_registered_as(
+    canonical: &str,
+    upstream: &str,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[(canonical, &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.deployments[0].billing = Billing::Free;
+    cfg.deployments[0].quota = stated_free_allowance();
+    cfg.deployments[0].upstream_model = upstream.into();
+    (executor, adapter, server)
+}
+
+/// One day of a million free tokens: a stated allowance, so a request
+/// routes to the free leg and its quota does not skip it.
+fn stated_free_allowance() -> llmux_types::QuotaSpec {
+    llmux_types::QuotaSpec {
+        fixed: vec![llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Tokens,
+            max: 1_000_000,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        }],
+        ..Default::default()
+    }
+}
+
+/// The same free leg, registered the way the free-catalog overlay does: the
+/// `upstream` is the catalog's `free_alias`, and the leg is marked discovered
+/// so the drift check learns the name its own answers report instead of
+/// judging the alias.
+async fn free_leg_discovered_as(
+    canonical: &str,
+    upstream: &str,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, server) = free_leg_registered_as(canonical, upstream).await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    cfg.discovered_legs = Box::new([Arc::from("dep0")]);
+    (executor, adapter, server)
+}
+
+/// The same discovered free leg as `free_leg_discovered_as`, built from a
+/// leg state path the way the server starts, and handing back the adapter
+/// so an answer can be set: `dep0` alone serves the canonical `model`.
+async fn discovered_free_leg_from_state_file(
+    path: std::path::PathBuf,
+    upstream: &str,
+) -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_with_models(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+    )
+    .await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.server.leg_state_path = Some(path);
+        cfg.deployments[0].billing = Billing::Free;
+        cfg.deployments[0].quota = stated_free_allowance();
+        cfg.deployments[0].upstream_model = upstream.into();
+        cfg.discovered_legs = Box::new([Arc::from("dep0")]);
+    }
+    let cfg = executor.cfg.clone();
+    let mut registry = ProviderRegistry::default();
+    let adapter_port: Arc<dyn llmux_types::ProviderAdapter> = adapter.clone();
+    registry.register(adapter_port);
+    let credentials = test_credentials();
+    let executor =
+        Executor::with_leg_state(cfg, &registry, &credentials, None, None, None).unwrap();
+    (executor, adapter, server)
+}
+
+/// One successful answer that reports `reported` for the free leg registered
+/// as `upstream` leaves it active and writes no row.
+async fn one_free_answer_named(canonical: &str, upstream: &str, reported: &str) {
+    let (mut executor, adapter, _server) = free_leg_registered_as(canonical, upstream).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model(reported));
+    executor.execute(request_for(canonical)).await.unwrap();
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "{reported} names the registered {upstream}"
+    );
+    super::park_writes_idle(&path).await;
+    assert!(
+        !path.exists(),
+        "{reported} writes no park row for {upstream}"
+    );
+}
+
+/// The judgement reuses the config's canonical-model identity rules
+/// (`normalized_tokens`, `model_identity_conflict`, `variant_substitution_pair`)
+/// instead of a second comparison: another case, a `-fast` serving variant,
+/// the vendor-qualified and `:free` forms, and the approved eco pair in either
+/// direction all name one model; a different version, family or opaque name
+/// is a different one.
+#[test]
+fn the_canonical_model_identity_rules_judge_a_reported_model() {
+    for (registered, reported) in [
+        ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-fast"),
+        ("deepseek-v4.1-flash", "vendor/deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
+        ("deepseek-v4.1-flash-eco", "deepseek-v4.1-flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash-eco"),
+        ("deepseek-v4.1-flash-eco", "deepseek-v4-flash"),
+    ] {
+        assert!(
+            names_registered_model(registered, reported),
+            "{registered} and {reported} are one model"
+        );
+    }
+    for (registered, reported) in [
+        ("deepseek-v4.1-flash", "DeepSeek-V4.2-Flash"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+        ("deepseek-v4.1-flash", "another-model"),
+        ("upstream", "other"),
+        ("upstream", "upstream-pro"),
+    ] {
+        assert!(
+            !names_registered_model(registered, reported),
+            "{registered} and {reported} differ"
+        );
+    }
+}
+
+/// A successful answer that reports the registered model in another case is
+/// the same model: the config's identity normalization lowercases it.
+#[tokio::test]
+async fn a_reported_canonical_model_in_another_case_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash",
+        "DeepSeek-V4.1-Flash",
+    )
+    .await;
+}
+
+/// A successful answer that reports a `-fast` serving variant of the
+/// registered model is the same model: the config treats `-fast` as a
+/// serving variant of the same name, not another model.
+#[tokio::test]
+async fn a_reported_serving_variant_of_the_canonical_model_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-fast",
+    )
+    .await;
+}
+
+/// The chain main merges in: a free eco leg (`deepseek-v4.1-flash-eco`)
+/// answers with its own id, main's `restore_response_model` rewrites the
+/// response `model` to the requested SKU (`deepseek-v4.1-flash`), and the
+/// drift hook judges that rewritten value. The approved eco pair is one
+/// model, so a success must not park the leg.
+#[tokio::test]
+async fn an_eco_canonical_answer_restored_to_the_request_sku_keeps_the_free_leg() {
+    one_free_answer_named(
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-eco",
+        "deepseek-v4.1-flash",
+    )
+    .await;
+}
+
+/// The widened identity rules are not a blanket pass: another version or
+/// family still parks the free leg, with the drift cause in the file.
+#[tokio::test]
+async fn another_canonical_version_still_parks_the_free_leg() {
+    let (mut executor, adapter, _server) =
+        free_leg_registered_as("deepseek-v4.1-flash", "deepseek-v4.1-flash").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("DeepSeek-V4.2-Flash"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the drifted leg");
+    assert_eq!(
+        row.park_reason(),
+        Some(llmux_types::ParkReason::CanonicalDrift)
+    );
+}
+
+// --- A discovered free leg names itself -----------------------------------
+//
+// The free-catalog overlay registers a leg under the catalog's `free_alias`
+// and cannot know the name the upstream answers under: no catalog publishes
+// it. The leg's own first successful answer is that evidence, so it pins the
+// name and only a later change is the drift. A written leg is judged by the
+// id its config names, exactly as before.
+
+/// The observed-model file beside a leg state path.
+fn observed_models_file(leg_state: &std::path::Path) -> std::path::PathBuf {
+    llmux_types::observed_models::path_for(leg_state)
+}
+
+/// The name the observed-model file beside `leg_state` remembers for `id`.
+fn remembered_model(leg_state: &std::path::Path, id: &str) -> Option<String> {
+    llmux_types::observed_models::read(&observed_models_file(leg_state))
+        .get(id)
+        .cloned()
+}
+
+/// A leg the overlay discovered answers under the aggregator's own name,
+/// not the catalog alias: that first answer pins the name, the leg stays
+/// active, and no leg row is written (an `active` row in the leg state file
+/// would clear a park a reviewer has not released).
+#[tokio::test]
+async fn a_discovered_free_leg_pins_the_model_its_first_answer_reports() {
+    let (mut executor, adapter, _server) = free_leg_discovered_as(
+        "deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214-free",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() =
+        Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap_or_default();
+    assert!(
+        file.leg.is_empty(),
+        "a pin is not a park: the leg state file gains no row"
+    );
+    assert_eq!(
+        remembered_model(&path, "dep0").as_deref(),
+        Some("deepseek-v4-1-flash-261214"),
+        "the name the leg answered under is remembered beside the state file"
+    );
+}
+
+/// The pin is the baseline, not a pass: a later answer that names another
+/// model parks the leg until an operator reviews it.
+#[tokio::test]
+async fn a_discovered_free_leg_parks_when_a_later_answer_names_another_model() {
+    let (mut executor, adapter, _server) = free_leg_discovered_as(
+        "deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214-free",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() =
+        Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("glm-4.6"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the changed name");
+    assert_eq!(
+        row.park_reason(),
+        Some(llmux_types::ParkReason::CanonicalDrift)
+    );
+    assert_eq!(
+        remembered_model(&path, "dep0").as_deref(),
+        Some("deepseek-v4-1-flash-261214"),
+        "a changed name is judged, never re-pinned"
+    );
+}
+
+/// The pin outlives the process: a build that reads the state file also
+/// reads the remembered name, so the first answer after a restart is judged
+/// against what the last process learned instead of being pinned again.
+#[tokio::test]
+async fn a_remembered_name_keeps_a_discovered_leg_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    llmux_types::observed_models::remember(
+        &observed_models_file(&path),
+        "dep0",
+        "deepseek-v4-1-flash-261214",
+    )
+    .unwrap();
+    let (executor, adapter, _server) =
+        discovered_free_leg_from_state_file(path.clone(), "deepseek/deepseek-v4.1-flash-1214-free")
+            .await;
+    *adapter.complete_body.lock().unwrap() =
+        Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
+    executor.execute(request()).await.unwrap();
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "the remembered name is the leg's identity, so the same name keeps it"
+    );
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("glm-4.6"));
+    executor.execute(request()).await.unwrap();
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a name that differs from the remembered one is the drift"
+    );
+}
+
+/// A leg written in the config keeps its judgement: the alias-vs-answer rule
+/// does not learn anything on its behalf, so the name a discovered leg would
+/// pin still parks a written one.
+#[tokio::test]
+async fn a_written_free_leg_is_judged_by_the_model_it_is_registered_as() {
+    let (mut executor, adapter, _server) = free_leg_registered_as(
+        "deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-1214-free",
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() =
+        Some(answer_reporting_model("deepseek-v4-1-flash-261214"));
+    executor
+        .execute(request_for("deepseek-v4.1-flash"))
+        .await
+        .unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert_eq!(
+        file.leg("dep0").and_then(|row| row.park_reason()),
+        Some(llmux_types::ParkReason::CanonicalDrift)
+    );
+    assert!(
+        remembered_model(&path, "dep0").is_none(),
+        "a written leg pins nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_free_leg_that_answers_with_another_canonical_model_is_parked_fail_closed() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("another-model"));
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the buyer still gets dep0's answer"
+    );
+    let GatewayResponse::Complete { body, .. } = &routed.response else {
+        panic!("expected a complete response")
+    };
+    assert_eq!(
+        body,
+        &answer_reporting_model("another-model"),
+        "the buyer's answer is passed through unchanged"
+    );
+    // The park takes effect in memory at once: the next request for the
+    // only model this leg serves finds no candidate and sends nothing.
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    let before = adapter.calls.lock().unwrap().len();
+    assert!(executor.execute(request()).await.is_err());
+    assert_eq!(adapter.calls.lock().unwrap().len(), before);
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the drifted leg");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.parked_until, None, "only an operator revives it");
+    assert_eq!(row.upstream_model.as_deref(), Some("upstream"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("\nreason = \"canonical_drift\""),
+        "the reason never rides in `reason`: {text}"
+    );
+    assert!(
+        !text.contains("park_cause = \"canonical_drift\""),
+        "the base reads `park_cause` as the same closed enum: {text}"
+    );
+    assert!(
+        text.contains("drift_cause = \"canonical_drift\""),
+        "the row names what drifted in the base-ignored key: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_opens_with_another_canonical_model_parks_the_free_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.stream_events.lock().unwrap().push_back(SseEvent {
+        event: None,
+        data: r#"{"model":"another-model","choices":[{"index":0,"delta":{"content":"hi"}}]}"#
+            .into(),
+    });
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected a stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert_eq!(
+        events.len(),
+        1,
+        "the buyer's stream still opens with that same first frame"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a park row for the drifted leg");
+    assert_eq!(row.state, LegState::Parked);
+    assert_eq!(row.parked_until, None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("canonical_drift"),
+        "the row names what drifted: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_canonical_change_parks_the_free_leg_again() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("first-drift"));
+    executor.execute(request()).await.unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("canonical_drift"),
+        "the first drift parked the leg"
+    );
+    // The operator's review is the recovery signal: the row leaves the
+    // file and the next poll revives the leg.
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let revived = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&revived);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // A second, different drift parks it again: one change does not
+    // license the alias for good.
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("second-drift"));
+    executor.execute(request()).await.unwrap();
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("canonical_drift"),
+        "the second drift parks the revived leg again"
+    );
+}
+
+#[tokio::test]
+async fn parking_a_drifted_canonical_model_leaves_the_other_free_route_intact() {
+    // dep0 and dep1 are both free and serve "model"; dep2 is billed. A
+    // free-only request must never reach dep2, and parking the drifted leg
+    // must leave the other free leg serving.
+    let (mut executor, adapter, _server) = free_leg_gone_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("drifted"));
+    let first = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.deployment.as_ref(), "dep0");
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("canonical_drift"),
+        "the drifted leg is parked"
+    );
+    // dep1 answers with the registered model and stays a candidate.
+    *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model("upstream"));
+    let second = executor
+        .execute(GatewayRequest {
+            free_only: true,
+            owned_subscription: false,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        second.deployment.as_ref(),
+        "dep1",
+        "the other free route still serves"
+    );
+    assert_eq!(executor.leg_state("dep1"), Some(LegState::Active));
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        2,
+        "two requests drew dep0 and dep1, never the billed dep2"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_without_a_readable_canonical_model_never_parks_a_free_leg() {
+    // Negative control: absent, empty, non-string, null and malformed
+    // reports are no evidence of a different model.
+    for body in [
+        &br#"{"choices":[{"message":{"content":"hi"}}]}"#[..],
+        &br#"{"model":"","choices":[]}"#[..],
+        &br#"{"model":7,"choices":[]}"#[..],
+        &br#"{"model":null,"choices":[]}"#[..],
+        &b"not json"[..],
+    ] {
+        let (mut executor, adapter, _server) = free_leg_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        executor.set_leg_state_path(path.clone());
+        *adapter.complete_body.lock().unwrap() = Some(Bytes::copy_from_slice(body));
+        executor.execute(request()).await.unwrap();
+        assert_eq!(
+            executor.leg_state("dep0"),
+            Some(LegState::Active),
+            "no readable model in {:?} is no contradiction",
+            body
+        );
+        super::park_writes_idle(&path).await;
+        assert!(!path.exists(), "an unreadable report writes no park row");
+    }
+    // The same for a stream whose first commit frame names no model.
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    adapter.stream_events.lock().unwrap().push_back(SseEvent {
+        event: None,
+        data: r#"{"choices":[{"index":0,"delta":{"content":"hi"}}]}"#.into(),
+    });
+    let routed = executor
+        .execute(GatewayRequest {
+            stream: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    let GatewayResponse::Stream(events) = routed.response else {
+        panic!("expected a stream")
+    };
+    let events: Vec<_> = events.collect().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+#[tokio::test]
+async fn an_answer_that_names_the_registered_canonical_model_never_parks_a_free_leg() {
+    // Exact, provider-qualified, price-suffixed, another case and a
+    // `-fast` serving variant all name the registered model: the alias did
+    // not change.
+    for reported in [
+        "upstream",
+        "vendor/upstream",
+        "upstream:free",
+        "UPSTREAM",
+        "Vendor/UpStream",
+        "upstream-fast",
+    ] {
+        let (mut executor, adapter, _server) = free_leg_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        executor.set_leg_state_path(path.clone());
+        *adapter.complete_body.lock().unwrap() = Some(answer_reporting_model(reported));
+        executor.execute(request()).await.unwrap();
+        assert_eq!(
+            executor.leg_state("dep0"),
+            Some(LegState::Active),
+            "{reported} names the registered model"
+        );
+        super::park_writes_idle(&path).await;
+        assert!(!path.exists(), "{reported} writes no park row");
+    }
+}
+
 /// A streaming request the upstream answers with HTTP 200 but not as an
 /// event stream is the gateway's own refusal (`NonSseStream`), not an
 /// upstream 5xx: however many in a row, a free leg is never parked for it,
@@ -11054,6 +12375,7 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             state: LegState::Active,
             reason: None,
             park_cause: None,
+            drift_cause: None,
             parked_until: None,
             free_until: Some(now - Duration::from_secs(1)),
             free_until_source: Some("expiration_date".into()),
@@ -11167,4 +12489,120 @@ async fn a_committed_stream_auth_error_uses_the_live_leg_expiry() {
         !executor.bindings[0].disabled.load(Ordering::Relaxed),
         "the shared credential stays enabled"
     );
+}
+
+/// A test source that sends a new bearer on every call while naming one
+/// account, as an OAuth source does across a reload. Two builds of one
+/// account share the counter, so the second build sends its own bearer.
+struct RotatingAccount {
+    identity: AccountIdentity,
+    issued: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl CredentialSource for RotatingAccount {
+    fn current(&self) -> Result<AuthMaterial, AuthError> {
+        Ok(AuthMaterial::Bearer(
+            format!("access-{}", self.issued.fetch_add(1, Ordering::Relaxed)).into(),
+        ))
+    }
+
+    async fn refresh(&self) -> Result<(), AuthError> {
+        Ok(())
+    }
+
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        Some(self.identity.clone())
+    }
+}
+
+/// A test source that names no account of its own: the trait default compares
+/// the material it sends.
+struct SentBearer(AuthMaterial);
+
+#[async_trait]
+impl CredentialSource for SentBearer {
+    fn current(&self) -> Result<AuthMaterial, AuthError> {
+        Ok(self.0.clone())
+    }
+
+    async fn refresh(&self) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
+    let provider = ProviderKind("openai_compat".into());
+    let plain: http::Uri = "http://127.0.0.1:9/v1".parse().unwrap();
+    let slashed: http::Uri = "http://127.0.0.1:9/v1/".parse().unwrap();
+    let other_endpoint: http::Uri = "http://127.0.0.1:9/v2".parse().unwrap();
+    let account = |label: &str, issued: &Arc<AtomicUsize>| RotatingAccount {
+        identity: AccountIdentity::from_coordinates([label.to_owned()]),
+        issued: Arc::clone(issued),
+    };
+    let counter = Arc::new(AtomicUsize::new(0));
+    let first = account("account-a", &counter);
+    let second = account("account-a", &counter);
+    let other = account("account-b", &counter);
+    let subject = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &plain,
+        identity: first.account_identity(),
+    };
+
+    // Two builds of one account: a new bearer and the endpoint respelled with
+    // the trailing slash the adapters trim, so the spend carries.
+    assert!(
+        first.current().unwrap() != second.current().unwrap(),
+        "each build sends its own bearer"
+    );
+    let rebuilt = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &slashed,
+        identity: second.account_identity(),
+    };
+    assert!(subject.same_as(&rebuilt));
+
+    // Any other fact about the account starts fresh.
+    let replaced = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &plain,
+        identity: other.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&replaced),
+        "a different account behind the same credential name starts fresh"
+    );
+    let renamed = UpstreamAccount {
+        credential: "orca-key-b",
+        provider: &provider,
+        base_url: &plain,
+        identity: second.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&renamed),
+        "a different credential name starts fresh"
+    );
+    let moved = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &other_endpoint,
+        identity: second.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&moved),
+        "a different endpoint starts fresh"
+    );
+}
+
+#[test]
+fn a_source_without_an_account_identity_is_compared_by_the_material_it_sends() {
+    let key = |token: &str| SentBearer(AuthMaterial::Bearer(token.into())).account_identity();
+    assert!(key("key-a").is_some());
+    assert!(key("key-a") == key("key-a"));
+    assert!(key("key-a") != key("key-b"));
 }

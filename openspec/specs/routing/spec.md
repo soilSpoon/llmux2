@@ -60,6 +60,14 @@ comparable evidence SHALL remain accepted rather than being forced to fail;
 the guard disproves explicit mismatches but does not prove exact SKU or
 variant identity.
 
+One directional operator-approved exception relaxes only this deployment
+comparison: `deepseek-v4.1-flash-eco` MAY be used as `upstream_model` for
+exactly `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4-flash`,
+and `deepseek-v4-flash-0731` after the same normalization the identity rule
+applies. The exception SHALL NOT apply to any other request canonical, SHALL
+NOT make those names upgrade pairs, and SHALL NOT be inferred for a different
+upstream spelling.
+
 #### Scenario: Punctuation-only spelling is the same version
 
 WHEN canonical `deepseek-v4.1-flash` maps a deployment whose upstream ID is
@@ -118,6 +126,20 @@ WHEN canonical `deepseek-v4.1-flash-1017-fast` maps a deployment whose
 upstream ID is `deepseek-v4.1-flash-1017-ultrafast`
 THEN config validation accepts the deployment.
 
+#### Scenario: Approved eco upstream exception
+
+WHEN a deployment on canonical `deepseek-v4-flash-0731` uses
+`deepseek-v4.1-flash-eco` as its upstream
+THEN config validation accepts that exact directional pair even though the
+upstream version and serving lane differ.
+
+#### Scenario: Unlisted canonical cannot use the eco upstream
+
+WHEN a deployment on canonical `deepseek-v4.1-flash-1017-fast` or
+`deepseek-v4.1-pro` uses `deepseek-v4.1-flash-eco` as its upstream
+THEN config validation rejects the config because neither request canonical is
+on the eco allowlist.
+
 #### Scenario: Third version component compared
 
 WHEN canonical `deepseek-v4.1.1-flash` maps a deployment whose upstream ID is
@@ -156,6 +178,78 @@ WHEN every deployment of the requested model and every explicitly configured
 upgrade supply deployment is ineligible
 THEN the gateway returns the exhausted error and does not route the request to
 a different canonical model.
+
+### Requirement: Response model reports the requested SKU
+
+The gateway SHALL report the requested canonical name as the response `model`
+when an approved eco deployment answers with `deepseek-v4.1-flash-eco` for a
+request whose canonical name is one of the four allowlisted SKUs. The restore
+SHALL cover complete responses and every stream event that carries the model:
+the root `model` of an OpenAI Chat body or chunk, the `message.model` of an
+`/v1/messages` `message_start` event, and the `response.model` of the
+`/v1/responses` `response.created`, `response.in_progress`, and
+`response.completed` events. It SHALL apply only to the exact approved
+(request, served) pairs. Any other upstream `model` string — a non-eco
+upstream name, or a request canonical outside the allowlist — SHALL pass
+through unchanged so a mis-served response stays visible. The restore SHALL
+NOT change the request, routing, billing, or the model identities recorded
+for the call.
+
+#### Scenario: Complete body reports the requested SKU
+
+WHEN a request for `deepseek-v4.1-flash` is answered by a deployment whose
+upstream ID is `deepseek-v4.1-flash-eco`
+THEN the complete response body's `model` is `deepseek-v4.1-flash`.
+
+#### Scenario: Chat stream reports the requested SKU per chunk
+
+WHEN the same request streams from the eco deployment
+THEN every OpenAI Chat chunk that carries `model` names
+`deepseek-v4.1-flash`.
+
+#### Scenario: Translated stream envelopes report the requested SKU
+
+WHEN the same request streams through `/v1/messages` or `/v1/responses`
+THEN `message_start.message.model` and each `response.*` event's
+`response.model` name `deepseek-v4.1-flash`.
+
+#### Scenario: Unapproved served name passes through
+
+WHEN an upstream answers with a `model` string that is not the approved eco
+name, or the request canonical is outside the eco allowlist
+THEN the response `model` is that upstream string unchanged.
+
+### Requirement: A discovered free leg is judged by the model it answers under
+
+A free deployment the catalog overlay registered SHALL carry the catalog's
+`free_alias` as its `upstream_model`, because that alias is what the upstream
+is asked for and no catalog publishes the name it answers under. For such a
+leg the drift rule SHALL judge what the leg's own successful answers report,
+not the alias: the first readable answer SHALL be remembered as the leg's
+identity, in the process and in a file beside the leg state file that older
+builds never read, and a later answer that does not name that model under the
+identity rules that compare a written leg's registered id SHALL park the leg
+with `canonical_drift` until an operator reviews it. A remembered name SHALL
+NOT be replaced by a later answer, so a changed name is judged rather than
+adopted, and a restart SHALL keep the remembered name. A leg written in the
+config, a billed or included leg, and a catch-all SHALL keep the existing
+rule: an answer that reports another model is explicit evidence that the
+alias now serves it. An absent, empty, or unparseable report SHALL judge
+nothing. The buyer's answer SHALL pass through unchanged in every case.
+
+#### Scenario: A discovered leg's first answer pins its name
+
+WHEN a leg the free-catalog overlay registered answers successfully with a
+model name that differs from the catalog alias
+THEN the leg stays active, the name is remembered beside the leg state file,
+and the leg state file gains no row.
+
+#### Scenario: A changed name parks a discovered leg
+
+WHEN a discovered leg whose remembered name is X answers with a model other
+than X
+THEN the leg is parked with `canonical_drift` until an operator reviews it,
+and the remembered name stays X.
 
 ### Requirement: Explicit same-line upgrade substitution
 
@@ -204,6 +298,12 @@ supply for a model without deployments only when it resolves to at least one
 supply deployment: with the one-hop rule a pair onto an upgrade-only supply
 yields zero candidates, and validation SHALL reject the configuration instead
 of accepting a model that can never serve.
+
+A supply canonical on the eco allowlist SHALL NOT launder the eco upstream to
+an unlisted request. After upgrade supply selection, every selected deployment
+whose upstream is `deepseek-v4.1-flash-eco` SHALL independently satisfy the
+directional eco exception for the ultimate request canonical; validation
+SHALL reject the config otherwise.
 
 Candidates SHALL be ranked free same-version, free higher-version supply,
 billed same-version, billed higher-version supply; within each class normal
@@ -303,6 +403,26 @@ WHEN an approved DeepSeek exception pair omits `supply_deployments`, names an
 empty list, duplicates a leg, or names a deployment outside the supply canonical
 THEN validation rejects the config as a model upgrade error.
 
+#### Scenario: Unlisted speed variant cannot reach eco through an upgrade
+
+WHEN `deepseek-v4.1-flash-1017` has a deployment whose upstream is
+`deepseek-v4.1-flash-eco` and an explicit upgrade from
+`deepseek-v4.1-flash-1017-fast` selects that deployment
+THEN validation rejects the config because the ultimate request canonical is
+not one of the approved eco request names.
+
+#### Scenario: Approved request may select eco through an upgrade
+
+WHEN an explicit upgrade from approved request canonical `deepseek-v4.1-flash`
+selects the eco deployment under `deepseek-v4.1-flash-1017`
+THEN validation accepts the selection because the ultimate request canonical
+is on the eco allowlist.
+
+#### Scenario: Genuine same-snapshot upgrade supply remains accepted
+
+WHEN the same `deepseek-v4.1-flash-1017-fast` to `deepseek-v4.1-flash-1017`
+upgrade selects a deployment whose upstream is `deepseek-v4.1-flash-1017`
+THEN validation accepts the selection.
 
 #### Scenario: Upgrade-only request with empty one-hop supply rejected
 
@@ -815,7 +935,14 @@ chat, and able to admit the shared minimum-cost OpenAI chat request when the
 list is built: its credential is not disabled, it is not expired or parked as
 not-provisioned, its upstream id is not absent from a loaded live catalog,
 its context window fits that minimum-cost request, and it is not held out by
-cooldown, quota, or concurrency state. A model
+cooldown, quota, or concurrency state. Zero cost is read from the leg's
+`billing` class together with its `balance_consuming` marker: a leg marked
+`free` whose marker says the provider's meter draws a prepaid balance is
+money, not allowance, so it SHALL NOT be advertised to such a key, SHALL
+NOT count as structural free supply for its admission, and SHALL NOT be
+selected for its request. The advertisement, the pre-routing unknown-model
+gate and the routing prefilter SHALL ask that one question, so no
+deployment name is listed by hand. A model
 whose every leg is billed, or whose free legs are all unusable by that rule,
 SHALL NOT appear in that key's `/v1/models` list, while a model shared
 between free and billed legs stays listed as long as a usable free leg
@@ -921,6 +1048,16 @@ WHEN every deployment of a model is billed and the key has no exception for it
 THEN a free-only key's `/v1/models` omits it and its requests get 404
 `model_not_found` without an upstream call.
 
+#### Scenario: A leg marked free that the meter prices is no free supply
+
+WHEN a name has one leg marked `free` with `balance_consuming = true` and one
+unmarked free leg
+THEN a free-only key's `/v1/models` lists the name with only the unmarked leg
+usable, its request never reaches the metered leg and the routing prefilter
+records `free_only_balance_consuming` for it, and when the metered leg is the
+name's only free leg the key gets 404 `model_not_found` whose record names the
+candidate, while `billing = "included"` capacity still serves the key.
+
 #### Scenario: Parked free leg keeps admission
 
 WHEN a model's only free deployment is parked at runtime
@@ -999,8 +1136,12 @@ carries `x-llmux-free-only: true`: that explicit header SHALL override the
 key's opt-in for both routing and `GET /v1/models`, and a `GET /v1/models`
 carrying it SHALL list only models with a usable free leg, whatever the key.
 On an OpenAI-compatible owned leg, the client spend knobs that free legs drop
-(`models`, `plugins`, `provider`, `service_tier`, `web_search_options`)
-SHALL also be dropped. The opt-in SHALL NOT change
+(`models`, `plugins`, `provider`, `service_tier`, `web_search_options`,
+`route`, and the whole `extra_body` object, whose nested `models` and `route`
+reach an aggregator as the same knobs)
+SHALL also be dropped. The same list SHALL be dropped on every
+`billing = "free"` leg, top-level `route` and the whole `extra_body` object
+included, so a nested fallback can never spend on a free deployment. The opt-in SHALL NOT change
 which canonical model a leg serves: an owned leg configured under one model
 never serves a request for another.
 
@@ -1022,3 +1163,10 @@ upstream; with the header absent or `false` the key's opt-in applies.
 WHEN the opted-in key requests a model whose only leg is billed, while an
 owned leg exists on a different version of that family
 THEN the request fails without an upstream call.
+
+#### Scenario: Nested spend knobs never reach a free upstream
+
+WHEN a free, included or owned-subscription leg receives `route` or
+`extra_body` with client fallback models
+THEN the upstream body carries neither field, while an identically configured
+billed leg keeps them.

@@ -109,6 +109,9 @@ impl IdentityConflict {
 /// Returns the explicit conflict between `canonical` and `upstream`, or `None`
 /// when they agree or either name is too opaque to compare.
 pub fn model_identity_conflict(canonical: &str, upstream: &str) -> Option<IdentityConflict> {
+    if eco_upstream_identity_exception(canonical, upstream) {
+        return None;
+    }
     let canonical = normalized_tokens(canonical);
     let upstream = normalized_tokens(upstream);
     if claude_tier_conflict(&canonical, &upstream) {
@@ -209,6 +212,49 @@ pub const APPROVED_UPGRADE_SHAPE_EXCEPTIONS: [ApprovedUpgradeShapeException; 4] 
         exact_first: true,
     },
 ];
+
+/// Operator-approved request names that the `deepseek-v4.1-flash-eco` serving
+/// leg may attach to (2026-12-03 user decision, ci deepseek advertising SKUs).
+/// Only the identity rule is relaxed for these exact pairs. They are not
+/// upgrade pairs and never enter [`APPROVED_UPGRADE_SHAPE_EXCEPTIONS`]. The
+/// exception is directional: the eco name is accepted only as `upstream`.
+pub const ECO_UPSTREAM_IDENTITY_EXCEPTIONS: [&str; 4] = [
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017",
+    "deepseek-v4-flash",
+    "deepseek-v4-flash-0731",
+];
+
+/// The single approved eco upstream.
+pub const ECO_UPSTREAM_MODEL: &str = "deepseek-v4.1-flash-eco";
+
+/// Whether `canonical` (request) may be served by the eco `upstream`, compared
+/// with the same normalization the identity rule applies (ASCII case,
+/// namespace, `:tag`, and `-`/`_`/`.` separators).
+pub(crate) fn is_eco_upstream_model(upstream: &str) -> bool {
+    normalized_tokens(upstream) == normalized_tokens(ECO_UPSTREAM_MODEL)
+}
+
+pub(crate) fn eco_upstream_identity_exception(canonical: &str, upstream: &str) -> bool {
+    if !is_eco_upstream_model(upstream) {
+        return false;
+    }
+    let canonical_tokens = normalized_tokens(canonical);
+    ECO_UPSTREAM_IDENTITY_EXCEPTIONS
+        .iter()
+        .any(|request| canonical_tokens == normalized_tokens(request))
+}
+
+/// The `model` a client is told it was served by, given the request SKU and
+/// the `model` string the upstream actually answered with. The eco leg
+/// answers with its own name; for the operator-approved pairs
+/// ([`ECO_UPSTREAM_IDENTITY_EXCEPTIONS`]) the response `model` is restored
+/// to the requested SKU so the call stays tied to the SKU the buyer asked
+/// for. Any other upstream answer is passed through unchanged so a
+/// mis-served response stays visible (MODEL-IDENTITY-RULES §11).
+pub fn restored_response_model<'a>(request: &'a str, served: &'a str) -> Option<&'a str> {
+    eco_upstream_identity_exception(request, served).then_some(request)
+}
 
 pub fn approved_upgrade_shape_exception(request: &str, supply: &str) -> bool {
     APPROVED_UPGRADE_SHAPE_EXCEPTIONS
@@ -359,6 +405,31 @@ pub fn upgrade_substitution_conflict(
 /// (another version, snapshot, family or SKU) is not a pair.
 pub fn variant_substitution_pair(request: &str, supply: &str) -> bool {
     variant_pair_tokens(&normalized_tokens(request), &normalized_tokens(supply))
+}
+
+/// Whether `reported` names the same serving model as the one `registered`
+/// stands for, under the identity rules this config already applies. The leaf
+/// after the vendor namespace and `:tag`, ASCII case and `-`/`_`/`.`
+/// separators do not distinguish names (`normalized_tokens`); the approved
+/// eco pair is one model in either position
+/// (`eco_upstream_identity_exception`); a `-fast`-style serving variant
+/// substitutes the same model (`variant_substitution_pair`); and two names
+/// that both carry comparable identity evidence and do not conflict are the
+/// same model (`model_identity_conflict`). Opaque names that differ, and any
+/// version, snapshot or family conflict, are different models.
+pub fn same_serving_model(registered: &str, reported: &str) -> bool {
+    if eco_upstream_identity_exception(registered, reported)
+        || eco_upstream_identity_exception(reported, registered)
+    {
+        return true;
+    }
+    let registered_tokens = normalized_tokens(registered);
+    let reported_tokens = normalized_tokens(reported);
+    registered_tokens == reported_tokens
+        || variant_pair_tokens(&registered_tokens, &reported_tokens)
+        || (parse(&registered_tokens).is_some()
+            && parse(&reported_tokens).is_some()
+            && model_identity_conflict(registered, reported).is_none())
 }
 
 fn variant_pair_tokens(request: &[String], supply: &[String]) -> bool {
@@ -911,6 +982,36 @@ mod tests {
     }
 
     #[test]
+    fn canonical_names_in_another_case_or_serving_variant_are_one_model() {
+        for (registered, reported) in [
+            ("deepseek-v4.1-flash", "DeepSeek-V4.1-Flash"),
+            ("deepseek-v4.1-flash", "vendor/deepseek-v4.1-flash"),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-flash-fast"),
+            ("deepseek-v4.1-flash-eco", "deepseek-v4.1-flash"),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-flash-eco"),
+            ("deepseek-v4-flash", "deepseek-v4.1-flash-eco"),
+        ] {
+            assert!(
+                same_serving_model(registered, reported),
+                "{registered} and {reported}"
+            );
+        }
+        for (registered, reported) in [
+            ("deepseek-v4.1-flash", "DeepSeek-V4.2-Flash"),
+            ("deepseek-v4.1-flash", "deepseek-v4.1-pro"),
+            ("deepseek-v4.1-flash", "another-model"),
+            ("upstream", "other"),
+            ("upstream", "upstream-pro"),
+        ] {
+            assert!(
+                !same_serving_model(registered, reported),
+                "{registered} and {reported} differ"
+            );
+        }
+    }
+
+    #[test]
     fn pure_function_matches_config_boundary_cases() {
         assert_eq!(model_identity_conflict("4-1-flash", "4.1-flash"), None);
         assert_eq!(
@@ -922,5 +1023,33 @@ mod tests {
             Some(IdentityConflict::Family)
         );
         assert_eq!(model_identity_conflict("big-pickle", "big-pickle"), None);
+    }
+}
+
+#[cfg(test)]
+mod restored_response_model_tests {
+    use super::*;
+
+    #[test]
+    fn eco_answers_are_restored_for_every_approved_request() {
+        for request in ECO_UPSTREAM_IDENTITY_EXCEPTIONS {
+            assert_eq!(
+                restored_response_model(request, ECO_UPSTREAM_MODEL),
+                Some(request)
+            );
+        }
+    }
+
+    #[test]
+    fn other_upstream_answers_pass_through() {
+        assert_eq!(
+            restored_response_model("deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"),
+            None
+        );
+        assert_eq!(
+            restored_response_model("kimi-k2.7-code", ECO_UPSTREAM_MODEL),
+            None
+        );
+        assert_eq!(restored_response_model("deepseek-v4.1-flash", ""), None);
     }
 }

@@ -5,12 +5,12 @@
 # offer's evidence, limits and data-retention caveats.
 #
 # They live here rather than in llmux.example.toml because the loader resolves
-# every credential at startup, so the main sample would demand all five keys
-# below before llama-70b could serve. OpenCode's free pool uses its documented
-# keyless OpenCode-client lane instead of an operator key.
+# every credential at startup, so the main sample would demand optional-provider
+# keys before llama-70b could serve. OpenCode free chat is restricted to its own
+# client; NVIDIA hosted trial endpoints are not general production-free supply.
 #
 # Required environment: LLMUX_CLIENT_KEY, EXPLABS_API_KEY, PACKET_API_KEY,
-# NVIDIA_API_KEY, FREEMODEL_API_KEY, MORPH_API_KEY.
+# FREEMODEL_API_KEY, MORPH_API_KEY, CLOUDFLARE_API_TOKEN.
 
 [server]
 client_keys = ["env:LLMUX_CLIENT_KEY"]
@@ -27,14 +27,6 @@ kind = "api_key"
 provider = "openai_compat"
 key = "env:PACKET_API_KEY"
 
-[[credentials]]
-id = "nvidia-key"
-kind = "api_key"
-provider = "openai_compat"
-key = "env:NVIDIA_API_KEY"
-
-# The Free plan allows 3 concurrent requests per account: `quota.concurrent`
-# on the credential shares one in-flight cap across every freemodel leg.
 [[credentials]]
 id = "freemodel-key"
 kind = "api_key"
@@ -53,31 +45,21 @@ kind = "api_key"
 provider = "openai_compat"
 key = "env:MORPH_API_KEY"
 
-# Account-wide guards. The exact documented account ceilings are used where
-# published; otherwise the rpm is a conservative guard, not a verified quota.
-# freemodel.in's fixed anchor is account-specific: replace it with the cycle
-# start shown in its dashboard before relying on exact reset timing.
+# Local guards are not provider entitlements. The Experiential 900K daily cap
+# conservatively stays below its separate 1M shared daily plan allowance; its
+# upstream per-model token ceilings are documented in docs/free-providers.md.
+# FreeModel's plan is 1M tokens per 30 days from signup, not calendar months;
+# its fixed-window anchor is illustrative and must be set to the account cycle.
 
 [[shared_quotas]]
-name = "experiential-free-core"
+name = "experiential-free"
 rpm = 10
-tpm = 250000
 tpd = 900000
 
-[[shared_quotas]]
-name = "experiential-free-launch"
-rpm = 10
-
+# Local-only safety guard; the provider publishes no numeric RPM. The three
+# deployments remain disabled by their provider-confirmed expiry below.
 [[shared_quotas]]
 name = "packet-token-factory"
-rpm = 20
-
-[[shared_quotas]]
-name = "opencode-free"
-rpm = 5
-
-[[shared_quotas]]
-name = "nvidia-free"
 rpm = 20
 
 [[shared_quotas]]
@@ -109,23 +91,11 @@ usage_format = "morph_ultra_allowance"
 internal_budget_usd = 10.0
 poll_interval_secs = 300
 
-# Runtime free-catalog discovery: the server polls each provider's own
-# machine-readable catalog and registers every model whose free signal is
-# explicit (Zen: chat type with zero prices; Kilo: an explicit isFree with no
-# expired expiration_date). Additions and removals apply within one poll
-# interval with no config edit; a failed fetch keeps the last known good set
-# (cached in llmux-free-catalogs.json beside this file). A static entry of
-# the same generated name wins, so the written zen and kilo legs below are
-# what runs until they are dropped in favor of discovery; they are kept here
-# during the migration because discovery-generated names for org-namespaced
-# kilo ids (kilo-z-ai-glm-5.3-free) differ from the hand-written ones
-# (kilo-glm-5.3-free).
-[[free_catalogs]]
-id = "zen"
-kind = "opencode_zen"
-shared_quota = "opencode-free"
-poll_interval_secs = 3600
-
+# Kilo discovery uses the provider's explicit isFree marker and expiration
+# metadata. OpenCode's zero-price catalog is not external-client permission;
+# legacy opencode_zen specs and cached entries are inert in the gateway.
+# Discovery updates the cache beside this file; a static entry with the same
+# generated name still takes precedence.
 [[free_catalogs]]
 id = "kilo"
 kind = "kilo"
@@ -142,7 +112,7 @@ credential = "explabs-key"
 base_url = "https://api.experientiallabs.ai/v1"
 upstream_model = "gpt-6-luna:free"
 billing = "free"
-shared_quota = "experiential-free-core"
+shared_quota = "experiential-free"
 priority = 0
 timeout_ms = 60000
 
@@ -156,7 +126,7 @@ credential = "explabs-key"
 base_url = "https://api.experientiallabs.ai/v1"
 upstream_model = "deepseek-v4.1-flash:free"
 billing = "free"
-shared_quota = "experiential-free-core"
+shared_quota = "experiential-free"
 priority = 0
 timeout_ms = 60000
 
@@ -170,16 +140,16 @@ credential = "explabs-key"
 base_url = "https://api.experientiallabs.ai/v1"
 upstream_model = "deepseek-v4.1-flash-1214-uncensored:free"
 billing = "free"
-shared_quota = "experiential-free-launch"
+shared_quota = "experiential-free"
 priority = 0
 timeout_ms = 60000
-# No provider end date is published for the free launch: use a short
-# conservative expiry and let the daily scan extend it while it remains listed.
+# Local recheck cutoff, not a provider-published expiry. Revisit only against
+# current official eligibility evidence.
 expires_at = 2026-12-19T00:00:00Z
 
-# packet.ai's conservative one-month launch window ended at 2026-12-16
-# 00:00 UTC. The three packet legs stay as expired audit inventory rather than
-# risking billed traffic after the free window.
+# Packet's official billing docs confirm the free window ended at
+# 2026-12-16T00:00:00Z. Keep all three sample routes expired at that provider
+# cutoff; there is no published provider RPM.
 [[models]]
 name = "deepseek-v4.1-flash"
 capabilities = { stream = true, max_context = 200000 }
@@ -195,17 +165,6 @@ priority = 0
 timeout_ms = 60000
 expires_at = 2026-12-16T00:00:00Z
 max_context = 131072
-
-[[models.deployments]]
-id = "opencode-deepseek-v4.1-flash-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "deepseek-v4.1-flash-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 10
-timeout_ms = 60000
-max_context = 200000
 
 [[models]]
 name = "minimax-m3.1-flash"
@@ -236,334 +195,6 @@ shared_quota = "packet-token-factory"
 priority = 0
 timeout_ms = 60000
 expires_at = 2026-12-16T00:00:00Z
-
-[[models]]
-name = "big-pickle"
-capabilities = { stream = true, max_context = 200000 }
-
-[[models.deployments]]
-id = "opencode-big-pickle"
-auth = "none"
-provider = "opencode"
-upstream_model = "big-pickle"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-iceman-free"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "opencode-iceman-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "iceman-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "hy4-flash"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "opencode-hy4-flash-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "hy4-flash-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-mimo-v2.6-flash-free"
-capabilities = { stream = true, max_context = 200000 }
-
-[[models.deployments]]
-id = "opencode-mimo-v2.6-flash-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "mimo-v2.6-flash-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-nemotron-3.5-lightning-free"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "opencode-nemotron-3.5-lightning-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "nemotron-3.5-lightning-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-nemotron-3.5-super-vl-free"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "opencode-nemotron-3.5-super-vl-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "nemotron-3.5-super-vl-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-flint-v1.1-free"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "opencode-flint-v1.1-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "flint-v1.1-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-subq-savant-1.4-free"
-capabilities = { stream = true, max_context = 4194304 }
-
-[[models.deployments]]
-id = "opencode-subq-savant-1.4-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "subq-savant-1.4-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "opencode-muse-ember-1.1-free"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "opencode-muse-ember-1.1-free"
-auth = "none"
-provider = "opencode"
-upstream_model = "muse-ember-1.1-free"
-billing = "free"
-shared_quota = "opencode-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-kimi-k3.1-pro"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "nvidia-kimi-k3.1-pro"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "moonshotai/kimi-k3.1-pro"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-[[models]]
-name = "nvidia-mistral-large-4"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "nvidia-mistral-large-4"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "mistralai/mistral-large-4-1t-a52b"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-# NVIDIA announces deprecation on 2026-12-14 and shutdown at 2026-12-15
-# 09:00 UTC; stop one hour before the shutdown instead of risking a paid or
-# failed route at the boundary.
-expires_at = 2026-12-15T08:00:00Z
-
-[[models]]
-name = "nvidia-nemotron-3.5-bolt-e4b"
-capabilities = { stream = true, max_context = 65536 }
-
-[[models.deployments]]
-id = "nvidia-nemotron-3.5-bolt-e4b"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "nvidia/nemotron-3.5-bolt-e4b"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-minimax-m3.1-flash"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "nvidia-minimax-m3.1-flash"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "minimaxai/minimax-m3.1-flash"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-nemotron-3.5-super-vl"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "nvidia-nemotron-3.5-super-vl"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-step-5-preview"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "nvidia-step-5-preview"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "stepfun-ai/step-5-preview"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-qwen4-35b-a3b"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "nvidia-qwen4-35b-a3b"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "qwen/qwen4-35b-a3b"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-glm-5.3-flash"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "nvidia-glm-5.3-flash"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "z-ai/glm-5.3-flash"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-# Free Endpoint marker gone from build.nvidia.com on 2026-12-09: parked, not
-# removed, so the evidence row stays readable.
-expires_at = 2026-12-09T00:00:00Z
-
-[[models]]
-name = "nvidia-nemotron-3.5-lightning"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "nvidia-nemotron-3.5-lightning"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "nvidia/nemotron-3.5-lightning-30b-a3b"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-laguna-xs-2.1"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "nvidia-laguna-xs-2.1"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "poolside/laguna-xs-2.1"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-nemotron-3-ultra"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "nvidia-nemotron-3-ultra"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "nvidia/nemotron-3-ultra-550b-a55b"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-nemotron-3-nano-omni"
-capabilities = { stream = true, max_context = 262144 }
-
-[[models.deployments]]
-id = "nvidia-nemotron-3-nano-omni"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-inkling-2-small"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "nvidia-inkling-2-small"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "thinkingmachines/inkling-2-small"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
-
-[[models]]
-name = "nvidia-inkling-2-mini"
-capabilities = { stream = true, max_context = 1048576 }
-
-[[models.deployments]]
-id = "nvidia-inkling-2-mini"
-credential = "nvidia-key"
-base_url = "https://integrate.api.nvidia.com/v1"
-upstream_model = "thinkingmachines/inkling-2-mini"
-billing = "free"
-shared_quota = "nvidia-free"
-priority = 0
-timeout_ms = 60000
 
 [[models]]
 name = "freemodel-gpt-6.2-astra"

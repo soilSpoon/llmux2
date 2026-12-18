@@ -3,19 +3,22 @@
 mod gemini_supply;
 mod model_identity;
 
+use model_identity::{eco_upstream_identity_exception, is_eco_upstream_model};
+
 pub use model_identity::{
     approved_upgrade_shape_exception, exact_first_upgrade_shape_exception,
-    known_variant_upstream_mismatch, model_identity_conflict, snapshot_retarget,
-    upgrade_substitution_conflict, variant_substitution_pair, IdentityConflict,
-    UpgradeSubstitutionConflict, SERVING_VARIANTS, SKU_TOKENS,
+    known_variant_upstream_mismatch, model_identity_conflict, restored_response_model,
+    same_serving_model, snapshot_retarget, upgrade_substitution_conflict,
+    variant_substitution_pair, IdentityConflict, UpgradeSubstitutionConflict,
+    ECO_UPSTREAM_IDENTITY_EXCEPTIONS, ECO_UPSTREAM_MODEL, SERVING_VARIANTS, SKU_TOKENS,
 };
 
 use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
     CatalogVerdict, ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
-    FixedUnit, NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
-    DEFAULT_TRIP_429S,
+    FixedUnit, FixedWindowSpec, NousState, ProviderKind, QuotaSpec, SubscriptionGuard,
+    TrafficClass, DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -45,6 +48,26 @@ pub enum ConfigError {
     Parse { offset: usize },
     #[error("{0}")]
     Invalid(String),
+}
+
+/// Whether a free deployment targets OpenCode's client-restricted hosted
+/// inference API. The public host is blocked regardless of adapter; the
+/// `opencode` adapter's default and compatibility paths are also blocked on
+/// alternate hosts.
+pub fn is_restricted_opencode_free_route(
+    provider: &ProviderKind,
+    billing: Billing,
+    base_url: &Uri,
+) -> bool {
+    if billing != Billing::Free {
+        return false;
+    }
+    let hosted = base_url.host().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("opencode.ai")
+    });
+    hosted
+        || (provider.0.as_ref() == provider::OPENCODE && base_url.path().starts_with("/inference/"))
 }
 
 pub struct ServerConfig {
@@ -238,14 +261,22 @@ pub struct CreditPool {
 /// provider means adding a kind here and its parser in llmux-server.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum FreeCatalogKind {
-    /// <https://opencode.ai/inference/v1/models>: free when `type` is chat
-    /// and every price the entry states is an explicit zero.
+    /// Accepted for backward-compatible config parsing only. OpenCode's free
+    /// chat access is restricted to its own client, so the gateway never polls
+    /// this kind or overlays its cached entries.
     #[serde(rename = "opencode_zen")]
     OpenCodeZen,
     /// <https://ai-gateway.kilo.ai/api/v1/models>: free on an explicit
     /// `isFree == true`, minus entries whose `expiration_date` has passed.
     #[serde(rename = "kilo")]
     Kilo,
+    /// <https://api.orcarouter.ai/api/free-package/public>: the anonymous
+    /// free package; an entry is free only on an explicit `is_free_tier ==
+    /// true` with a non-empty `free_alias` under a `success == true`, active
+    /// package. The aggregator's own rotating `orcarouter/free` alias is
+    /// never registered.
+    #[serde(rename = "orcarouter_free")]
+    OrcaRouterFree,
 }
 
 impl FreeCatalogKind {
@@ -253,6 +284,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "opencode_zen",
             Self::Kilo => "kilo",
+            Self::OrcaRouterFree => "orcarouter_free",
         }
     }
 
@@ -260,6 +292,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "https://opencode.ai/inference/v1/models",
             Self::Kilo => "https://ai-gateway.kilo.ai/api/v1/models",
+            Self::OrcaRouterFree => "https://api.orcarouter.ai/api/free-package/public",
         }
     }
 
@@ -267,6 +300,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => "opencode",
             Self::Kilo => "kilo",
+            Self::OrcaRouterFree => "orcarouter",
         }
     }
 
@@ -274,6 +308,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => provider::OPENCODE,
             Self::Kilo => provider::OPENAI_COMPAT,
+            Self::OrcaRouterFree => provider::OPENAI_COMPAT,
         }
     }
 
@@ -285,6 +320,7 @@ impl FreeCatalogKind {
         match self {
             Self::OpenCodeZen => Some(provider::OPENCODE_BASE_URL),
             Self::Kilo => Some("https://ai-gateway.kilo.ai/api/v1"),
+            Self::OrcaRouterFree => Some("https://api.orcarouter.ai/v1"),
         }
     }
 }
@@ -301,6 +337,8 @@ pub struct FreeCatalogSpec {
     pub provider: ProviderKind,
     pub base_url: Option<String>,
     /// Anonymous when absent: the deployment is generated with `auth = "none"`.
+    /// An `orcarouter_free` entry aimed at the default gateway must name one:
+    /// the package read is anonymous, its inference is not.
     pub credential: Option<Arc<str>>,
     pub shared_quota: Option<Arc<str>>,
     pub priority: i32,
@@ -337,6 +375,14 @@ pub struct CachedFreeModel {
     pub max_context: Option<u32>,
     /// RFC 3339 instant the free offer ends, when the catalog states one.
     pub expires_at: Option<String>,
+    /// Requests per minute the catalog states for this free alias; absent
+    /// when the catalog states none, so a zero reads as unstated, not as a
+    /// zero allowance.
+    #[serde(default)]
+    pub minute_limit: Option<u32>,
+    /// Requests per day the catalog states for this free alias, likewise.
+    #[serde(default)]
+    pub daily_limit: Option<u32>,
 }
 
 impl FreeCatalogCache {
@@ -422,6 +468,12 @@ pub struct RuntimeConfig {
     pub model_allowed_keys: HashMap<usize, Box<[Arc<str>]>>,
     pub models: Box<[CanonicalModel]>,
     pub deployments: Box<[Deployment]>,
+    /// Deployment ids the free-catalog overlay appended, in catalog order.
+    /// Their registered `upstream_model` is a catalog alias: the name the
+    /// upstream actually answers under is evidence only from the leg's own
+    /// successful answers, so the runtime learns and remembers it instead of
+    /// judging the first one as drift.
+    pub discovered_legs: Box<[Arc<str>]>,
     /// Exact-model candidates first, then these explicitly approved upgrade
     /// supply deployments, keyed by the requested canonical model index.
     pub model_upgrade_deployments: std::collections::HashMap<usize, Box<[DeploymentIdx]>>,
@@ -551,8 +603,13 @@ impl ConfigInventory {
         now: SystemTime,
         owned_subscription: bool,
     ) -> bool {
-        dep.billing.eligible(true, owned_subscription)
-            && !dep.fallback
+        dep.base_url.parse::<Uri>().is_ok_and(|base_url| {
+            !is_restricted_opencode_free_route(&dep.provider, dep.billing, &base_url)
+        }) && llmux_types::free_only_eligible(
+            dep.billing,
+            dep.balance_consuming,
+            owned_subscription,
+        ) && !dep.fallback
             && dep.upstream_model.as_ref() != "*"
             && self
                 .credentials
@@ -563,8 +620,10 @@ impl ConfigInventory {
     }
 
     /// Every model name a free-only key's list advertises that has no leg
-    /// the key could use, as the server's `/v1/models` decides it. It
-    /// follows the server's `/v1/models`: a name the global `server.deny`
+    /// the key could use, as the server's `/v1/models` decides it. It omits
+    /// models the runtime hides because their only routes are restricted
+    /// OpenCode free legs or billed fallbacks. It follows the server's
+    /// `/v1/models`: a name the global `server.deny`
     /// list matches is not offered, whatever the key's list says; an empty
     /// `models` list offers only the names that have a free leg, so it
     /// advertises nothing without one; a `models` entry (exact or glob)
@@ -584,6 +643,9 @@ impl ConfigInventory {
             .iter()
             .filter(|model| {
                 if self.denied(&model.name) {
+                    return false;
+                }
+                if self.has_only_restricted_opencode_free_routes(model) {
                     return false;
                 }
                 self.free_only_policies.iter().any(|policy| {
@@ -606,6 +668,34 @@ impl ConfigInventory {
                     .collect(),
             })
             .collect()
+    }
+
+    fn has_only_restricted_opencode_free_routes(&self, model: &ModelInventory) -> bool {
+        let mut candidates: Vec<&DeploymentInventory> = model.deployments.iter().collect();
+        for upgrade in self
+            .model_upgrades
+            .iter()
+            .filter(|upgrade| upgrade.request == model.name.as_ref())
+        {
+            candidates.extend(
+                self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref()),
+            );
+        }
+
+        let mut has_restricted_route = false;
+        for dep in candidates {
+            if dep.base_url.parse::<Uri>().is_ok_and(|base_url| {
+                is_restricted_opencode_free_route(&dep.provider, dep.billing, &base_url)
+            }) {
+                has_restricted_route = true;
+                continue;
+            }
+            if dep.fallback && dep.billing == Billing::Billed {
+                continue;
+            }
+            return false;
+        }
+        has_restricted_route
     }
 
     /// Whether the global `server.deny` list hides `name`.
@@ -866,6 +956,14 @@ pub struct AutoClawPortalCredential {
 }
 
 impl RuntimeConfig {
+    /// Whether this deployment was appended by the free-catalog overlay
+    /// rather than written in the config. A discovered leg's upstream
+    /// identity is what its answers report, so the drift check learns it
+    /// first (see `llmux_core`'s observed-model pins).
+    pub fn is_discovered_leg(&self, id: &str) -> bool {
+        self.discovered_legs.iter().any(|leg| leg.as_ref() == id)
+    }
+
     /// Where the runtime leg state file lives: `server.leg_state_path`, else
     /// `llmux-leg-state.toml` next to the active config file, else that name
     /// in the working directory. One rule for the server, `/admin/reload`
@@ -913,6 +1011,25 @@ impl RuntimeConfig {
                 .iter()
                 .copied(),
         )
+    }
+
+    /// Whether every route is restricted OpenCode free supply or a billed
+    /// fallback behind it. Such a model is not offered: a paid fallback must
+    /// not silently replace the restricted free route.
+    pub fn has_only_restricted_opencode_free_routes(&self, index: usize) -> bool {
+        let mut has_restricted_route = false;
+        for idx in self.deployment_candidates(index) {
+            let dep = &self.deployments[idx.0 as usize];
+            if is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url) {
+                has_restricted_route = true;
+                continue;
+            }
+            if dep.fallback && dep.billing == Billing::Billed {
+                continue;
+            }
+            return false;
+        }
+        has_restricted_route
     }
 
     /// Whether the request may be offered `name` at all: the same config-level
@@ -994,7 +1111,12 @@ impl RuntimeConfig {
             self.deployment_candidates(index).any(|idx| {
                 let dep = &self.deployments[idx.0 as usize];
                 !dep.fallback
-                    && dep.billing.eligible(true, owned_subscription)
+                    && !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
+                    && llmux_types::free_only_eligible(
+                        dep.billing,
+                        dep.balance_consuming,
+                        owned_subscription,
+                    )
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
@@ -1026,12 +1148,42 @@ fn load_raw(path: impl AsRef<Path>) -> Result<RawConfig, ConfigError> {
     Ok(raw)
 }
 
+/// The quota a discovered entry states: the catalog's minute cap as the leg's
+/// sliding `rpm` window and its daily cap as one fixed `requests` window whose
+/// boundaries are whole days from the epoch, so every reset falls on UTC
+/// midnight. An entry that states neither keeps the default quota, exactly as
+/// every discovered lane did before the catalog carried caps; a stated 0 is
+/// still "no cap stated" and never becomes a zero budget.
+fn discovered_quota(entry: &CachedFreeModel) -> QuotaSpec {
+    let mut quota = QuotaSpec::default();
+    if let Some(rpm) = entry.minute_limit.filter(|rpm| *rpm > 0) {
+        quota.rpm = Some(rpm);
+    }
+    if let Some(max) = entry.daily_limit.filter(|max| *max > 0) {
+        quota.fixed.push(FixedWindowSpec {
+            unit: FixedUnit::Requests,
+            max,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        });
+    }
+    quota
+}
+
 impl RawConfig {
     /// Append one canonical model with one free deployment per cached
     /// catalog entry. A name the static config (or an earlier catalog)
     /// already carries is skipped: the written config always wins, and a
     /// model is never registered twice.
     fn apply_free_catalog_overlay(&mut self, cache: &FreeCatalogCache, now: SystemTime) {
+        if !self.free_catalogs.iter().any(|catalog| {
+            catalog
+                .catalog_kind()
+                .is_some_and(|kind| kind != FreeCatalogKind::OpenCodeZen)
+        }) {
+            return;
+        }
         let mut model_names: HashSet<String> = self
             .models
             .iter()
@@ -1055,6 +1207,9 @@ impl RawConfig {
             else {
                 continue;
             };
+            if kind == FreeCatalogKind::OpenCodeZen {
+                continue;
+            }
             // A cache written for a different source under the same id is
             // not this catalog's last known good set.
             let source = format!(
@@ -1097,6 +1252,10 @@ impl RawConfig {
                 }
                 model_names.insert(name.clone());
                 deployment_ids.insert(name.clone());
+                // The leg's upstream id is the catalog alias, not the name
+                // its answers report: the runtime learns that from its first
+                // success (see `llmux_types::observed_models`).
+                self.discovered_legs.push(name.clone());
                 self.models.push(RawModel {
                     name: name.clone(),
                     exclude: None,
@@ -1136,7 +1295,10 @@ impl RawConfig {
                         upstream_model: entry.upstream_id.clone(),
                         strip_request_fields: Box::default(),
                         priority: catalog.priority.unwrap_or(0),
-                        quota: QuotaSpec::default(),
+                        // The catalog's stated caps ride on the leg, so a
+                        // catalog edit that caps or narrows an offer takes
+                        // effect on the next rebuild with no code edit.
+                        quota: discovered_quota(entry),
                         shared_quota: catalog.shared_quota.clone(),
                         timeout_ms: catalog.timeout_ms,
                         max_context: entry.max_context,
@@ -1191,6 +1353,11 @@ struct RawConfig {
     /// themselves at runtime, fed by the discovery cache.
     #[serde(default)]
     free_catalogs: Vec<RawFreeCatalog>,
+    /// Deployment ids the overlay below appended. Not config input:
+    /// `skip` keeps the written config's surface unchanged, so an author
+    /// cannot mark a hand-written leg as discovered.
+    #[serde(skip)]
+    discovered_legs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1217,6 +1384,7 @@ impl RawFreeCatalog {
         match self.kind.as_str() {
             "opencode_zen" => Some(FreeCatalogKind::OpenCodeZen),
             "kilo" => Some(FreeCatalogKind::Kilo),
+            "orcarouter_free" => Some(FreeCatalogKind::OrcaRouterFree),
             _ => None,
         }
     }
@@ -1821,6 +1989,7 @@ impl RawConfig {
             model_upgrades: raw_model_upgrades,
             budget_guards: raw_budget_guards,
             free_catalogs: raw_free_catalogs,
+            discovered_legs,
         } = self;
         let request_timeout = timeout(server.request_timeout_ms)?;
         if server.max_request_bytes == 0 {
@@ -2726,6 +2895,23 @@ impl RawConfig {
                     selected
                 }
             };
+            for &idx in &supply_deployments {
+                let deployment = &deployments[idx.0 as usize];
+                if is_eco_upstream_model(deployment.upstream_model.as_ref())
+                    && !eco_upstream_identity_exception(
+                        upgrade.request.as_str(),
+                        deployment.upstream_model.as_ref(),
+                    )
+                {
+                    return Err(invalid(&format!(
+                        "model upgrade {} -> {} supply deployment {} uses eco upstream {} but the request model is not an approved eco exception",
+                        upgrade.request,
+                        upgrade.supply,
+                        deployment.id.as_ref(),
+                        deployment.upstream_model.as_ref(),
+                    )));
+                }
+            }
             if exact_first_upgrade_shape_exception(&upgrade.request, &upgrade.supply)
                 || variant_substitution_pair(&upgrade.request, &upgrade.supply)
             {
@@ -2794,6 +2980,7 @@ impl RawConfig {
         let mut config = RuntimeConfig {
             budget_guards,
             free_catalogs,
+            discovered_legs: discovered_legs.into_iter().map(Arc::from).collect(),
             free_allowance_unknown: Box::new([]),
             shared_quotas,
             credit_pools,
@@ -3336,11 +3523,14 @@ fn timeout(ms: u64) -> Result<Duration, ConfigError> {
 }
 
 /// Validate the `[[free_catalogs]]` entries into their resolved specs. The
-/// two hard rules: a catalog URL is never `openrouter.ai` (the one provider
+/// hard rules: a catalog URL is never `openrouter.ai` (the one provider
 /// whose free-marker shape this gateway never trusts) nor anything but HTTPS
-/// or a loopback HTTP endpoint, and a credential the entries name must be a
-/// declared one. What a catalog entry means for billing is the fetcher's
-/// fail-closed decision, not this validation's.
+/// or a loopback HTTP endpoint, a credential the entries name must be a
+/// declared one, and an `orcarouter_free` entry whose legs would dial its
+/// default gateway must name one, because that gateway reads the package
+/// anonymously but requires a bearer key for inference. What a catalog entry
+/// means for billing is the fetcher's fail-closed decision, not this
+/// validation's.
 #[allow(clippy::too_many_arguments)]
 fn resolve_free_catalogs(
     raw: Vec<RawFreeCatalog>,
@@ -3364,9 +3554,10 @@ fn resolve_free_catalogs(
         let kind = match entry.kind.as_str() {
             "opencode_zen" => FreeCatalogKind::OpenCodeZen,
             "kilo" => FreeCatalogKind::Kilo,
+            "orcarouter_free" => FreeCatalogKind::OrcaRouterFree,
             other => {
                 return Err(invalid(&format!(
-                    "free catalog kind {other:?} is not a supported catalog; supported kinds: opencode_zen, kilo"
+                    "free catalog kind {other:?} is not a supported catalog; supported kinds: opencode_zen, kilo, orcarouter_free"
                 )))
             }
         };
@@ -3428,6 +3619,19 @@ fn resolve_free_catalogs(
                 Ok(uri.to_string())
             })
             .transpose()?;
+        // The public package is read anonymously, but inference on the
+        // default OrcaRouter gateway always needs a bearer key. An
+        // anonymous catalog aimed there would register lanes buyers can see
+        // and never call, so it is refused at load time. An operator-run
+        // gateway override keeps its own auth policy.
+        if kind == FreeCatalogKind::OrcaRouterFree && credential.is_none() {
+            let gateway = base_url.as_deref().or_else(|| kind.default_base_url());
+            if gateway.is_some_and(targets_orcarouter_default_gateway) {
+                return Err(invalid(
+                    "free catalog kind orcarouter_free needs a credential: its public package is anonymous to read, but inference on the default api.orcarouter.ai gateway requires a bearer key",
+                ));
+            }
+        }
         if let Some(group) = &entry.shared_quota {
             if !shared_quotas.contains_key(group.as_str())
                 && !credit_pools.contains_key(group.as_str())
@@ -3498,6 +3702,24 @@ fn upstream_uri(value: &str) -> Result<Uri, ConfigError> {
     Err(invalid("base_url must be HTTPS (HTTP is allowed only for loopback) with no credentials, query or fragment"))
 }
 
+/// The default OrcaRouter inference gateway. Its free package is anonymous
+/// to read, but every inference call on this host needs a bearer key.
+const ORCAROUTER_GATEWAY_HOST: &str = "api.orcarouter.ai";
+
+fn targets_orcarouter_default_gateway(url: &str) -> bool {
+    let Ok(uri) = upstream_uri(url) else {
+        return false;
+    };
+    uri.scheme_str() == Some("https")
+        && matches!(uri.port_u16(), None | Some(443))
+        && uri.host().is_some_and(|host| {
+            // A trailing dot names the same DNS host, as `is_openrouter_host`
+            // treats it, so it must not slip past the credential check.
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case(ORCAROUTER_GATEWAY_HOST)
+        })
+}
+
 /// Morph upstream ids the Ultra plan includes without per-token billing
 /// ("No token meter", docs.morphllm.com/ultra-plan). Inclusion is a property
 /// of the account's seat, not of the model, so the loader cannot tell a free
@@ -3555,6 +3777,7 @@ fn unknown_free_allowance(config: &RuntimeConfig) -> Box<[Arc<str>]> {
         .deployments
         .iter()
         .filter(|dep| dep.billing == Billing::Free)
+        .filter(|dep| !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url))
         .filter(|dep| !config.free_allowance_stated(dep, now))
         .map(|dep| dep.id.clone())
         .collect()
@@ -4022,81 +4245,66 @@ billing = "billed"
                 .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
             "the shipped free-provider example must not route through OpenRouter"
         );
-        let expiry = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-        let expected = [
-            "explabs-gpt-6-luna",
-            "explabs-deepseek-v4.1-flash",
-            "explabs-deepseek-v4.1-flash-1214-uncensored",
-            "packet-deepseek-v4.1-flash",
-            "packet-minimax-m3.1-flash",
-            "packet-qwen2.5-1.5b-instruct",
-            "opencode-big-pickle",
-            "opencode-iceman-free",
-            "opencode-deepseek-v4.1-flash-free",
-            "opencode-hy4-flash-free",
-            "opencode-mimo-v2.6-flash-free",
-            "opencode-nemotron-3.5-lightning-free",
-            "opencode-nemotron-3.5-super-vl-free",
-            "opencode-flint-v1.1-free",
-            "opencode-subq-savant-1.4-free",
-            "opencode-muse-ember-1.1-free",
-            "nvidia-kimi-k3.1-pro",
-            "nvidia-mistral-large-4",
-            "nvidia-nemotron-3.5-bolt-e4b",
-            "nvidia-minimax-m3.1-flash",
-            "nvidia-nemotron-3.5-super-vl",
-            "nvidia-step-5-preview",
-            "nvidia-qwen4-35b-a3b",
-            "nvidia-glm-5.3-flash",
-            "nvidia-nemotron-3.5-lightning",
-            "nvidia-laguna-xs-2.1",
-            "nvidia-nemotron-3-ultra",
-            "nvidia-nemotron-3-nano-omni",
-            "nvidia-inkling-2-small",
-            "nvidia-inkling-2-mini",
-            "freemodel-gpt-6.2-astra",
-            "freemodel-gpt-6-luna",
-            "freemodel-grok-4.7",
-            "freemodel-claude-haiku-5.5",
-            "freemodel-glm-5.3-flash",
-            "freemodel-deepseek-v4.1-flash-1017",
-            "morph-kimik31",
-            "morph-dsv41flash",
-            "morph-dsv41flash-1017",
-            "cf-gpt-oss-120b",
-            "cf-gpt-oss-20b",
-            "cf-llama-3.3-70b-instruct-fp8-fast",
-            "cf-llama-4-scout-17b",
-            "cf-gemma-4-26b-a4b-it",
-            "cf-qwen3.8-27b",
-            "cf-qwen2.5-coder-32b-instruct",
-            "cf-glm-4.7-flash",
-            "cf-mistral-small-3.1-24b-instruct",
-            "cf-gemma-sea-lion-v4-27b-it",
-            "cf-granite-4.0-h-micro",
-            "cf-phonellm-mini-alpha-2",
-            "kilo-auto-free",
-            "kilo-glm-5.3-free",
-            "kilo-flint-v1.1-free",
-            "kilo-nemotron-3.5-lightning-free",
-            "kilo-nemotron-3.5-super-vl-free",
-            "kilo-nemotron-3-ultra-free",
-            "kilo-nemotron-3-nano-omni-free",
-        ];
-        assert_eq!(parsed.deployments.len(), expected.len());
-        assert_eq!(
+        assert!(
             parsed
-                .deployments
+                .free_catalogs
                 .iter()
-                .filter(|dep| {
-                    !dep.id.starts_with("morph-")
-                        && !dep.id.starts_with("cf-")
-                        && !dep.id.starts_with("kilo-")
-                })
-                .count(),
-            36,
-            "the scanned temporary-offer inventory excludes only the three Morph allowance legs"
+                .all(|spec| { spec.kind != super::FreeCatalogKind::OpenCodeZen }),
+            "the shipped example must not request restricted OpenCode free discovery"
         );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free || dep.provider.0.as_ref() != provider::OPENCODE
+            }),
+            "the shipped example must not advertise OpenCode chat as free"
+        );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free || dep.base_url.host() != Some("opencode.ai")
+            }),
+            "the shipped example must not route free traffic to OpenCode through another adapter"
+        );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free
+                    || dep.base_url.host() != Some("integrate.api.nvidia.com")
+            }),
+            "NVIDIA hosted trial endpoints are not general production-free routes"
+        );
+        for host in [
+            "freemodel.in",
+            "api.experientiallabs.ai",
+            "api.cloudflare.com",
+            "ai-gateway.kilo.ai",
+            "api.morphllm.com",
+        ] {
+            assert!(
+                parsed.deployments.iter().any(|dep| {
+                    dep.billing == Billing::Free && dep.base_url.host() == Some(host)
+                }),
+                "eligible free provider {host} must remain in the sample"
+            );
+        }
+        // Structure and generic rules only. Temporary offers rotate, so this
+        // permanent check must not pin deployment IDs, expiry dates, or exact
+        // route counts; aliases and multiple legs are covered by the synthetic
+        // test below. Provider eligibility terms belong in the dated audit,
+        // not in a model-name or route-count assertion.
+        for dep in parsed.deployments.iter() {
+            if dep.billing != Billing::Free {
+                continue;
+            }
+            let family = dep
+                .shared_quota
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} must name a shared quota family", dep.id));
+            assert!(
+                parsed.shared_quotas.contains_key(family),
+                "{} references undefined shared quota {family}",
+                dep.id
+            );
+            assert_ne!(dep.base_url.host(), Some("openrouter.ai"), "{}", dep.id);
+        }
         // Morph Ultra: three free legs on one plan allowance. The USD guard
         // reads the account's `ultraDailyAllowance`; the abliterated model
         // is metered and must not appear as a free leg.
@@ -4117,71 +4325,18 @@ billing = "billed"
                 .all(|dep| !dep.id.contains("abliterated")),
             "a metered Morph model is never a free leg"
         );
-        let mut seen = HashSet::new();
-        for dep in parsed.deployments.iter() {
-            seen.insert(dep.id.to_string());
-            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
-            assert!(dep.shared_quota.is_some(), "{}", dep.id);
-            match dep.id.as_ref() {
-                // The XPLabs free launch has no provider end date; use the
-                // scan tracker's short conservative expiry instead of an
-                // open-ended promotional lane.
-                "explabs-deepseek-v4.1-flash-1214-uncensored" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_638_400)), "{}", dep.id)
-                }
-                // NVIDIA announced deprecation on 2026-12-14 and shutdown at
-                // 2026-12-15 09:00 UTC; stop one hour before the shutdown.
-                "nvidia-mistral-large-4" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_321_600)), "{}", dep.id)
-                }
-                // Parked 2026-12-09: the build.nvidia.com page no longer resolves
-                // to a model page with a Free Endpoint marker.
-                "nvidia-glm-5.3-flash" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_796_774_400)), "{}", dep.id)
-                }
-                "packet-deepseek-v4.1-flash"
-                | "packet-minimax-m3.1-flash"
-                | "packet-qwen2.5-1.5b-instruct" => {
-                    assert_eq!(dep.expires_at, Some(expiry(1_797_379_200)), "{}", dep.id)
-                }
-                id if id.starts_with("opencode-") => {
-                    assert_eq!(dep.expires_at, None, "{}", dep.id);
-                    assert_eq!(dep.provider.0.as_ref(), provider::OPENCODE);
-                    assert!(dep.credential.is_empty());
-                    assert_eq!(dep.base_url.to_string(), provider::OPENCODE_BASE_URL);
-                    if dep.id.as_ref() == "opencode-big-pickle" {
-                        assert_eq!(dep.max_context, Some(200_000));
-                    }
-                }
-                // The account's 3-parallel cap lives on the credential, shared
-                // by every freemodel leg, not on each deployment.
-                id if id.starts_with("freemodel-") => assert_eq!(dep.quota.concurrent, None),
-                // Kilo lanes are documented anonymous access: no credential,
-                // per-IP allowance shared through one rpm family [K2].
-                id if id.starts_with("kilo-") => {
-                    assert!(dep.credential.is_empty(), "{}", dep.id);
-                    assert_eq!(dep.shared_quota.as_deref(), Some("kilo-anonymous"));
-                    assert_eq!(dep.base_url.host(), Some("ai-gateway.kilo.ai"));
-                }
-                id if id.starts_with("cf-") => {
-                    assert_eq!(dep.credential.as_ref(), "cloudflare-key");
-                    assert_eq!(dep.shared_quota.as_deref(), Some("cloudflare-free"));
-                }
-                _ => assert_eq!(dep.expires_at, None, "{}", dep.id),
-            }
-        }
-        for id in expected {
-            assert!(seen.contains(id), "example config is missing {id}");
-        }
-        assert_eq!(
-            parsed
-                .deployments
-                .iter()
-                .filter(|dep| dep.id.starts_with("opencode-"))
-                .count(),
-            10,
-            "every zero-priced chat lane in the OpenCode catalog is configured"
+        let (kind, catalog_url, shared_quota) = (
+            super::FreeCatalogKind::Kilo,
+            "https://ai-gateway.kilo.ai/api/v1/models",
+            "kilo-anonymous",
         );
+        let spec = parsed
+            .free_catalogs
+            .iter()
+            .find(|spec| spec.kind == kind)
+            .expect("runtime free-catalog source");
+        assert_eq!(spec.catalog_url, catalog_url);
+        assert_eq!(spec.shared_quota.as_deref(), Some(shared_quota));
         assert_eq!(
             parsed.credential_quotas["freemodel-key"].concurrent,
             Some(3)
@@ -4192,19 +4347,6 @@ billing = "billed"
             parsed.shared_quotas["freemodel-free"].fixed[0].max,
             1_000_000
         );
-        // 12 live-verified Workers AI chat lanes plus 7 documented Kilo
-        // anonymous free lanes join the scan inventory.
-        for (prefix, count) in [("cf-", 12), ("kilo-", 7)] {
-            assert_eq!(
-                parsed
-                    .deployments
-                    .iter()
-                    .filter(|dep| dep.id.starts_with(prefix))
-                    .count(),
-                count,
-                "{prefix}"
-            );
-        }
         // Kilo anonymous: 200 requests/hour/IP [K2]; rpm=3 admits at most
         // 180/hour — the closest bound that never exceeds the real cap.
         assert_eq!(parsed.shared_quotas["kilo-anonymous"].rpm, Some(3));
@@ -4215,29 +4357,59 @@ billing = "billed"
         let cf = &parsed.shared_quotas["cloudflare-free"];
         assert_eq!(cf.fixed[0].max, 30_000);
         assert_eq!(cf.fixed[0].span_secs, 86_400);
-        for name in ["deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash"] {
-            assert!(
-                parsed.model_names.contains_key(name),
-                "legacy request name {name} must stay routable"
-            );
+    }
+
+    #[test]
+    fn synthetic_alias_and_multiple_legs_share_one_free_quota() {
+        std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret");
+        let text = r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "free-key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[shared_quotas]]
+name = "shared-family"
+rpm = 3
+tpm = 400000
+
+[[models]]
+name = "canonical-model"
+aliases = ["legacy-name", "other-alias"]
+
+[[models.deployments]]
+id = "leg-a"
+credential = "free-key"
+base_url = "https://example.invalid/v1"
+upstream_model = "up-a"
+billing = "free"
+shared_quota = "shared-family"
+
+[[models.deployments]]
+id = "leg-b"
+credential = "free-key"
+base_url = "https://example.invalid/v1"
+upstream_model = "up-b"
+billing = "free"
+shared_quota = "shared-family"
+"#;
+        let parsed = RuntimeConfig::parse(text).expect("fixed synthetic alias config must load");
+        let canonical = parsed.model_names["canonical-model"];
+        for alias in ["canonical-model", "legacy-name", "other-alias"] {
+            assert_eq!(parsed.model_names[alias], canonical, "{alias}");
         }
-        let deepseek = &parsed.models[parsed.model_names["deepseek-v4.1-flash"]];
-        assert_eq!(deepseek.deployments.len(), 2);
-        assert!(seen.contains("freemodel-gpt-6-luna"));
-        for (id, upstream) in [
-            ("nvidia-inkling-2-small", "thinkingmachines/inkling-2-small"),
-            ("freemodel-gpt-6-luna", "gpt-6-luna"),
-            ("freemodel-grok-4.7", "grok-4.7"),
-            ("explabs-gpt-6-luna", "gpt-6-luna:free"),
-            ("explabs-deepseek-v4.1-flash", "deepseek-v4.1-flash:free"),
-        ] {
-            let dep = parsed
-                .deployments
-                .iter()
-                .find(|dep| dep.id.as_ref() == id)
-                .unwrap();
-            assert_eq!(dep.upstream_model.as_ref(), upstream);
+        let model = &parsed.models[canonical];
+        assert_eq!(model.deployments.len(), 2, "both legs serve the alias");
+        for leg in model.deployments.iter() {
+            let dep = &parsed.deployments[leg.0 as usize];
+            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
+            assert_eq!(dep.shared_quota.as_deref(), Some("shared-family"));
         }
+        assert_eq!(parsed.shared_quotas["shared-family"].rpm, Some(3));
     }
 
     #[test]
@@ -6340,7 +6512,7 @@ billing = "free"
         assert!(glm.balance_consuming);
         assert!(
             !glm.billing.spends_money(),
-            "a marker only: still free to routing"
+            "still free in its billing class: the marker is read by the gate"
         );
         let deepseek = inventory
             .models
@@ -6429,6 +6601,98 @@ billing = "free"
         let advertised = inventory.advertised_without_free_leg();
         let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(names, ["no-allowance"]);
+    }
+
+    #[test]
+    fn a_hidden_restricted_model_is_not_reported_as_advertised_without_free_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["restricted-model"]
+free_only = true
+
+[[models]]
+name = "restricted-model"
+[[models.deployments]]
+id = "restricted-opencode"
+auth = "none"
+provider = "opencode"
+base_url = "https://opencode.ai/inference/openai/v1"
+upstream_model = "restricted-model"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "hidden restricted supply is not advertised: {advertised:?}"
+        );
+    }
+
+    /// K: a `free` marker on a leg whose provider meter draws a prepaid
+    /// balance is money, so a free-only key has no structural free leg for
+    /// it — the server's 404 gate and the doctor's advertisement both read
+    /// this. An unmarked free leg keeps the name offered.
+    #[test]
+    fn balance_gate_a_metered_free_leg_is_no_structural_free_leg() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            std::env::set_var("LLMUX_CONFIG_BALANCE_GATE_KEY", "test-key");
+        });
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_BALANCE_GATE_KEY"]
+
+[[server.key_policies]]
+key = "env:LLMUX_CONFIG_BALANCE_GATE_KEY"
+models = ["metered", "plain"]
+free_only = true
+
+[[models]]
+name = "metered"
+[[models.deployments]]
+id = "metered-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "metered-upstream"
+billing = "free"
+balance_consuming = true
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "plain"
+[[models.deployments]]
+id = "plain-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "plain-upstream"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        // The catalog and doctor report path counts a name advertised with
+        // no usable supply.
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(names, ["metered"]);
+
+        // The server's 404 gate reads the same rule.
+        let runtime = RuntimeConfig::parse(config).expect("the runtime config loads");
+        let now = SystemTime::now();
+        assert!(
+            !runtime.has_structural_offered_leg("metered", now, |_| true, false),
+            "a leg that spends a prepaid balance is no structural free leg"
+        );
+        assert!(
+            runtime.has_structural_offered_leg("plain", now, |_| true, false),
+            "an unmarked free leg stays free supply"
+        );
     }
 
     /// A leg the provider table knows no class for is never a disagreement:

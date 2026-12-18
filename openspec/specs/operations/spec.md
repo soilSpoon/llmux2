@@ -432,8 +432,16 @@ kind, even when the terminal routing failure is an aggregate kind such as
 record SHALL also carry `candidate_selection` with the configured candidate
 count, the count considered before selection stopped, the attempt budget,
 whether the request was free-only, the retry delay in milliseconds when one
-is known, and per-request counts of candidate skip reasons. Skip reason keys
-SHALL distinguish pre-send policy skips (`free_only_billed` and
+is known, and per-request counts of candidate skip reasons. A refusal before
+routing SHALL also carry `candidate_selection` when the config knows the
+requested name, with zero considered, the request's attempt budget and
+free-only flag, and each configured candidate counted once under the reason
+it could not serve (`free_only_billed`, `free_only_balance_consuming`,
+`fallback_leg`, `disabled`, `expired`, or `free_account_unqualified`), so a
+structural refusal is not read as an unknown name; a name the config does not
+know SHALL carry no `candidate_selection`. Skip reason keys
+SHALL distinguish pre-send policy skips (`free_only_billed`,
+`free_only_balance_consuming`, and
 `terminal_quota_billed`), eligibility skips (`disabled`, `not_provisioned`,
 `unsupported_format`, `expired`, `context_length`, `unsupported_conversion`,
 `output_token_limit`, and `upstream_unavailable`), cooldowns (`cooldown`),
@@ -736,6 +744,31 @@ row is removed.
 WHEN a poll reads an `[[auth]]` row and the operator re-enables the
 credential, whose clear commits, before the poll applies its read
 THEN the leg stays open, and the poll does not put the park back.
+
+### Requirement: Discovered-leg names are remembered beside the leg state file
+
+The gateway SHALL remember the model name each discovered free leg's answers
+report in a file beside the leg state file: `leg-state.toml` SHALL become
+`leg-state.observed-models.toml`. The file SHALL be kept apart from the leg
+state file, because a `[[leg]]` row with `state = "active"` means "no park" to
+every reader. Writers SHALL use the leg state writers' lock convention
+(`<path>.lock`, bounded wait) and an atomic replace. A missing file SHALL
+remember nothing. A file that does not parse SHALL remember nothing, SHALL be
+reported on stderr, and SHALL never be replaced. An operator reviewing a
+`canonical_drift` park of a discovered leg releases it by removing that leg's
+row from the leg state file and that leg's entry from the observed-model file,
+so the next successful answer pins the name now served.
+
+#### Scenario: A restart keeps the remembered name
+
+WHEN the gateway starts with an observed-model file that names a leg's model
+THEN the leg's first answer after the restart is judged against that name
+instead of being pinned again.
+
+#### Scenario: A discovered leg's name is not written into the leg state file
+
+WHEN a discovered leg's first successful answer pins its name
+THEN the leg state file gains no `[[leg]]` row for that leg.
 
 #### Scenario: A poll that cannot confirm the file applies nothing
 
@@ -1292,6 +1325,21 @@ completion and classify by the response's `usage.cost`: zero or less is
 A quota or rate-limit class answer — status 429 or a quota/rate-limit
 code in any error field — SHALL be `unknown` (a parked leg), never
 `billed` or `unavailable`, so temporary caps never remove a model.
+
+`--scan-evidence-file PATH` SHALL be valid only with the probing Experiential
+scan: the flag SHALL be rejected with any other provider, with
+`--scan-metadata-only`, and without a key, because none of those measures a
+candidate's cost. After the probes and before the completion outcome, the
+scan SHALL write `PATH` from this run's answers only: one entry per `:free`
+candidate the probe measured at `usage.cost` zero or less, naming the combo
+(the upstream id without its `:free` suffix), the upstream id, `cost_basis`
+`measured_zero` and this run's `measured_at`, and carrying no other key. A
+positive, quota, unavailable or unprobed answer SHALL produce no entry, and
+neither SHALL an id or combo the reviewed table already carries. The file
+SHALL be rebuilt from this run, so an entry this run did not prove free
+disappears; a run that fails its provider read SHALL leave the file
+untouched, and a write failure SHALL fail the run before `completed` is
+published. The file SHALL NOT carry a credential or any synthetic key value.
 
 `--scan-metadata-only` is valid only with `--scan-free experlabs`. In
 that mode the scan SHALL NOT read the promotion-marker page and SHALL

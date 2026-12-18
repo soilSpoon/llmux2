@@ -295,9 +295,9 @@ the verified-free set SHALL be dropped with a warning, in every combo and
 strategy: the account is overdrawn, so billed models OCI observed
 (`claude-haiku-5.5`, `qwen3.8-27b`, `deepseek-v4.1-flash-1017`) must never be
 generated, and a combo left with no deployments is skipped. The verified-free
-set SHALL be checked against a committed snapshot of the keyless
-`GET /api/plan-discounts` endpoint: every emitted slug must still reach a 100%
-discount on some paid plan.
+set of reviewed rows SHALL be checked against a committed snapshot of the
+keyless `GET /api/plan-discounts` endpoint: every reviewed slug must still
+reach a 100% discount on some paid plan.
 
 #### Scenario: Reviewed combo with an eligible XPLabs connection
 - **WHEN** a reviewed combo has paid legs and an eligible XPLabs connection exists
@@ -311,6 +311,64 @@ discount on some paid plan.
 - **WHEN** the XPLabs connection is inactive, unusable, OAuth, on another host or
   prefix, or the combo is unreviewed
 - **THEN** no free route is placed, while billed legs are still dropped
+
+### Requirement: Free XPLabs variants published after the reviewed table
+
+A free model XPLabs publishes after the reviewed table was written SHALL be
+adoptable without a Rust edit, from `xplabs-free-variants.json` beside the
+emitted config. Each entry names `combo`, `upstream_id`, a `cost_basis` of
+`measured_zero` and a non-empty `measured_at`. An entry missing any of them,
+or stating any other cost basis, SHALL never register as free, and its
+`upstream_id` SHALL then be dropped as billed like any other unverified model.
+A reviewed row SHALL win over a sidecar entry naming the same combo or upstream
+id, and a malformed or unreadable sidecar SHALL stop the import rather than
+silently accept or drop the variants. A sidecar entry SHALL NOT rely on the
+committed plan-discount snapshot: its own measured zero-cost evidence is the
+whole admission rule. Pinning a rotating alias to a response `canonical_model`
+and parking the leg when it changes remains a separate decision and SHALL NOT
+be inferred here.
+
+#### Scenario: Sidecar entry with measured zero cost
+- **WHEN** the sidecar states a combo, an upstream id, `measured_zero` and a
+  measurement date
+- **THEN** that combo's XPLabs leg is placed first, exactly like a reviewed model
+
+#### Scenario: Sidecar entry without zero-cost evidence
+- **WHEN** an entry omits `measured_at` or states another cost basis
+- **THEN** no free route is placed for it, and a declared leg for that id is
+  dropped as billed with a warning
+
+#### Scenario: Malformed sidecar
+- **WHEN** the sidecar is not a JSON array
+- **THEN** the import fails and no configuration is written
+
+### Requirement: Probe scans record their own zero-cost evidence
+
+The evidence above SHALL be producible by the system itself, without a
+hand-written file: `llmux-import --scan-free experlabs --scan-key-file PATH`
+with `--scan-evidence-file PATH` SHALL write the sidecar from this run's own
+one-token probes. Each entry SHALL name the combo (the probed upstream id
+without its `:free` suffix), that upstream id, `cost_basis` `measured_zero`
+and this run's `measured_at`, and SHALL carry no other key, so neither the
+probe text nor a credential rides along. A candidate answered with
+a positive cost, a quota answer, an unavailable model or no probe at all
+SHALL NOT become an entry, and neither SHALL an id or combo the reviewed
+table already carries. The file SHALL be rebuilt from this run, so a variant
+this run no longer proved free disappears; a scan that could not read its
+catalog SHALL leave the file untouched. `--scan-evidence-file` SHALL be
+rejected with any provider other than `experlabs`, with
+`--scan-metadata-only`, and without a key: unproven rows SHALL never be
+written as evidence.
+
+#### Scenario: Probe measured zero cost
+- **WHEN** the scan probes a newly published `:free` variant and the answer
+  carries `usage.cost == 0`
+- **THEN** the sidecar names that variant and the import places its leg first
+
+#### Scenario: Probe measured a positive cost
+- **WHEN** the probe answer carries a positive `usage.cost`
+- **THEN** the sidecar carries no entry for that variant and the import never
+  registers it as free
 
 ### Requirement: Reviewed secondary routes
 With `--openrouter-replacements`, for the existing source combo `gpt-6-luna`, the importer SHALL append the
