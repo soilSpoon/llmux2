@@ -1207,7 +1207,7 @@ file merely holds does not join the lineage: a sign-in that replaced the file
 leaves no trace, so a running build that reads and exchanges a replacement
 login's token before the reload still starts fresh after it. Gateways that
 share the file rotate the login in turn, so each rotation also records which
-token it replaced in a `refresh.lineage` sidecar beside the file, written under
+token it replaced in a `<token>.lineage` sidecar beside the file, written under
 the same advisory lock and holding a bounded window of token fingerprints only
 (never a token), mode 0600. A changed token joins the lineage only when those
 edges walk back to a token this source owns; a chain that ends outside the

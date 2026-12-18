@@ -1505,6 +1505,65 @@ mod tests {
         OAuthCredentialSource::start(next).await.unwrap();
     }
 
+    /// The sidecar keeps only the newest rotation window, so a shared login
+    /// that went untouched for a long time starts fresh instead of accepting a
+    /// chain that lost its root. Oldest edges fall off; the window itself still
+    /// proves a chain from its oldest retained token.
+    #[test]
+    fn the_lineage_sidecar_keeps_only_the_newest_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        let generation = |number: usize| token_fingerprint(&format!("generation-{number}"));
+        // The contract is 40 rotations leaving the newest 32 edges. The
+        // expectations are literals, not `MAX_PROVENANCE_EDGES`, so changing
+        // the implementation cap fails this test instead of following it.
+        let total = 40;
+        let mut previous = generation(0);
+        for number in 1..=total {
+            let next = generation(number);
+            append_provenance(&path, &previous, &next).unwrap();
+            previous = next;
+        }
+        let sidecar = provenance_path(&path);
+        let body = std::fs::read_to_string(&sidecar).unwrap();
+        assert_eq!(
+            body.lines().count(),
+            32,
+            "the sidecar must keep a bounded window of 32 edges: {body:?}"
+        );
+        assert!(
+            body.lines()
+                .all(|line| line.split(' ').all(|field| field.starts_with("sha256:"))),
+            "the bounded window must hold fingerprints only: {body:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let edges = read_provenance(&path);
+        assert_eq!(edges.len(), 32);
+        let dropped = 8;
+        assert_eq!(
+            edges[0].0,
+            generation(dropped),
+            "only the oldest 8 edges may fall off"
+        );
+        assert_eq!(edges.last().unwrap().1, generation(total));
+        let newest = generation(total);
+        assert!(
+            !proven_owner(&[generation(0)], &newest, &edges),
+            "a chain that lost its root through the cap must start fresh"
+        );
+        assert!(
+            proven_owner(&[generation(dropped)], &newest, &edges),
+            "the oldest retained token still proves the window"
+        );
+    }
+
     /// The provenance sidecar proves continuity only when the walk back
     /// reaches a token this source owns. A login dropped into the file has no
     /// edge, and a chain that ends at a foreign token proves nothing, however
