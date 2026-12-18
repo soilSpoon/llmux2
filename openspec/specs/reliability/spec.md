@@ -222,6 +222,10 @@ the next poll or read again on reload, and the in-memory carry SHALL NOT
 recreate it. A threshold crossing whose row is still queued or otherwise
 unwritten when routing rebuilds SHALL still apply to the replacement executor;
 a row whose write never committed SHALL NOT be treated as manually removed.
+A poll or reload release decision and its compare-and-clear SHALL apply to the
+same automatic-park outcome version: a threshold crossing registered or
+published after that decision is newer input and SHALL NOT be cleared as part
+of the older manual recovery.
 
 #### Scenario: Rebuild preserves a free leg's failure streak
 
@@ -259,6 +263,15 @@ WHEN an automatic free-leg 5xx park has committed to the runtime leg state
 file, that row is dropped, and the file is applied or read again on reload
 THEN the leg recovers instead of the prior executor's in-memory park being
 copied onto the replacement.
+
+#### Scenario: A newer threshold failure survives a release in progress
+
+WHEN a committed automatic-park row has been dropped, a poll or reload has
+already decided that the older park may be released, and a request already in
+flight then reaches the automatic-park threshold before that release clears
+memory
+THEN the newer threshold park survives and the release clears only the older
+park version it decided on.
 
 #### Scenario: An unwritten threshold failure still carries across a rebuild
 

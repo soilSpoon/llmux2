@@ -206,6 +206,14 @@ struct Binding {
     /// their parks belong to the generation that measured them, while this
     /// outcome belongs to the upstream leg across a rebuild.
     server_5xx_parked_until: Arc<AtomicU64>,
+    /// Version of the automatic 5xx park outcome. It changes even when the
+    /// new deadline is hidden by an equal or longer one, so a release can
+    /// tell a newer outcome apart from the park it decided to clear.
+    server_5xx_park_version: Arc<AtomicU64>,
+    /// Serializes automatic 5xx park publication with file-backed release.
+    /// The atomic above remains the hot-path read; this lock is held only
+    /// while a park outcome or a release decision commits.
+    server_5xx_park_write_lock: Arc<Mutex<()>>,
     /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
     /// park of a free leg. Reset by a success or any other outcome.
     consecutive_5xx: Arc<AtomicU32>,
@@ -581,10 +589,53 @@ fn server_5xx_file_can_release(path: &std::path::Path, id: &str) -> bool {
     !server_5xx_write_pending(path, id) && server_5xx_write_committed(path, id)
 }
 
-/// Clear only the park observed before the decision. If an in-flight
-/// upstream failure writes a newer park while this runs, the compare fails
-/// and that newer outcome wins.
-fn release_file_backed_server_5xx_park(binding: &Binding) -> bool {
+#[cfg(test)]
+type Server5xxReleaseTestGate = (
+    std::path::PathBuf,
+    String,
+    Arc<std::sync::Barrier>,
+    Arc<std::sync::Barrier>,
+);
+
+#[cfg(test)]
+static SERVER_5XX_RELEASE_TEST_GATE: std::sync::Mutex<Vec<Server5xxReleaseTestGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Run a file-backed release decision and its clear in the automatic 5xx
+/// park's write critical section. The version is part of the same decision:
+/// a threshold crossing is a newer outcome even when its deadline does not
+/// change the atomic because an equal or longer park is already present.
+fn release_file_backed_server_5xx_park(
+    _path: &std::path::Path,
+    _id: &str,
+    binding: &Binding,
+    file_owns_recovery: impl FnOnce() -> bool,
+) -> bool {
+    let version = binding.server_5xx_park_version.load(Ordering::SeqCst);
+    let _write = binding
+        .server_5xx_park_write_lock
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if binding.server_5xx_park_version.load(Ordering::SeqCst) != version || !file_owns_recovery() {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        let gate = SERVER_5XX_RELEASE_TEST_GATE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .find(|(gate_path, gate_id, _, _)| gate_path == _path && gate_id == _id)
+            .map(|(_, _, entered, resume)| (entered.clone(), resume.clone()));
+        if let Some((entered, resume)) = gate {
+            entered.wait();
+            resume.wait();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if binding.server_5xx_park_version.load(Ordering::SeqCst) != version {
+        return false;
+    }
     let observed = binding.server_5xx_parked_until.load(Ordering::Relaxed);
     observed != 0
         && binding
@@ -1716,6 +1767,8 @@ impl Executor {
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
                     server_5xx_parked_until: Arc::new(AtomicU64::new(0)),
+                    server_5xx_park_version: Arc::new(AtomicU64::new(0)),
+                    server_5xx_park_write_lock: Arc::new(Mutex::new(())),
                     consecutive_5xx: Arc::new(AtomicU32::new(0)),
                     resetless_402: (matches!(dep.billing, Billing::Free | Billing::Included)
                         && !is_restricted_opencode_free_route(
@@ -2032,8 +2085,8 @@ impl Executor {
                 && dep.upstream_model == previous_dep.upstream_model
             {
                 // The streak and the park it trips are facts of the upstream
-                // leg, not of one routing generation. Share only those two
-                // slots: a budget guard or free-ledger park belongs to the
+                // leg, not of one routing generation. Share only that outcome
+                // channel: a budget guard or free-ledger park belongs to the
                 // generation that measured it. Then a request already in
                 // flight through the rebuild still resets or extends the
                 // count — and parks the serving generation when it crosses
@@ -2041,6 +2094,10 @@ impl Executor {
                 binding.consecutive_5xx = Arc::clone(&previous_binding.consecutive_5xx);
                 binding.server_5xx_parked_until =
                     Arc::clone(&previous_binding.server_5xx_parked_until);
+                binding.server_5xx_park_version =
+                    Arc::clone(&previous_binding.server_5xx_park_version);
+                binding.server_5xx_park_write_lock =
+                    Arc::clone(&previous_binding.server_5xx_park_write_lock);
                 if let (Some(path), Some(file)) =
                     (self.leg_state_path.as_deref(), confirmed_file.as_ref())
                 {
@@ -2057,12 +2114,11 @@ impl Executor {
                     // gone, its removal owns the recovery. Keep the shared
                     // Arc either way so a later outcome on the retired
                     // executor still parks this generation.
-                    if !row_is_parked
-                        && !row_is_auth_park
-                        && server_5xx_file_can_release(path, dep.id.as_ref())
-                    {
-                        release_file_backed_server_5xx_park(binding);
-                    }
+                    release_file_backed_server_5xx_park(path, dep.id.as_ref(), binding, || {
+                        !row_is_parked
+                            && !row_is_auth_park
+                            && server_5xx_file_can_release(path, dep.id.as_ref())
+                    });
                 }
             }
         }
@@ -2393,14 +2449,31 @@ impl Executor {
         let until = park_until(until);
         match self.binding_index(id) {
             Some(idx) => {
+                let binding = &self.bindings[idx];
+                if reason == ParkReason::Server5xx {
+                    // Publication and file-backed release share one critical
+                    // section. The version increments for every threshold
+                    // outcome, even when `fetch_max` leaves the deadline
+                    // unchanged because the prior park ends later.
+                    let _write = binding
+                        .server_5xx_park_write_lock
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    binding
+                        .server_5xx_park_version
+                        .fetch_add(1, Ordering::SeqCst);
+                    binding
+                        .server_5xx_parked_until
+                        .fetch_max(epoch_nanos(until), Ordering::Relaxed);
+                    return true;
+                }
                 // An auth park is about the credential and has its own
                 // slot: it ends when an admin re-enables the credential or
                 // its row leaves the file, and never shortens or extends a
                 // budget, balance or check-in park on the same leg.
                 let slot = match reason {
-                    ParkReason::Auth => &self.bindings[idx].auth_parked_until,
-                    ParkReason::Server5xx => &self.bindings[idx].server_5xx_parked_until,
-                    _ => &self.bindings[idx].budget_parked_until,
+                    ParkReason::Auth => &binding.auth_parked_until,
+                    _ => &binding.budget_parked_until,
                 };
                 slot.fetch_max(epoch_nanos(until), Ordering::Relaxed);
                 true
@@ -2422,7 +2495,13 @@ impl Executor {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
-                let server_5xx = binding.server_5xx_parked_until.swap(0, Ordering::Relaxed);
+                let server_5xx = {
+                    let _write = binding
+                        .server_5xx_park_write_lock
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    binding.server_5xx_parked_until.swap(0, Ordering::Relaxed)
+                };
                 let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
                 let auth = binding.auth_parked_until.swap(0, Ordering::Relaxed);
                 (was > 0 || server_5xx > 0 || file > 0 || auth > 0) && !binding.closed()
@@ -2634,10 +2713,9 @@ impl Executor {
             // park; once a committed row is removed, the same absence owns
             // the recovery. A write still queued in this process is neither.
             if let Some(path) = self.leg_state_path.as_deref() {
-                if !(parked && legacy_auth_row)
-                    && server_5xx_file_can_release(path, id)
-                    && release_file_backed_server_5xx_park(binding)
-                {
+                if release_file_backed_server_5xx_park(path, id, binding, || {
+                    !(parked && legacy_auth_row) && server_5xx_file_can_release(path, id)
+                }) {
                     changed += 1;
                 }
             }

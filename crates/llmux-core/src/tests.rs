@@ -10238,6 +10238,104 @@ async fn deleting_a_persisted_5xx_park_and_rebuilding_recovers_the_leg() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_new_threshold_after_a_file_release_check_is_not_cleared() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+
+    // Start the threshold-crossing loopback request while the leg is active
+    // and hold it after the upstream answer, before the outcome is counted.
+    let parse_entered = Arc::new(std::sync::Barrier::new(2));
+    let parse_resume = Arc::new(std::sync::Barrier::new(2));
+    let hook_entered = Arc::clone(&parse_entered);
+    let hook_resume = Arc::clone(&parse_resume);
+    *adapter.on_parse.lock().unwrap() = Some(Box::new(move || {
+        tokio::task::block_in_place(|| {
+            hook_entered.wait();
+            hook_resume.wait();
+        });
+    }));
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(service_unavailable());
+    let executor = Arc::new(executor);
+    let inflight_executor = Arc::clone(&executor);
+    let inflight = tokio::spawn(async move { inflight_executor.execute(request()).await });
+    let wait_entered = Arc::clone(&parse_entered);
+    tokio::task::spawn_blocking(move || wait_entered.wait())
+        .await
+        .unwrap();
+
+    // While that request is in flight, an earlier automatic park commits and
+    // an operator removes its row. Other in-flight failures have already
+    // brought the new streak to one below the threshold.
+    let first_until = SystemTime::now() + Duration::from_secs(1800);
+    executor.record_5xx_park("dep0", "upstream", first_until);
+    assert!(executor.park_deployment("dep0", ParkReason::Server5xx, Some(first_until)));
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let recovered = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.bindings[0]
+        .consecutive_5xx
+        .store(FREE_5XX_PARK_AFTER - 1, Ordering::Relaxed);
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    super::SERVER_5XX_RELEASE_TEST_GATE.lock().unwrap().push((
+        path.clone(),
+        "dep0".to_owned(),
+        entered.clone(),
+        resume.clone(),
+    ));
+    let release_executor = Arc::clone(&executor);
+    let release_file = recovered.clone();
+    let release = std::thread::spawn(move || release_executor.sync_leg_state(&release_file));
+    let wait_release_entered = Arc::clone(&entered);
+    tokio::task::spawn_blocking(move || wait_release_entered.wait())
+        .await
+        .unwrap();
+
+    // Let the in-flight 5xx reach the threshold while the release decision
+    // is paused before its clear. Its row registers before the memory park.
+    let release_parse = Arc::clone(&parse_resume);
+    tokio::task::spawn_blocking(move || release_parse.wait())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !super::server_5xx_write_pending(&path, "dep0") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let resume_release = Arc::clone(&resume);
+    tokio::task::spawn_blocking(move || resume_release.wait())
+        .await
+        .unwrap();
+    release.join().unwrap();
+    assert!(inflight.await.unwrap().is_err());
+    super::park_writes_idle(&path).await;
+    super::SERVER_5XX_RELEASE_TEST_GATE
+        .lock()
+        .unwrap()
+        .retain(|(gate_path, gate_id, _, _)| !(*gate_path == path && gate_id == "dep0"));
+
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a release decision taken before the newer threshold crossing must not clear it"
+    );
+}
+
 #[tokio::test]
 async fn a_rebuilt_free_ledger_still_enforces_its_cap() {
     let (executor, adapter, _server) = fixture_with_leg_state_full_billing_recheck(
