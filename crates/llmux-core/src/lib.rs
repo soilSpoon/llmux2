@@ -2720,7 +2720,7 @@ impl Executor {
                 error_kind: Some(request_log::error_kind(error)),
                 last_upstream_error_kind: None,
                 build_error: None,
-                candidate_selection: None,
+                candidate_selection: self.refusal_selection(req),
                 quota_remaining: None,
                 usage: None,
             });

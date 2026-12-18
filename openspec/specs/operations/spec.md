@@ -426,8 +426,16 @@ kind, even when the terminal routing failure is an aggregate kind such as
 record SHALL also carry `candidate_selection` with the configured candidate
 count, the count considered before selection stopped, the attempt budget,
 whether the request was free-only, the retry delay in milliseconds when one
-is known, and per-request counts of candidate skip reasons. Skip reason keys
-SHALL distinguish pre-send policy skips (`free_only_billed` and
+is known, and per-request counts of candidate skip reasons. A refusal before
+routing SHALL also carry `candidate_selection` when the config knows the
+requested name, with zero considered, the request's attempt budget and
+free-only flag, and each configured candidate counted once under the reason
+it could not serve (`free_only_billed`, `free_only_balance_consuming`,
+`fallback_leg`, `disabled`, `expired`, or `free_account_unqualified`), so a
+structural refusal is not read as an unknown name; a name the config does not
+know SHALL carry no `candidate_selection`. Skip reason keys
+SHALL distinguish pre-send policy skips (`free_only_billed`,
+`free_only_balance_consuming`, and
 `terminal_quota_billed`), eligibility skips (`disabled`, `not_provisioned`,
 `unsupported_format`, `expired`, `context_length`, `unsupported_conversion`,
 `output_token_limit`, and `upstream_unavailable`), cooldowns (`cooldown`),
