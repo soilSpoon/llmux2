@@ -9955,7 +9955,11 @@ async fn free_leg_fixture() -> (Executor, Arc<Adapter>, llmux_testkit::TestServe
 
 /// Build the next routing generation over the same config, provider and
 /// upstream endpoint, the shape a reload or catalog-driven rebuild takes.
-fn rebuild_free_leg_executor(executor: &Executor, adapter: &Arc<Adapter>) -> Executor {
+fn rebuild_executor_with_leg_state(
+    executor: &Executor,
+    adapter: &Arc<Adapter>,
+    leg_state: Option<llmux_types::LegStateFile>,
+) -> Executor {
     let mut registry = ProviderRegistry::default();
     registry.register(adapter.clone());
     let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = ["first", "second"]
@@ -9973,7 +9977,19 @@ fn rebuild_free_leg_executor(executor: &Executor, adapter: &Arc<Adapter>) -> Exe
             )
         })
         .collect();
-    Executor::new(Arc::clone(&executor.cfg), &registry, &credentials, None).unwrap()
+    Executor::with_leg_state(
+        Arc::clone(&executor.cfg),
+        &registry,
+        &credentials,
+        None,
+        None,
+        leg_state,
+    )
+    .unwrap()
+}
+
+fn rebuild_free_leg_executor(executor: &Executor, adapter: &Arc<Adapter>) -> Executor {
+    rebuild_executor_with_leg_state(executor, adapter, None)
 }
 
 /// One request for "model" while `dep0` answers one 503. `dep0` is the
@@ -10100,6 +10116,42 @@ async fn a_late_threshold_5xx_parks_the_rebuilt_leg() {
         rebuilt.leg_state("dep0"),
         Some(LegState::Parked),
         "the park is a fact of the upstream leg, not only of the retired routing generation"
+    );
+}
+
+#[tokio::test]
+async fn a_rebuilt_free_ledger_still_enforces_its_cap() {
+    let (executor, adapter, _server) = fixture_with_leg_state_full_billing_recheck(
+        ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 899),
+        &[],
+        [None; 3],
+        [Billing::Free; 3],
+        Duration::from_secs(3600),
+    )
+    .await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let leg_state = executor.leg_state_file.load().as_ref().clone();
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(leg_state));
+    rebuilt.adopt_runtime_usage(&executor);
+    let routed = rebuilt.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the rebuilt executor's ledger must park the slot its own routing reads"
+    );
+}
+
+#[tokio::test]
+async fn a_budget_park_does_not_survive_an_executor_rebuild() {
+    let (executor, adapter, _server) = free_leg_fixture().await;
+    assert!(executor.park_deployment("dep0", ParkReason::Balance402, None));
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "budget parks belong to their guard or ledger generation, not to the automatic 5xx carry"
     );
 }
 

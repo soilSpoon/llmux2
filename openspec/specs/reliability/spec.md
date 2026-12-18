@@ -208,7 +208,13 @@ onto the same leg only when the leg id and upstream account still match
 upstream model, and automatic-park billing class); a leg whose account,
 endpoint, upstream model, or automatic-park billing class changed starts
 fresh. An upstream outcome from a request already in flight through the
-rebuild is newer than the rebuild and SHALL apply to the carried count. When that outcome reaches the automatic-park threshold, the timed park SHALL apply to the replacement executor as well.
+rebuild is newer than the rebuild and SHALL apply to the carried count. When
+that outcome reaches the automatic-park threshold, the timed park SHALL apply
+to the replacement executor as well. Only the consecutive-5xx count and that
+automatic park carry this way; budget-guard and free-ledger parks SHALL stay
+with the generation that measured them, so a rebuilt free ledger enforces the
+slot its own routing reads and a guard removed from the new config cannot keep
+the replacement executor closed.
 
 #### Scenario: Rebuild preserves a free leg's failure streak
 
@@ -239,6 +245,13 @@ threshold, routing is rebuilt while another request on that leg is in flight,
 and that in-flight request then answers the threshold-crossing 5xx on the
 prior routing generation
 THEN the replacement leg parks for the configured free-5xx park interval.
+
+#### Scenario: Budget parks do not ride the failure-streak carry
+
+WHEN a budget guard or free ledger parks a free leg, routing is rebuilt, and
+the replacement config no longer republishes that park
+THEN the replacement leg starts without it while the automatic 5xx streak and
+its own park still carry.
 
 ### Requirement: Unprovisioned deployments park until reload
 

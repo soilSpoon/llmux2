@@ -201,6 +201,11 @@ struct Binding {
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
     budget_parked_until: Arc<AtomicU64>,
+    /// End of the automatic free-leg 5xx park as nanoseconds since the Unix
+    /// epoch; 0 is none. Kept apart from the budget guard and free ledger:
+    /// their parks belong to the generation that measured them, while this
+    /// outcome belongs to the upstream leg across a rebuild.
+    server_5xx_parked_until: Arc<AtomicU64>,
     /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
     /// park of a free leg. Reset by a success or any other outcome.
     consecutive_5xx: Arc<AtomicU32>,
@@ -210,11 +215,11 @@ struct Binding {
     /// whose row a relist clears (gone): the row and this slot are then
     /// one park until a poll no longer sees the row. Kept apart from
     /// budget_parked_until, which the budget guard, a spent balance and
-    /// the file all write: a poll that no longer sees the file's park
+    /// the free ledger write: a poll that no longer sees the file's park
     /// clears only its own.
     file_parked_until: Arc<AtomicU64>,
     /// The end of the auth park, as nanoseconds since the Unix epoch; 0 is
-    /// none. Kept apart from both slots above: an auth failure is about the
+    /// none. Kept apart from the slots above: an auth failure is about the
     /// credential, so its park ends when an admin re-enables the credential
     /// or its row leaves the leg state file, without touching a budget,
     /// balance or check-in park on the same leg. Such a leg is closed, not
@@ -327,13 +332,15 @@ impl Binding {
     }
 
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
-        // Two slots, two owners: the budget guard, a spent balance and the
-        // free ledger write `budget_parked_until`; the runtime leg state
-        // file writes `file_parked_until`. A leg is parked until the later
-        // of the two, so dropping one park never ends the other's.
+        // Three slots, three owners: the budget guard, a spent balance and
+        // the free ledger write `budget_parked_until`; the automatic free-leg
+        // 5xx path writes `server_5xx_parked_until`; the runtime leg state
+        // file writes `file_parked_until`. A leg is parked until the latest
+        // of them, so dropping one park never ends another's.
         let until = self
             .budget_parked_until
             .load(Ordering::Relaxed)
+            .max(self.server_5xx_parked_until.load(Ordering::Relaxed))
             .max(self.file_parked_until.load(Ordering::Relaxed));
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
@@ -1605,6 +1612,7 @@ impl Executor {
                         },
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
+                    server_5xx_parked_until: Arc::new(AtomicU64::new(0)),
                     consecutive_5xx: Arc::new(AtomicU32::new(0)),
                     resetless_402: (matches!(dep.billing, Billing::Free | Billing::Included)
                         && !is_restricted_opencode_free_route(
@@ -1894,12 +1902,15 @@ impl Executor {
                 && dep.upstream_model == previous_dep.upstream_model
             {
                 // The streak and the park it trips are facts of the upstream
-                // leg, not of one routing generation. Share both slots so a
-                // request already in flight through the rebuild still resets
-                // or extends the count — and parks the serving generation when
-                // it crosses the threshold — when it lands on the prior executor.
+                // leg, not of one routing generation. Share only those two
+                // slots: a budget guard or free-ledger park belongs to the
+                // generation that measured it. Then a request already in
+                // flight through the rebuild still resets or extends the
+                // count — and parks the serving generation when it crosses
+                // the threshold — when it lands on the prior executor.
                 binding.consecutive_5xx = Arc::clone(&previous_binding.consecutive_5xx);
-                binding.budget_parked_until = Arc::clone(&previous_binding.budget_parked_until);
+                binding.server_5xx_parked_until =
+                    Arc::clone(&previous_binding.server_5xx_parked_until);
             }
         }
     }
@@ -2212,9 +2223,9 @@ impl Executor {
     }
 
     /// Park one deployment until `until`, or until its recovery signal when
-    /// `until` is `None`. This is the same park slot and the same instant
-    /// `budget_parked_until` reports: one park representation, shared with
-    /// the budget guard and seeded from the leg state file on every build.
+    /// `until` is `None`. The reason chooses the owner's slot: auth, the
+    /// automatic free-leg 5xx park, or the shared budget slot. Every slot is
+    /// part of the instant `budget_parked_until` reports.
     /// A later call never shortens a park already set for longer. Returns
     /// false for an unknown deployment id, and for a candidate marker
     /// (`CorrectionToFree`, `OutOfSubstitutionRange`): a candidate is not a
@@ -2233,10 +2244,10 @@ impl Executor {
                 // slot: it ends when an admin re-enables the credential or
                 // its row leaves the file, and never shortens or extends a
                 // budget, balance or check-in park on the same leg.
-                let slot = if reason == ParkReason::Auth {
-                    &self.bindings[idx].auth_parked_until
-                } else {
-                    &self.bindings[idx].budget_parked_until
+                let slot = match reason {
+                    ParkReason::Auth => &self.bindings[idx].auth_parked_until,
+                    ParkReason::Server5xx => &self.bindings[idx].server_5xx_parked_until,
+                    _ => &self.bindings[idx].budget_parked_until,
                 };
                 slot.fetch_max(epoch_nanos(until), Ordering::Relaxed);
                 true
@@ -2258,9 +2269,10 @@ impl Executor {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
+                let server_5xx = binding.server_5xx_parked_until.swap(0, Ordering::Relaxed);
                 let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
                 let auth = binding.auth_parked_until.swap(0, Ordering::Relaxed);
-                (was > 0 || file > 0 || auth > 0) && !binding.closed()
+                (was > 0 || server_5xx > 0 || file > 0 || auth > 0) && !binding.closed()
             }
             None => false,
         }
