@@ -158,16 +158,14 @@ impl OAuthCredentialSource {
                 None => format!("refresh-token:{}", token_fingerprint(&config.refresh_token)),
             },
         ];
-        // A file-backed login takes its lineage from the file itself: the
-        // first reload read seeds it with the token that is really there, so a
-        // replacement made between the config load and this start is not
-        // mistaken for the login the config named. Without a file the
-        // configured refresh token is the only token it will ever own.
-        let lineage = ArcSwap::from_pointee(if config.refresh_token_path.is_some() {
-            Vec::new()
-        } else {
-            vec![token_fingerprint(&config.refresh_token)]
-        });
+        // A source owns the token its config named: for a file-backed login
+        // that is the token the file held when the config was read, the
+        // account's starting point. Every later token joins the lineage only
+        // when the endpoint issued it for a token this source already owned
+        // (see `refresh_once`), so a login another sign-in dropped into the
+        // same file is never claimed, however many times a running build reads
+        // it.
+        let lineage = ArcSwap::from_pointee(vec![token_fingerprint(&config.refresh_token)]);
         let refresh_token = std::mem::take(&mut config.refresh_token);
         let last_disk_token = config
             .refresh_token_path
@@ -247,18 +245,29 @@ impl Inner {
         result
     }
 
-    /// Record that this source now owns `token`: the file's token it started
-    /// from, a rotation it received, or a token a reload read from the file.
-    /// A rebuild compares the lineages, so the token this build writes for the
-    /// same login matches the one the next build reads, while a token the
-    /// operator dropped in from another login shares none. Only fingerprints
-    /// are kept.
-    fn note_token(&self, token: &str) {
+    /// Whether `token` is one this source owns: the token its config named, or
+    /// a rotation the endpoint issued for a token it already owned. A rebuild
+    /// compares these lineages, so the token this build wrote for the same
+    /// login matches the one the next build reads, while a token another
+    /// sign-in dropped into the file shares none.
+    fn owns(&self, token: &str) -> bool {
         let fingerprint = token_fingerprint(token);
-        let current = self.lineage.load();
-        if current.iter().any(|owned| owned == &fingerprint) {
+        self.lineage.load().iter().any(|owned| owned == &fingerprint)
+    }
+
+    /// Record that this source owns `token`. Only the token the config named
+    /// and rotations the endpoint issued to an already-owned token qualify; a
+    /// token a reload merely read from the file may be another sign-in's and
+    /// must never be claimed. A rebuild compares the lineages, so the token
+    /// this build writes for the same login matches the one the next build
+    /// reads, while a token the operator dropped in from another login shares
+    /// none. Only fingerprints are kept.
+    fn note_token(&self, token: &str) {
+        if self.owns(token) {
             return;
         }
+        let fingerprint = token_fingerprint(token);
+        let current = self.lineage.load();
         let mut next = Vec::with_capacity(current.len() + 1);
         next.extend(current.iter().cloned());
         next.push(fingerprint);
@@ -341,9 +350,11 @@ impl Inner {
         {
             return Ok(false);
         }
-        // The token the file holds now is one this login owns, whichever
-        // build wrote it; a rebuild reads the same one and carries the spend.
-        self.note_token(token);
+        // Reading the file only detects a change: the token there may come
+        // from another sign-in, so it joins the lineage only when the endpoint
+        // issues a rotation for a token this source already owned (see
+        // `refresh_once`).
+        //
         // An unchanged file can be behind memory after a failed write.
         if state.last_disk_token.as_deref() == Some(token) {
             return Ok(false);
@@ -362,6 +373,11 @@ impl Inner {
         state: &mut RefreshState,
         timeout: Duration,
     ) -> Result<(), RefreshError> {
+        // Only a rotation the endpoint issues for a token this source owns may
+        // join the lineage. A token read from the file can be another sign-in's,
+        // and claiming its rotation would hand that account this one's spent
+        // windows after the next reload.
+        let presented_owned = self.owns(&state.refresh_token);
         let (mut response, started, success) =
             match tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
                 .await
@@ -383,8 +399,13 @@ impl Inner {
                     Ok(Ok(()))
                 ) {
                     state.last_disk_token = Some(state.refresh_token.clone());
-                    self.note_token(&state.refresh_token);
                 }
+            }
+            // The rotation counts as this source's only when the exchange was
+            // made with a token it owned; otherwise it belongs to whoever
+            // signed in at the file, and the file still receives it.
+            if presented_owned {
+                self.note_token(&state.refresh_token);
             }
         }
         let token = self
