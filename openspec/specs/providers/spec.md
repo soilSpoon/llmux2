@@ -1046,6 +1046,23 @@ WHEN two OAuth connections of the same provider are imported
 THEN the model carries one deployment per connection, each tracked against
 its own account quota window rather than a shared one.
 
+A deployment-scoped quota refusal parks the configured row only, unless the
+provider adapter's quota signal names one upstream model
+(`deployment_quota_parks_supply_unit`, default false). An adapter that opts in
+SHALL read the scope from the route identity — its own provider kind and an
+exact upstream model — never from a provider, model or endpoint list, so every
+alias of the same provider, credential, static headers, base URL and upstream
+model parks together. A catch-all `*` row forwards the request's own model and
+names no single unit, so it keeps the route-local cooldown.
+
+#### Scenario: A deployment quota signal parks by supply-unit identity
+
+WHEN an adapter classifies a provider refusal as deployment-scoped quota
+exhaustion and the route pins one exact upstream model
+THEN the refusal parks that supply unit rather than only the configured row,
+and a `*` row or an adapter that does not opt in keeps the route-local
+cooldown.
+
 ### Requirement: Persistent credential disable
 
 A credential MAY set `disabled = true`; the gateway SHALL treat it exactly

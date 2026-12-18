@@ -249,6 +249,10 @@ impl Binding {
             .observed
             .spent_until(now)
             .map_or(ready, |reset| ready.max(reset));
+        let ready = self
+            .observed
+            .deployment_quota_until(now)
+            .map_or(ready, |reset| ready.max(reset));
         let wall = SystemTime::now();
         if let Some(until) = self.budget_parked_until(wall) {
             ready.max(now + until.duration_since(wall).unwrap_or_default())
@@ -280,9 +284,12 @@ impl Binding {
         {
             return Some(deny_reason(denial));
         }
-        self.limits
-            .cooldown_until(now)
-            .map(|_| SkipReason::Cooldown)
+        if self.limits.cooldown_until(now).is_some()
+            || self.observed.deployment_quota_until(now).is_some()
+        {
+            return Some(SkipReason::Cooldown);
+        }
+        None
     }
 
     fn quota_402_parked(&self, now: Instant) -> bool {
@@ -2654,6 +2661,10 @@ impl Executor {
                         .as_ref()
                         .and_then(|quota| quota.cooldown_until(now));
                     let upstream_cooldown = binding.limits.cooldown_until(now);
+                    // A shared supply-unit park can be the only reason an
+                    // alias is skipped, so the snapshot must report it too.
+                    let supply_cooldown = binding.observed.deployment_quota_until(now);
+                    let cooldown_end = local_cooldown.max(upstream_cooldown).max(supply_cooldown);
                     Some(
                         binding.stats.as_ref()?.snapshot(
                             &model.name,
@@ -2661,10 +2672,11 @@ impl Executor {
                             stats::LiveState {
                                 disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
-                                cooldown_ms: local_cooldown
-                                    .max(upstream_cooldown)
+                                cooldown_ms: cooldown_end
                                     .map(|end| (end.duration_since(now).as_millis() as u64).max(1)),
-                                cooldown_scope: if local_cooldown > upstream_cooldown {
+                                cooldown_scope: if supply_cooldown.max(local_cooldown)
+                                    > upstream_cooldown
+                                {
                                     Some("deployment")
                                 } else {
                                     binding.limits.cooldown_scope(now)
@@ -3119,6 +3131,7 @@ impl Executor {
                     self.cfg.cooldown.quota_max,
                 );
                 let billing = dep.billing;
+                let supply_scoped_model = binding.adapter.deployment_quota_parks_supply_unit(dep);
                 let resetless_402 = binding
                     .resetless_402
                     .as_ref()
@@ -3219,7 +3232,13 @@ impl Executor {
                             }
                             UpstreamError::DeploymentQuotaExhausted { reset_at, .. } => {
                                 cool_deployment(
-                                    &limits, *reset_at, cooldown.0, cooldown.1, cooldown.2,
+                                    &limits,
+                                    &observed,
+                                    supply_scoped_model,
+                                    *reset_at,
+                                    cooldown.0,
+                                    cooldown.1,
+                                    cooldown.2,
                                 );
                             }
                             UpstreamError::QuotaExhausted { reset_at, .. } => {
@@ -3450,13 +3469,26 @@ fn park_account(limits: &DeploymentLimits, peers: &[Arc<DeploymentLimits>]) {
 
 fn cool_deployment(
     limits: &DeploymentLimits,
+    observed: &ObservedSlot,
+    supply_scoped_model: bool,
     reset_at: Option<SystemTime>,
     default: Duration,
     max: Duration,
     quota_max: Duration,
 ) {
     let hint = reset_at.map(|reset| reset.duration_since(SystemTime::now()).unwrap_or_default());
-    limits.deployment_quota_limited(hint, default, max, quota_max);
+    let (_, park_until) = limits.deployment_quota_limited(hint, default, max, quota_max);
+    // A deployment-scoped quota belonging to one upstream model is the exact
+    // supply unit's, not the configured row's: every alias resolving to the
+    // same provider, credential, static headers, base URL and upstream model
+    // shares this park, while sibling models and other accounts keep serving.
+    // The park uses the refusal's own reset, never the route's existing
+    // maximum (a longer cooldown from another header variant is no part of
+    // this unit). An adapter that cannot name the unit (the `*` catch-all, or
+    // one that does not opt in) keeps the narrower route-local cooldown.
+    if supply_scoped_model {
+        observed.park_deployment_quota(park_until);
+    }
 }
 
 fn cool_credential(
