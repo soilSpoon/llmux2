@@ -487,7 +487,10 @@ impl Executor {
         &self,
         req: &GatewayRequest,
     ) -> Option<request_log::CandidateSelection> {
-        let model_idx = self.resolve_model(req).ok()?;
+        // The server's pre-routing check admits only `model_names`, and the
+        // catch-all is never a lookup name, so an unknown name must not
+        // borrow the catch-all's supply here either.
+        let model_idx = *self.cfg.model_names.get(req.model.as_ref())?;
         let mut skip_reasons: std::collections::BTreeMap<&'static str, u64> =
             std::collections::BTreeMap::new();
         let mut total = 0usize;

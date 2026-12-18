@@ -957,11 +957,7 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                         ) {
                             continue;
                         }
-                        if llmux_types::free_only_eligible(
-                            dep.billing,
-                            dep.balance_consuming,
-                            false,
-                        ) {
+                        if dep.billing.eligible(true, false) {
                             saw_usable_free = true;
                         } else {
                             all_free = false;
