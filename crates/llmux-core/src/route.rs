@@ -1283,8 +1283,11 @@ impl Executor {
         }
         binding.consecutive_5xx.store(0, Ordering::Relaxed);
         let until = SystemTime::now() + self.free_5xx_park;
-        self.park_deployment(&dep.id, ParkReason::Server5xx, Some(until));
+        // Register the state-file write before publishing the in-memory park.
+        // A reload can race this path; it must see the write as pending rather
+        // than clear the newly published deadline as an older recovery.
         self.record_5xx_park(dep.id.as_ref(), dep.upstream_model.as_ref(), until);
+        self.park_deployment(&dep.id, ParkReason::Server5xx, Some(until));
     }
 
     /// `Effect::Respond`: a complete response settles the leg's limits; a
