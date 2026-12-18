@@ -9953,6 +9953,29 @@ async fn free_leg_fixture() -> (Executor, Arc<Adapter>, llmux_testkit::TestServe
     (executor, adapter, server)
 }
 
+/// Build the next routing generation over the same config, provider and
+/// upstream endpoint, the shape a reload or catalog-driven rebuild takes.
+fn rebuild_free_leg_executor(executor: &Executor, adapter: &Arc<Adapter>) -> Executor {
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter.clone());
+    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = ["first", "second"]
+        .into_iter()
+        .map(|id| {
+            (
+                Arc::from(id),
+                Arc::new(Credential {
+                    refreshes: AtomicUsize::new(0),
+                    fail: false,
+                    stale: AtomicBool::new(false),
+                    dead: AtomicBool::new(false),
+                    label: std::sync::OnceLock::new(),
+                }) as Arc<dyn CredentialSource>,
+            )
+        })
+        .collect();
+    Executor::new(Arc::clone(&executor.cfg), &registry, &credentials, None).unwrap()
+}
+
 /// One request for "model" while `dep0` answers one 503. `dep0` is the
 /// only candidate, and a transient error moves a request on to the next
 /// candidate rather than retrying the same leg, so one request draws
@@ -10011,6 +10034,24 @@ async fn a_free_leg_is_parked_after_consecutive_5xx() {
     let before = adapter.calls.lock().unwrap().len();
     assert!(executor.execute(request()).await.is_err());
     assert_eq!(adapter.calls.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_consecutive_5xx_count_survives_an_executor_rebuild() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
+        one_503(&mut executor, &adapter).await;
+    }
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.adopt_runtime_usage(&executor);
+    one_503(&mut rebuilt, &adapter).await;
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a rebuild is not a success or another upstream outcome, so it must not reset the streak"
+    );
 }
 
 #[tokio::test]

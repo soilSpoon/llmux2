@@ -1828,28 +1828,29 @@ impl Executor {
         self.leg_state_path = Some(path);
     }
 
-    /// Carry the spent fixed-window budget of catalog-discovered legs from the
-    /// executor a reload replaces onto the one it builds. A catalog re-poll or
-    /// an operator reload rebuilds the windows from the config, and a
-    /// discovered leg has no ledger row to remember what it spent: without
-    /// this, a package that states a daily cap hands out a fresh allowance on
-    /// every rebuild. Only legs the new config marks as catalog-discovered
-    /// carry, so a written leg keeps today's behaviour; the windows themselves
-    /// decide whether the cap, anchor and window index still match.
+    /// Carry runtime usage from the executor a reload replaces onto the one
+    /// it builds: the spent fixed-window budget of catalog-discovered legs,
+    /// and the consecutive 5xx streak of free and included legs. A catalog
+    /// re-poll or an operator reload rebuilds both from the config, but the
+    /// rebuild itself is not an upstream outcome: without the carry, a
+    /// package that states a daily cap hands out a fresh allowance on every
+    /// rebuild, and a repeatedly failing free leg can escape its automatic
+    /// park whenever routing rebuilds before the streak reaches its
+    /// threshold. Only legs the new config marks as catalog-discovered carry
+    /// window usage, so a written leg keeps today's behaviour; the windows
+    /// themselves decide whether the cap, anchor and window index still
+    /// match.
     ///
     /// A discovered leg's id is built from the catalog prefix and alias, so it
     /// survives an account swap: an operator who points the same catalog at
     /// another credential reloads onto the same leg id, and the previous
-    /// account's spend belongs to it. The carry therefore also requires the
+    /// account's usage belongs to it. The carry therefore also requires the
     /// same upstream account — credential name, account identity, provider and
-    /// the endpoint the base URL reaches — and a leg that names a different
-    /// one starts fresh.
-    pub fn adopt_window_usage(&self, previous: &Executor) {
+    /// the endpoint the base URL reaches — and, for a 5xx streak, the same
+    /// upstream model; a leg that names a different one starts fresh.
+    pub fn adopt_runtime_usage(&self, previous: &Executor) {
         let now = Instant::now();
         for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
-            if !self.cfg.is_discovered_leg(&dep.id) {
-                continue;
-            }
             let Some(index) = previous
                 .cfg
                 .deployments
@@ -1867,9 +1868,19 @@ impl Executor {
             {
                 continue;
             }
-            binding
-                .limits
-                .adopt_fixed_usage(&previous_binding.limits, now);
+            if self.cfg.is_discovered_leg(&dep.id) {
+                binding
+                    .limits
+                    .adopt_fixed_usage(&previous_binding.limits, now);
+            }
+            if matches!(dep.billing, Billing::Free | Billing::Included)
+                && dep.upstream_model == previous_dep.upstream_model
+            {
+                binding.consecutive_5xx.fetch_max(
+                    previous_binding.consecutive_5xx.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
 

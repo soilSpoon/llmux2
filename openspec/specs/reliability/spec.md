@@ -192,6 +192,30 @@ upstream reset hint. It applies the existing cooldown to deployments sharing
 the credential and tries the next eligible deployment if quota fallback is
 enabled. Other HTTP 400s retain their existing behavior.
 
+### Requirement: Automatic park of a repeatedly failing free leg
+
+The gateway SHALL count consecutive upstream 5xx answers on each free or
+included-capacity leg. A success or any non-5xx outcome resets the count.
+When the count reaches the automatic-park threshold, the leg SHALL park for
+the configured free-5xx park interval and the runtime leg state file SHALL
+carry the same timed park. A billed or owned-subscription leg keeps ordinary
+failover and cooldown behavior without this automatic park.
+
+A reload or catalog-driven routing rebuild is not an upstream outcome, so it
+SHALL NOT reset the count. The replacement executor SHALL carry the count
+onto the same leg only when the leg id and upstream account still match
+(credential, account identity, provider, base endpoint, and upstream model);
+a leg whose account, endpoint or upstream model changed starts fresh.
+
+#### Scenario: Rebuild preserves a free leg's failure streak
+
+WHEN a free leg answers consecutive upstream 5xx below the automatic-park
+threshold, routing is rebuilt without an intervening upstream outcome, and
+the same leg then answers enough further consecutive 5xx to reach the
+threshold
+THEN it parks for the free-5xx park interval instead of restarting the count
+at the rebuild.
+
 ### Requirement: Unprovisioned deployments park until reload
 
 When the provider reports that the credential's plan does not provision API
