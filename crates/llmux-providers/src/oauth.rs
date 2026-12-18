@@ -27,6 +27,10 @@ use tokio::{
 };
 
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
+/// How many rotation edges the provenance sidecar keeps and how many hops an
+/// attribution walk may take. Older edges fall off, so a gateway that has not
+/// touched the file for a long time starts fresh rather than guessing.
+const MAX_PROVENANCE_EDGES: usize = 32;
 
 /// Secrets are intentionally not Debug. No endpoint response is included in errors.
 pub struct OAuthConfig {
@@ -251,11 +255,33 @@ impl Inner {
     /// login matches the one the next build reads, while a token another
     /// sign-in dropped into the file shares none.
     fn owns(&self, token: &str) -> bool {
-        let fingerprint = token_fingerprint(token);
-        self.lineage
-            .load()
-            .iter()
-            .any(|owned| owned == &fingerprint)
+        self.owns_fingerprint(&token_fingerprint(token))
+    }
+
+    fn owns_fingerprint(&self, fingerprint: &str) -> bool {
+        self.lineage.load().iter().any(|owned| owned == fingerprint)
+    }
+
+    /// Whether the sidecar file proves `token` is a rotation of a token this
+    /// source owns. Gateways that share one refresh-token file rotate the
+    /// login in turn: each writes the edge it accepted under the same lock,
+    /// so a peer's token is attributable when walking the recorded edges
+    /// backwards reaches a token this source already owned. Arbitrary
+    /// contents are not proof: a sign-in that dropped a token into the file
+    /// leaves no edge, and a chain that ends outside the lineage proves
+    /// nothing.
+    async fn attributable(&self, token: &str) -> bool {
+        if self.owns(token) {
+            return true;
+        }
+        let Some(path) = self.config.refresh_token_path.clone() else {
+            return false;
+        };
+        let edges = tokio::task::spawn_blocking(move || read_provenance(&path)).await;
+        let Ok(edges) = edges else {
+            return false;
+        };
+        proven_owner(&self.lineage.load(), &token_fingerprint(token), &edges)
     }
 
     /// Record that this source owns `token`. Only the token the config named
@@ -354,15 +380,19 @@ impl Inner {
             return Ok(false);
         }
         // Reading the file only detects a change: the token there may come
-        // from another sign-in, so it joins the lineage only when the endpoint
-        // issues a rotation for a token this source already owned (see
-        // `refresh_once`).
+        // from another sign-in, so it joins the lineage only with the sidecar
+        // proof that it is a rotation of a token this source owns. A peer
+        // gateway that rotated the shared login wrote that edge under the same
+        // lock; a login the operator dropped in has no edge.
         //
         // An unchanged file can be behind memory after a failed write.
         if state.last_disk_token.as_deref() == Some(token) {
             return Ok(false);
         }
         state.last_disk_token = Some(token.to_owned());
+        if self.attributable(token).await {
+            self.note_token(token);
+        }
         if state.refresh_token == token {
             return Ok(false);
         }
@@ -380,9 +410,10 @@ impl Inner {
         // join the lineage. A token read from the file can be another sign-in's,
         // and claiming its rotation would hand that account this one's spent
         // windows after the next reload.
-        let presented_owned = self.owns(&state.refresh_token);
+        let presented = state.refresh_token.clone();
+        let presented_owned = self.owns(&presented);
         let (mut response, started, success) =
-            match tokio::time::timeout(timeout, self.fetch(&state.refresh_token))
+            match tokio::time::timeout(timeout, self.fetch(&presented))
                 .await
                 .map_err(|_| RefreshError::TimedOut)?
             {
@@ -397,8 +428,20 @@ impl Inner {
             state.peer_token_pending = false;
             if let Some(path) = self.config.refresh_token_path.clone() {
                 let token = state.refresh_token.clone();
+                let previous = presented.clone();
                 if matches!(
-                    tokio::task::spawn_blocking(move || persist_token(&path, &token)).await,
+                    tokio::task::spawn_blocking(move || {
+                        // Record which token this rotation replaced before the
+                        // new one is visible, so a peer sharing the file can
+                        // link it without trusting the file's bare contents.
+                        append_provenance(
+                            &path,
+                            &token_fingerprint(&previous),
+                            &token_fingerprint(&token),
+                        )?;
+                        persist_token(&path, &token)
+                    })
+                    .await,
                     Ok(Ok(()))
                 ) {
                     state.last_disk_token = Some(state.refresh_token.clone());
@@ -521,6 +564,72 @@ impl Inner {
 
 fn persist_token(path: &Path, token: &str) -> std::io::Result<()> {
     llmux_types::atomic_write(path, token.as_bytes())
+}
+
+/// The sidecar beside the refresh-token file that records which token each
+/// rotation replaced. It holds fingerprints only, never a token.
+fn provenance_path(path: &Path) -> PathBuf {
+    let mut side = path.as_os_str().to_owned();
+    side.push(".lineage");
+    PathBuf::from(side)
+}
+
+fn read_provenance(path: &Path) -> Vec<(String, String)> {
+    let Ok(file) = fs::File::open(provenance_path(path)) else {
+        return Vec::new();
+    };
+    let mut raw = String::new();
+    if file
+        .take((MAX_PROVENANCE_EDGES * 160 + 1) as u64)
+        .read_to_string(&mut raw)
+        .is_err()
+        || raw.len() > MAX_PROVENANCE_EDGES * 160
+    {
+        return Vec::new();
+    }
+    raw.lines()
+        .filter_map(|line| {
+            let (previous, next) = line.split_once(' ')?;
+            (previous.starts_with("sha256:") && next.starts_with("sha256:"))
+                .then(|| (previous.to_owned(), next.to_owned()))
+        })
+        .collect()
+}
+
+/// Append one rotation edge and keep the newest bounded window. Callers hold
+/// the token file's advisory lock, so peers never interleave a read.
+fn append_provenance(path: &Path, previous: &str, next: &str) -> std::io::Result<()> {
+    let mut edges = read_provenance(path);
+    edges.push((previous.to_owned(), next.to_owned()));
+    if edges.len() > MAX_PROVENANCE_EDGES {
+        let excess = edges.len() - MAX_PROVENANCE_EDGES;
+        edges.drain(..excess);
+    }
+    let mut body = String::new();
+    for (previous, next) in edges {
+        body.push_str(&previous);
+        body.push(' ');
+        body.push_str(&next);
+        body.push('\n');
+    }
+    llmux_types::atomic_write(&provenance_path(path), body.as_bytes())
+}
+
+/// Whether the recorded edges walk back from `token` to a token the source
+/// owns. The walk is bounded by the edge window, so a chain that lost its
+/// root proves nothing.
+fn proven_owner(owned: &[String], token: &str, edges: &[(String, String)]) -> bool {
+    let mut probe = token;
+    for _ in 0..=edges.len() {
+        if owned.iter().any(|fingerprint| fingerprint == probe) {
+            return true;
+        }
+        let Some((previous, _)) = edges.iter().rev().find(|(_, next)| next == probe) else {
+            return false;
+        };
+        probe = previous;
+    }
+    false
 }
 
 /// A stable, non-reversible name for a refresh token. An account identity may
@@ -741,7 +850,25 @@ mod tests {
         source.refresh().await.unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "rejected-rotated");
         assert!(dir.path().join("refresh.lock").is_file());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        // Rotations also record which token they replaced, so the shared file
+        // can prove a peer's rotation descends from this login.
+        let sidecar = dir.path().join("refresh.lineage");
+        assert!(sidecar.is_file());
+        let body = std::fs::read_to_string(&sidecar).unwrap();
+        assert!(
+            body.lines()
+                .all(|line| line.split(' ').all(|field| field.starts_with("sha256:"))),
+            "the provenance sidecar must hold fingerprints only: {body:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[tokio::test]
@@ -1257,5 +1384,31 @@ mod tests {
             !same(&first, &replacement),
             "a replacement login at the same file starts fresh"
         );
+    }
+
+    /// The provenance sidecar proves continuity only when the walk back
+    /// reaches a token this source owns. A login dropped into the file has no
+    /// edge, and a chain that ends at a foreign token proves nothing, however
+    /// many rotations it records.
+    #[test]
+    fn provenance_proves_only_a_chain_back_to_an_owned_token() {
+        let owned = vec![token_fingerprint("owned")];
+        let edges = vec![
+            (token_fingerprint("foreign"), token_fingerprint("next")),
+            (token_fingerprint("next"), token_fingerprint("later")),
+        ];
+        assert!(!proven_owner(&owned, &token_fingerprint("later"), &edges));
+        assert!(!proven_owner(&owned, &token_fingerprint("foreign"), &edges));
+        assert!(proven_owner(&owned, &token_fingerprint("owned"), &edges));
+        let rotation = vec![
+            (token_fingerprint("owned"), token_fingerprint("rotation")),
+            (token_fingerprint("rotation"), token_fingerprint("after")),
+        ];
+        assert!(proven_owner(&owned, &token_fingerprint("after"), &rotation));
+        let cycle = vec![
+            (token_fingerprint("a"), token_fingerprint("b")),
+            (token_fingerprint("b"), token_fingerprint("a")),
+        ];
+        assert!(!proven_owner(&owned, &token_fingerprint("b"), &cycle));
     }
 }

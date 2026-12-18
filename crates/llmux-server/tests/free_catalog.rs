@@ -1772,7 +1772,11 @@ refresh_token = "file:{}"
         peer_token.clone(),
     );
     peer.refresh_token_path = Some(token_path.clone());
-    drop(llmux_providers::oauth::OAuthCredentialSource::start(peer).await.unwrap());
+    drop(
+        llmux_providers::oauth::OAuthCredentialSource::start(peer)
+            .await
+            .unwrap(),
+    );
     let rotated = std::fs::read_to_string(&token_path).unwrap();
     assert_ne!(
         rotated, peer_token,
