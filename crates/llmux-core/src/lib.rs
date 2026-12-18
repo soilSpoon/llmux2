@@ -399,7 +399,11 @@ impl Binding {
 
 struct ModelOrder {
     next: AtomicUsize,
+    /// Direct route candidates after removing restricted OpenCode free legs
+    /// and billed fallbacks that could silently replace one.
+    routable_deployments: Box<[DeploymentIdx]>,
     groups: Box<[Range<usize>]>,
+    has_restricted_free_route: bool,
     /// Smallest deployment context window; requests within it skip per-deployment checks.
     min_context: u32,
     /// Whether any candidate is a free leg whose allowance the config does
@@ -1649,9 +1653,27 @@ impl Executor {
             .iter()
             .enumerate()
             .map(|(model_idx, model)| {
-                let mut start = 0;
-                let groups = model
+                let has_restricted_free_route = cfg.deployment_candidates(model_idx).any(|idx| {
+                    let dep = &cfg.deployments[idx.0 as usize];
+                    is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
+                });
+                let routable_deployments: Vec<DeploymentIdx> = model
                     .deployments
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        let dep = &cfg.deployments[idx.0 as usize];
+                        !is_restricted_opencode_free_route(
+                            &dep.provider,
+                            dep.billing,
+                            &dep.base_url,
+                        ) && !(has_restricted_free_route
+                            && dep.fallback
+                            && dep.billing == Billing::Billed)
+                    })
+                    .collect();
+                let mut start = 0;
+                let groups = routable_deployments
                     .chunk_by(|a, b| {
                         cfg.deployments[a.0 as usize].priority
                             == cfg.deployments[b.0 as usize].priority
@@ -1665,7 +1687,9 @@ impl Executor {
                     .collect();
                 ModelOrder {
                     next: AtomicUsize::new(0),
+                    routable_deployments: routable_deployments.into_boxed_slice(),
                     groups,
+                    has_restricted_free_route,
                     min_context: cfg
                         .deployment_candidates(model_idx)
                         .filter_map(|idx| cfg.deployments[idx.0 as usize].max_context)

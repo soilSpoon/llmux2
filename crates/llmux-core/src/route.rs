@@ -308,19 +308,42 @@ impl Executor {
             .get(&model_idx)
             .map(|deployments| &deployments[..])
             .unwrap_or(&[]);
-        let has_upgrades = !upgrade_deployments.is_empty();
-        let now = SystemTime::now();
-        let boosted = self.cfg.deployment_candidates(model_idx).any(|idx| {
+        let has_restricted_free_route = order.has_restricted_free_route;
+        let eligible_candidate = |idx: DeploymentIdx| {
             let dep = &self.cfg.deployments[index(idx)];
-            dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
-        });
+            !llmux_config::is_restricted_opencode_free_route(
+                &dep.provider,
+                dep.billing,
+                &dep.base_url,
+            ) && !(has_restricted_free_route && dep.fallback && dep.billing == Billing::Billed)
+        };
+        let has_upgrades = upgrade_deployments.iter().copied().any(&eligible_candidate);
+        let now = SystemTime::now();
+        let boosted = self
+            .cfg
+            .deployment_candidates(model_idx)
+            .filter(|idx| eligible_candidate(*idx))
+            .any(|idx| {
+                let dep = &self.cfg.deployments[index(idx)];
+                dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
+            });
         let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
             || plan.billed_allowed
             || has_upgrades
             || (plan.req.free_only && order.has_unknown_free)
         {
-            let mut legs: Vec<DeploymentIdx> = model.deployments.to_vec();
-            legs.extend(upgrade_deployments.iter().copied());
+            let mut legs: Vec<DeploymentIdx> = model
+                .deployments
+                .iter()
+                .copied()
+                .filter(|idx| eligible_candidate(*idx))
+                .collect();
+            legs.extend(
+                upgrade_deployments
+                    .iter()
+                    .copied()
+                    .filter(|idx| eligible_candidate(*idx)),
+            );
             let exact: &[DeploymentIdx] = self
                 .cfg
                 .exact_first_matching_deployments
@@ -415,7 +438,7 @@ impl Executor {
                 .collect();
             (legs, groups)
         } else {
-            (model.deployments.to_vec(), order.groups.to_vec())
+            (order.routable_deployments.to_vec(), order.groups.to_vec())
         };
         (deployments, groups)
     }

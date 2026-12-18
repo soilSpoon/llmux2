@@ -245,10 +245,26 @@ deployment SHALL NOT be treated as proof of external free-tier eligibility.
 
 A static free deployment to `opencode.ai`, or an `opencode` free deployment
 using an `/inference/` base path, SHALL be excluded before transmission and
-shall not count as free supply. A model whose only non-fallback deployments
-are restricted OpenCode free routes SHALL not be listed or routed, even when
-it has billed fallback deployments; explicit billed OpenCode routes and other
-eligible provider routes SHALL remain available.
+shall not count as free supply. A model whose deployments are only restricted
+OpenCode free routes and billed fallbacks SHALL not be listed or routed. If
+another eligible route keeps the model routable, a billed fallback SHALL not
+silently replace the restricted route; equal-priority affinity SHALL be
+computed only across routable candidates. Explicit billed non-fallback
+OpenCode routes and other eligible provider routes SHALL remain available.
+
+#### Scenario: An eligible fallback remains available without paid fallback
+
+WHEN a model has a restricted OpenCode free route, a billed fallback, and an
+eligible non-billed fallback
+THEN the restricted route and billed fallback are not sent, while the
+non-billed fallback remains routable.
+
+#### Scenario: Restricted routes do not consume affinity slots
+
+WHEN equal-priority eligible routes share a routing group with a restricted
+OpenCode free route
+THEN the restricted route is excluded before affinity rotation, so it does
+not bias the eligible routes' starting slots.
 
 #### Scenario: Anonymous deployment does not imply free eligibility
 
