@@ -1690,3 +1690,110 @@ refresh_token = "file:{}"
         "account B has spent nothing: a live exchange of a token the gateway never obtained must not claim the login"
     );
 }
+
+/// FIX7 follow-up: gateways can share one refresh-token file and rotate the
+/// login in turn. The running build takes up the peer's token before the
+/// reload; the provenance sidecar lets it prove that rotation descends from a
+/// token it already owned, so the reload keeps the spent daily window instead
+/// of handing the same route a fresh allowance.
+#[tokio::test]
+async fn a_peer_rotation_at_the_shared_file_keeps_its_spent_daily_window() {
+    env();
+    let catalog = catalog_server(fix4_payload()).await;
+    let (_upstream, upstream_server) = fix4_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("refresh");
+    std::fs::write(&token_path, "account-a").unwrap();
+    let issued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let endpoint_issued = Arc::clone(&issued);
+    let token_server = TestServer::start(Router::new().route(
+        "/token",
+        post(move |body: String| {
+            let issued = Arc::clone(&endpoint_issued);
+            async move {
+                let presented = body
+                    .split('&')
+                    .find_map(|field| field.strip_prefix("refresh_token="))
+                    .unwrap_or("");
+                let index = issued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Json(json!({
+                    // The bearer names the token that was presented, so a
+                    // control can tell which login the build served.
+                    "access_token": format!("access-{presented}"),
+                    "token_type": "Bearer",
+                    // Short-lived, so the running build refreshes from the file
+                    // while the peer's rotation is what it finds there.
+                    "expires_in": 2,
+                    "refresh_token": format!("rotated-{}", index + 1)
+                }))
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let credentials = format!(
+        r#"[[credentials]]
+id = "orca-oauth"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "{}/token"
+client_id = "fix4-client"
+refresh_token = "file:{}"
+"#,
+        token_server.url(),
+        token_path.display()
+    );
+    let gateway = format!("{}/v1", upstream_server.url());
+    let config = fix4_config(&catalog.url, &gateway, &credentials, "orca-oauth");
+    let server = start_app(&config, dir.path()).await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    // The login spends its stated daily allowance of two.
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the stated daily allowance of two must be spent"
+    );
+
+    // A second gateway on the same file rotates the login, the way a peer
+    // taking over the shared sidecar does.
+    let peer_token = std::fs::read_to_string(&token_path).unwrap();
+    let mut peer = llmux_providers::oauth::OAuthConfig::new(
+        format!("{}/token", token_server.url()),
+        "fix4-client".into(),
+        peer_token.clone(),
+    );
+    peer.refresh_token_path = Some(token_path.clone());
+    drop(llmux_providers::oauth::OAuthCredentialSource::start(peer).await.unwrap());
+    let rotated = std::fs::read_to_string(&token_path).unwrap();
+    assert_ne!(
+        rotated, peer_token,
+        "control: the peer must have rotated the shared token file"
+    );
+    // The running build refreshes roughly once a second, so it takes the peer's
+    // rotation up well inside this window.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+    std::fs::write(dir.path().join("llmux.toml"), &config).unwrap();
+    fix4_reload(&http, &server).await;
+
+    // Control: the rebuilt generation serves from the same login.
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the uncapped lane must serve after the reload"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a rotation taken up from a peer of the same login must keep its spent daily window"
+    );
+}
