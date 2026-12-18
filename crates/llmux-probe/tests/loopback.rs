@@ -13,7 +13,7 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
 use http::Uri;
-use llmux_probe::{load_config, probe_body, run_probe, Mode, ProbeConfig};
+use llmux_probe::{load_config, probe_body, run_probe, Mode, ProbeConfig, PROBE_MODEL};
 use llmux_testkit::TestServer;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -120,7 +120,7 @@ async fn chat(State(mock): State<Arc<Mock>>, headers: HeaderMap, body: Bytes) ->
                 json!({
                     "error": {
                         "type": "FreeUsageLimitError",
-                        "message": format!("echo {PROMPT} Bearer public ses_abc123")
+                        "message": format!("echo {PROMPT} Bearer synthetic-secret ses_abc123")
                     }
                 })
                 .to_string(),
@@ -244,7 +244,7 @@ async fn mock_server(scenario: Scenario) -> (TestServer, Arc<Mock>) {
 fn config(url: &str) -> ProbeConfig {
     ProbeConfig {
         run_id: "wo254-loopback".to_owned(),
-        target_row: "opencode-big-pickle".to_owned(),
+        target_row: "loopback-target".to_owned(),
         base_url: url.parse::<Uri>().unwrap(),
         total_timeout: Duration::from_secs(2),
         idle_timeout: Duration::from_millis(500),
@@ -322,34 +322,27 @@ async fn outbound_hash_is_the_sha256_of_the_bytes_the_mock_received() {
 
     let (headers, body) = mock.requests.lock().unwrap().first().cloned().unwrap();
     assert_eq!(evidence.request.unredacted_body_sha256, sha256_hex(&body));
-    assert_eq!(
-        headers
-            .get(header::AUTHORIZATION)
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "Bearer public"
-    );
-    assert_eq!(
-        headers.get("x-opencode-client").unwrap().to_str().unwrap(),
-        "opencode"
-    );
+    assert!(headers.get(header::AUTHORIZATION).is_none());
+    for name in [
+        "x-opencode-client",
+        "x-opencode-project",
+        "x-opencode-session",
+        "x-opencode-session-id",
+        "x-session-affinity",
+        "x-session-id",
+    ] {
+        assert!(!headers.contains_key(name), "unexpected {name}");
+    }
 
     let sent: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(sent["model"], json!("big-pickle"));
     assert_eq!(sent["stream"], json!(true));
     assert_eq!(sent["max_completion_tokens"], json!(16));
     assert_eq!(sent["temperature"], json!(0));
     assert!(sent.get("tools").is_none());
-    assert_eq!(sent["stream_options"]["include_usage"], json!(true));
     let messages = sent["messages"].as_array().unwrap();
-    assert_eq!(messages[0]["role"], json!("system"));
-    assert!(messages[0]["content"]
-        .as_str()
-        .unwrap()
-        .starts_with("You are an AI agent running in OpenCode"));
-    assert_eq!(messages[1]["role"], json!("user"));
-    assert_eq!(messages[1]["content"], json!(PROMPT));
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], json!("user"));
+    assert_eq!(messages[0]["content"], json!(PROMPT));
 }
 
 #[tokio::test]
@@ -360,10 +353,9 @@ async fn redaction_never_writes_the_prompt_authorization_or_derived_ids() {
 
     assert!(!text.contains(PROMPT), "user prompt leaked: {text}");
     assert!(
-        !text.contains("You are an AI agent running in OpenCode"),
-        "pinned system prompt leaked"
+        !text.contains("Bearer synthetic-secret"),
+        "bearer text leaked"
     );
-    assert!(!text.contains("Bearer public"), "authorization leaked");
     assert!(!text.contains("ses_"), "derived session id leaked");
     assert!(!text.contains("prj_"), "derived project id leaked");
     assert!(!text.contains("synthetic"), "client key leaked");
@@ -390,14 +382,17 @@ async fn a_terminal_failure_stops_after_one_request() {
 }
 
 #[tokio::test]
-async fn provider_error_text_echoing_the_prompt_or_authorization_is_redacted() {
+async fn provider_error_text_echoing_prompt_or_bearer_text_is_redacted() {
     let (server, _mock) = mock_server(Scenario::ErrorEcho).await;
     let evidence = run_probe(&config(&server.url()), Mode::Execute).await;
     let text = evidence_json(&evidence);
 
     assert_eq!(evidence.terminal_class, Some("5xx"));
     assert!(!text.contains(PROMPT), "prompt echoed into evidence");
-    assert!(!text.contains("Bearer public"), "authorization echoed");
+    assert!(
+        !text.contains("Bearer synthetic-secret"),
+        "bearer text echoed"
+    );
     assert!(!text.contains("ses_abc123"), "session id echoed");
     assert!(text.contains("FreeUsageLimitError"));
 }
@@ -715,8 +710,8 @@ data: [DONE]
 
 fn row(overrides: &[(&str, Value)]) -> Value {
     let mut row = json!({
-        "target_row": "opencode-big-pickle",
-        "model": "big-pickle",
+        "target_row": "loopback-target",
+        "model": PROBE_MODEL,
         "stream": true,
         "total_timeout_ms": 20000,
         "idle_timeout_ms": 10000,
@@ -741,7 +736,7 @@ fn config_loads_a_complete_row() {
     let path = write_row("complete", &row(&[]));
     let config = load_config("run-1", &path).unwrap();
     assert_eq!(config.run_id, "run-1");
-    assert_eq!(config.target_row, "opencode-big-pickle");
+    assert_eq!(config.target_row, "loopback-target");
     assert_eq!(
         config.base_url.to_string(),
         "https://opencode.ai/inference/openai/v1"
@@ -812,17 +807,16 @@ fn config_refuses_a_missing_or_changed_local_token_cap() {
 }
 
 #[test]
-fn probe_body_is_the_exact_design_request_before_rewriting() {
+fn probe_body_contains_the_standard_chat_request() {
+    let body = probe_body();
+    assert_eq!(body["model"], PROBE_MODEL);
+    assert_eq!(body["stream"], true);
     assert_eq!(
-        probe_body(),
-        json!({
-            "model": "big-pickle",
-            "stream": true,
-            "messages": [{"role": "user", "content": "Reply with exactly: READY"}],
-            "max_completion_tokens": 16,
-            "temperature": 0
-        })
+        body["messages"],
+        json!([{"role": "user", "content": "Reply with exactly: READY"}])
     );
+    assert_eq!(body["max_completion_tokens"], 16);
+    assert_eq!(body["temperature"], 0);
 }
 
 #[test]
@@ -833,7 +827,7 @@ fn config_refuses_a_base_url_with_userinfo() {
 
 #[test]
 fn config_refuses_a_row_that_is_not_the_exact_probe_request() {
-    let model = row(&[("model", json!("gpt-4o"))]);
+    let model = row(&[("model", json!("other-model"))]);
     assert!(load_config("run-1", &write_row("wrong-model", &model)).is_err());
 
     let stream = row(&[("stream", json!(false))]);

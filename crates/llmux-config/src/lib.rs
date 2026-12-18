@@ -241,8 +241,9 @@ pub struct CreditPool {
 /// provider means adding a kind here and its parser in llmux-server.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum FreeCatalogKind {
-    /// <https://opencode.ai/inference/v1/models>: free when `type` is chat
-    /// and every price the entry states is an explicit zero.
+    /// Accepted for backward-compatible config parsing only. OpenCode's free
+    /// chat access is restricted to its own client, so the gateway never polls
+    /// this kind or overlays its cached entries.
     #[serde(rename = "opencode_zen")]
     OpenCodeZen,
     /// <https://ai-gateway.kilo.ai/api/v1/models>: free on an explicit
@@ -1063,6 +1064,13 @@ impl RawConfig {
     /// already carries is skipped: the written config always wins, and a
     /// model is never registered twice.
     fn apply_free_catalog_overlay(&mut self, cache: &FreeCatalogCache, now: SystemTime) {
+        if !self.free_catalogs.iter().any(|catalog| {
+            catalog
+                .catalog_kind()
+                .is_some_and(|kind| kind != FreeCatalogKind::OpenCodeZen)
+        }) {
+            return;
+        }
         let mut model_names: HashSet<String> = self
             .models
             .iter()
@@ -1086,6 +1094,9 @@ impl RawConfig {
             else {
                 continue;
             };
+            if kind == FreeCatalogKind::OpenCodeZen {
+                continue;
+            }
             // A cache written for a different source under the same id is
             // not this catalog's last known good set.
             let source = format!(
@@ -4117,13 +4128,55 @@ billing = "billed"
                 .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
             "the shipped free-provider example must not route through OpenRouter"
         );
+        assert!(
+            parsed
+                .free_catalogs
+                .iter()
+                .all(|spec| { spec.kind != super::FreeCatalogKind::OpenCodeZen }),
+            "the shipped example must not request restricted OpenCode free discovery"
+        );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free || dep.provider.0.as_ref() != provider::OPENCODE
+            }),
+            "the shipped example must not advertise OpenCode chat as free"
+        );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free || dep.base_url.host() != Some("opencode.ai")
+            }),
+            "the shipped example must not route free traffic to OpenCode through another adapter"
+        );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free
+                    || dep.base_url.host() != Some("integrate.api.nvidia.com")
+            }),
+            "NVIDIA hosted trial endpoints are not general production-free routes"
+        );
+        for host in [
+            "freemodel.in",
+            "api.experientiallabs.ai",
+            "api.cloudflare.com",
+            "ai-gateway.kilo.ai",
+            "api.morphllm.com",
+        ] {
+            assert!(
+                parsed.deployments.iter().any(|dep| {
+                    dep.billing == Billing::Free && dep.base_url.host() == Some(host)
+                }),
+                "eligible free provider {host} must remain in the sample"
+            );
+        }
         // Structure and generic rules only. Temporary offers rotate, so this
         // permanent check must not pin deployment IDs, expiry dates, or exact
         // route counts; aliases and multiple legs are covered by the synthetic
-        // test below. The dated 2026-12-17 NIM status is audit evidence in
-        // docs/free-providers.md, not an automated guarantee.
+        // test below. Provider eligibility terms belong in the dated audit,
+        // not in a model-name or route-count assertion.
         for dep in parsed.deployments.iter() {
-            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
+            if dep.billing != Billing::Free {
+                continue;
+            }
             let family = dep
                 .shared_quota
                 .as_deref()
@@ -4134,16 +4187,6 @@ billing = "billed"
                 dep.id
             );
             assert_ne!(dep.base_url.host(), Some("openrouter.ai"), "{}", dep.id);
-            // A keyless OpenCode leg never carries a credential.
-            if dep.provider.0.as_ref() == provider::OPENCODE {
-                assert!(dep.credential.is_empty(), "{}", dep.id);
-                assert_eq!(
-                    dep.base_url.to_string(),
-                    provider::OPENCODE_BASE_URL,
-                    "{}",
-                    dep.id
-                );
-            }
         }
         // Morph Ultra: three free legs on one plan allowance. The USD guard
         // reads the account's `ultraDailyAllowance`; the abliterated model
@@ -4165,26 +4208,18 @@ billing = "billed"
                 .all(|dep| !dep.id.contains("abliterated")),
             "a metered Morph model is never a free leg"
         );
-        for (kind, catalog_url, shared_quota) in [
-            (
-                super::FreeCatalogKind::OpenCodeZen,
-                "https://opencode.ai/inference/v1/models",
-                "opencode-free",
-            ),
-            (
-                super::FreeCatalogKind::Kilo,
-                "https://ai-gateway.kilo.ai/api/v1/models",
-                "kilo-anonymous",
-            ),
-        ] {
-            let spec = parsed
-                .free_catalogs
-                .iter()
-                .find(|spec| spec.kind == kind)
-                .expect("runtime free-catalog source");
-            assert_eq!(spec.catalog_url, catalog_url);
-            assert_eq!(spec.shared_quota.as_deref(), Some(shared_quota));
-        }
+        let (kind, catalog_url, shared_quota) = (
+            super::FreeCatalogKind::Kilo,
+            "https://ai-gateway.kilo.ai/api/v1/models",
+            "kilo-anonymous",
+        );
+        let spec = parsed
+            .free_catalogs
+            .iter()
+            .find(|spec| spec.kind == kind)
+            .expect("runtime free-catalog source");
+        assert_eq!(spec.catalog_url, catalog_url);
+        assert_eq!(spec.shared_quota.as_deref(), Some(shared_quota));
         assert_eq!(
             parsed.credential_quotas["freemodel-key"].concurrent,
             Some(3)
@@ -4198,7 +4233,6 @@ billing = "billed"
         // Kilo anonymous: 200 requests/hour/IP [K2]; rpm=3 admits at most
         // 180/hour — the closest bound that never exceeds the real cap.
         assert_eq!(parsed.shared_quotas["kilo-anonymous"].rpm, Some(3));
-        assert_eq!(parsed.shared_quotas["nvidia-free"].rpm, Some(20));
         // Cloudflare free allocation: 10,000 neurons/day resetting 00:00 UTC
         // [CF1]. The most expensive configured lane charges ~0.291 neurons
         // per output token (qwen3.8-27b), so 30,000 tokens/day can never

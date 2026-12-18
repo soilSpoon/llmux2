@@ -12,7 +12,6 @@ use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use llmux_config::RuntimeConfig;
 use llmux_testkit::TestServer;
 use serde_json::{json, Value};
-use sha2::Digest;
 use std::{
     convert::Infallible,
     fs,
@@ -24,7 +23,6 @@ use std::{
 };
 use tokio::time::timeout;
 
-const ARTIFACT_SHA256: &str = "6cf05f4c7aa25e01360d770785ff1880c9bbf0bf92bd97c67af64a2213d87c76";
 const MARKER: &str = "ZZ-PROMPT-MARKER-ZZ";
 
 #[derive(Clone, Copy)]
@@ -155,8 +153,24 @@ struct Fixture {
     _billed_upstream: TestServer,
 }
 
+#[derive(Default)]
+struct FixtureOptions {
+    free_only: bool,
+    request_log: bool,
+    billed_allow: bool,
+    paid_opencode: bool,
+}
+
 async fn start_fixture(mode: Mode, free_only: bool, request_log: bool) -> Fixture {
-    start_fixture_with_billed_allow(mode, free_only, request_log, false).await
+    start_fixture_internal(
+        mode,
+        FixtureOptions {
+            free_only,
+            request_log,
+            ..FixtureOptions::default()
+        },
+    )
+    .await
 }
 
 async fn start_fixture_with_billed_allow(
@@ -165,6 +179,30 @@ async fn start_fixture_with_billed_allow(
     request_log: bool,
     billed_allow: bool,
 ) -> Fixture {
+    start_fixture_internal(
+        mode,
+        FixtureOptions {
+            free_only,
+            request_log,
+            billed_allow,
+            ..FixtureOptions::default()
+        },
+    )
+    .await
+}
+
+async fn start_paid_opencode_fixture(mode: Mode) -> Fixture {
+    start_fixture_internal(
+        mode,
+        FixtureOptions {
+            paid_opencode: true,
+            ..FixtureOptions::default()
+        },
+    )
+    .await
+}
+
+async fn start_fixture_internal(mode: Mode, options: FixtureOptions) -> Fixture {
     let capture = Arc::new(Capture {
         requests: Mutex::new(Vec::new()),
         disconnected: Arc::new(AtomicBool::new(false)),
@@ -197,17 +235,36 @@ async fn start_fixture_with_billed_allow(
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("client"), "synthetic-client-key\n").unwrap();
     fs::write(dir.path().join("billed"), "synthetic-upstream-key\n").unwrap();
+    let opencode_credential = if options.paid_opencode {
+        fs::write(dir.path().join("opencode"), "synthetic-opencode-key\n").unwrap();
+        format!(
+            "\n[[credentials]]\nid = \"opencode-key\"\nkind = \"api_key\"\nprovider = \"opencode\"\nkey = \"file:{}/opencode\"\n",
+            dir.path().display()
+        )
+    } else {
+        String::new()
+    };
+    let opencode_deployment = if options.paid_opencode {
+        "credential = \"opencode-key\"".to_owned()
+    } else {
+        "auth = \"none\"\nprovider = \"opencode\"".to_owned()
+    };
+    let opencode_billing = if options.paid_opencode {
+        "billed"
+    } else {
+        "free"
+    };
     let base = dir.path().display();
-    let mut policy = if free_only {
+    let mut policy = if options.free_only {
         format!("\n[[server.key_policies]]\nkey = \"file:{base}/client\"\nfree_only = true\n")
     } else {
         String::new()
     };
-    if billed_allow {
-        policy.push_str("billed_allow = [\"big-pickle\"]\n");
+    if options.billed_allow {
+        policy.push_str("billed_allow = [\"synthetic-model\"]\n");
     }
     let log_path = dir.path().join("requests.jsonl");
-    let log = if request_log {
+    let log = if options.request_log {
         format!("request_log = \"{}\"", log_path.display())
     } else {
         String::new()
@@ -228,25 +285,25 @@ id = "billed-key"
 kind = "api_key"
 provider = "openai_compat"
 key = "file:{base}/billed"
+{opencode_credential}
 
 [[models]]
-name = "big-pickle"
+name = "synthetic-model"
 
 [[models.deployments]]
 id = "opencode-free"
-auth = "none"
-provider = "opencode"
+{opencode_deployment}
 base_url = "{}/inference/openai/v1"
-upstream_model = "big-pickle"
+upstream_model = "synthetic-model"
 priority = 0
-billing = "free"
+billing = "{opencode_billing}"
 quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 
 [[models.deployments]]
 id = "billed-fallback"
 credential = "billed-key"
 base_url = "{}/v1"
-upstream_model = "big-pickle"
+upstream_model = "synthetic-model"
 priority = 1
 billing = "billed"
 "#,
@@ -273,7 +330,7 @@ billing = "billed"
 
 fn payload(stream: bool) -> Value {
     json!({
-        "model": "big-pickle",
+        "model": "synthetic-model",
         "stream": stream,
         "messages": [
             {"role":"system","content":"caller system instructions"},
@@ -335,13 +392,16 @@ fn data_events(body: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn gv1_headers_and_gv2_body_shape_match_the_opencode_cli_contract() {
-    let fixture = start_fixture(Mode::Stream, false, false).await;
+async fn paid_opencode_uses_configured_auth_without_client_impersonation() {
+    let fixture = start_paid_opencode_fixture(Mode::Stream).await;
     let response = post_chat(&fixture, payload(true)).await;
     assert_eq!(response.status(), StatusCode::OK);
     drop(body_string(response).await);
     let (headers, body) = first_request(&fixture);
-    assert_eq!(headers[header::AUTHORIZATION], "Bearer public");
+    assert_eq!(
+        headers[header::AUTHORIZATION],
+        "Bearer synthetic-opencode-key"
+    );
     assert_eq!(headers[header::CONTENT_TYPE], "application/json");
     for name in [
         "x-opencode-client",
@@ -351,29 +411,16 @@ async fn gv1_headers_and_gv2_body_shape_match_the_opencode_cli_contract() {
         "x-session-affinity",
         "x-session-id",
     ] {
-        assert!(headers.contains_key(name), "missing {name}");
+        assert!(!headers.contains_key(name), "unexpected {name}");
     }
-    assert!(!headers.contains_key("x-opencode-request"));
-    let ua = headers[header::USER_AGENT].to_str().unwrap();
-    let parts: Vec<&str> = ua.split('/').collect();
-    assert_eq!(parts.len(), 4, "user agent {ua}");
-    assert_eq!(parts[0], "opencode");
-    assert!(parts.iter().skip(1).all(|part| !part.is_empty()));
-    assert_eq!(headers["x-opencode-session"], headers["x-session-affinity"]);
-    assert_eq!(headers["x-opencode-session"], headers["x-session-id"]);
+    if let Some(ua) = headers.get(header::USER_AGENT) {
+        assert!(!ua.to_str().unwrap().starts_with("opencode/"));
+    }
 
-    assert_eq!(body["model"], "big-pickle");
+    assert_eq!(body["model"], "synthetic-model");
     assert_eq!(body["stream"], true);
-    assert_eq!(body["stream_options"]["include_usage"], true);
-    assert!(body["max_completion_tokens"].as_u64().unwrap() > 0);
-    assert!(body.get("max_tokens").is_none());
-    assert!(body.get("store").is_none());
-    assert!(body.get("prompt_cache_key").is_none());
-    assert_eq!(body["messages"][0]["role"], "system");
-    assert!(body["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .starts_with("You are an AI agent running in OpenCode, a coding agent harness."));
+    assert_eq!(body["messages"][0]["content"], "caller system instructions");
+    assert_eq!(body["messages"][1]["content"], MARKER);
     let tool = &body["tools"][0];
     assert_eq!(tool["type"], "function");
     assert_eq!(tool["function"]["name"], "lookup");
@@ -399,13 +446,11 @@ async fn gv3_caller_system_content_and_sampling_survive() {
     assert_eq!(response.status(), StatusCode::OK);
     drop(body_string(response).await);
     let (_, upstream) = first_request(&fixture);
-    let system = upstream["messages"][0]["content"].as_str().unwrap();
-    let official = system
-        .find("You are an AI agent running in OpenCode")
-        .unwrap();
-    let caller = system.find("caller system instructions").unwrap();
-    assert!(official < caller);
-    assert_eq!(system.matches("caller system instructions").count(), 1);
+    assert_eq!(
+        upstream["messages"][0]["content"],
+        "caller system instructions"
+    );
+    assert_eq!(upstream["messages"][1]["content"], MARKER);
     assert_eq!(upstream["temperature"], 0.2);
     assert_eq!(upstream["top_p"], 0.7);
 }
@@ -495,6 +540,20 @@ async fn gv5_unrestricted_quota_errors_never_fall_through_to_billed() {
     }
 }
 
+#[tokio::test]
+async fn an_opencode_free_gate_refusal_does_not_call_the_billed_fallback() {
+    let fixture = start_fixture(Mode::Error(403), false, true).await;
+    let response = post_chat(&fixture, payload(false)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let text = body_string(response).await;
+    assert!(
+        text.contains("only available from within OpenCode"),
+        "{text}"
+    );
+    assert_eq!(fixture.capture.requests.lock().unwrap().len(), 1);
+    assert_eq!(fixture.billed_calls.load(Ordering::SeqCst), 0);
+}
+
 async fn fixture_with_resetless_quota_park() -> Fixture {
     let fixture = start_fixture(Mode::Error(402), false, false).await;
     for (strike, wait) in [0, 31, 61, 121].into_iter().enumerate() {
@@ -543,12 +602,12 @@ async fn resetless_quota_park_does_not_block_formats_opencode_cannot_serve() {
     let requests = [
         (
             "/v1/responses",
-            json!({"model":"big-pickle","input":MARKER}),
+            json!({"model":"synthetic-model","input":MARKER}),
         ),
         (
             "/v1/messages",
             json!({
-                "model":"big-pickle","max_tokens":64,
+                "model":"synthetic-model","max_tokens":64,
                 "messages":[{"role":"user","content":MARKER}]
             }),
         ),
@@ -650,45 +709,6 @@ async fn gv6_client_disconnect_closes_upstream_without_retry_or_dead_mark() {
     assert!(fixture.capture.disconnected.load(Ordering::SeqCst));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(fixture.capture.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn gv7_embedded_artifact_headers_and_base_url_are_pinned() {
-    let artifact: Value = serde_json::from_str(include_str!(
-        "../../llmux-providers/src/opencode/protocol.v2.4.2.json"
-    ))
-    .unwrap();
-    let bytes = include_bytes!("../../llmux-providers/src/opencode/protocol.v2.4.2.json");
-    let digest = sha2::Sha256::digest(bytes);
-    let digest = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    assert_eq!(digest, ARTIFACT_SHA256);
-    assert_eq!(artifact["cli_version"], "v2.4.2");
-    assert_eq!(
-        artifact["endpoint"]["base_url"],
-        "https://opencode.ai/inference/openai/v1"
-    );
-    let names: Vec<&str> = artifact["headers"]["identity"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(Value::as_str)
-        .collect::<Option<_>>()
-        .unwrap();
-    assert_eq!(
-        names,
-        [
-            "x-opencode-client",
-            "x-opencode-project",
-            "x-opencode-session",
-            "x-opencode-session-id",
-            "x-session-affinity",
-            "x-session-id",
-            "user-agent"
-        ]
-    );
 }
 
 #[tokio::test]
