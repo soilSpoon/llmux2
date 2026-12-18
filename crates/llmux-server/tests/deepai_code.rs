@@ -184,6 +184,28 @@ strip_request_fields = ["seed"]
     );
 }
 
+/// The request log hands its record to a writer thread that flushes after the
+/// request has already answered, so reading the file straight after the
+/// response races the flush. Wait for the record to land, with a bounded
+/// deadline, and fail with the file's real contents when it never does.
+async fn wait_for_request_log(path: &std::path::Path) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        let records: Vec<Value> = raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        if !records.is_empty() {
+            return records;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("no request-log record within 10s; the file holds: {raw:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
 /// The check-in/proof refusal is not a plan refusal: the request log's leg
 /// detail names what is missing, and this is the end-to-end path (upstream
 /// body, park, log line), not a unit mapping. The same test compiles
@@ -260,11 +282,7 @@ headers = {{ x-deepai-code-theos = "7" }}
         response.status()
     );
 
-    let lines: Vec<Value> = std::fs::read_to_string(&log_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let lines = wait_for_request_log(&log_path).await;
     assert_eq!(lines.len(), 1, "one leg, no retry: {lines:?}");
     assert_eq!(lines[0]["legs"][0]["outcome"], "not_provisioned");
     assert_eq!(lines[0]["legs"][0]["status"], 403);
