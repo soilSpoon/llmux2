@@ -10120,6 +10120,100 @@ async fn a_late_threshold_5xx_parks_the_rebuilt_leg() {
 }
 
 #[tokio::test]
+async fn an_unwritten_threshold_5xx_park_survives_a_rebuild() {
+    use std::os::unix::io::AsRawFd;
+
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    // Hold the state writer lock so the threshold crossing is a fact in
+    // memory and in the writer queue, but not yet a row in the file.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.path().join("llmux-leg-state.toml.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    all_503(&mut executor, &adapter).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!path.exists(), "the park row is still unwritten");
+    let leg_state = llmux_types::LegStateFile::load(&path).unwrap();
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(leg_state));
+    rebuilt.set_leg_state_path(path.clone());
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a threshold crossing already in flight through the rebuild must not wait for another streak"
+    );
+    drop(lock);
+    super::park_writes_idle(&path).await;
+    let written = llmux_types::LegStateFile::load(&path).unwrap();
+    rebuilt.sync_leg_state(&written);
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn deleting_a_persisted_5xx_park_recovers_without_a_rebuild() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "the state file owns the persisted park once its row has committed"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_persisted_5xx_park_and_rebuilding_recovers_the_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let leg_state = llmux_types::LegStateFile::load(&path).unwrap();
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(leg_state));
+    rebuilt.set_leg_state_path(path);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "the empty runtime-state file builds the replacement active"
+    );
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "dropping the persisted park row is a manual recovery, not input to the streak carry"
+    );
+}
+
+#[tokio::test]
 async fn a_rebuilt_free_ledger_still_enforces_its_cap() {
     let (executor, adapter, _server) = fixture_with_leg_state_full_billing_recheck(
         ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 899),

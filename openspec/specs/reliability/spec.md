@@ -216,6 +216,13 @@ with the generation that measured them, so a rebuilt free ledger enforces the
 slot its own routing reads and a guard removed from the new config cannot keep
 the replacement executor closed.
 
+Once the automatic park's row commits, the runtime leg state file owns that
+park: dropping the row is the manual recovery, whether the file is applied by
+the next poll or read again on reload, and the in-memory carry SHALL NOT
+recreate it. A threshold crossing whose row is still queued or otherwise
+unwritten when routing rebuilds SHALL still apply to the replacement executor;
+a row whose write never committed SHALL NOT be treated as manually removed.
+
 #### Scenario: Rebuild preserves a free leg's failure streak
 
 WHEN a free leg answers consecutive upstream 5xx below the automatic-park
@@ -245,6 +252,20 @@ threshold, routing is rebuilt while another request on that leg is in flight,
 and that in-flight request then answers the threshold-crossing 5xx on the
 prior routing generation
 THEN the replacement leg parks for the configured free-5xx park interval.
+
+#### Scenario: Dropping a committed automatic park recovers the leg
+
+WHEN an automatic free-leg 5xx park has committed to the runtime leg state
+file, that row is dropped, and the file is applied or read again on reload
+THEN the leg recovers instead of the prior executor's in-memory park being
+copied onto the replacement.
+
+#### Scenario: An unwritten threshold failure still carries across a rebuild
+
+WHEN a free leg reaches the automatic-park threshold but its state-file row
+has not committed when routing is rebuilt
+THEN the replacement leg parks without waiting for another failure streak,
+and the state file takes over the park once the row commits.
 
 #### Scenario: Budget parks do not ride the failure-streak carry
 

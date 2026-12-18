@@ -561,6 +561,38 @@ fn auth_write_pending(path: &std::path::Path, key: &str) -> bool {
     park_lanes().lane(path).auth_write_pending(key)
 }
 
+/// Whether an automatic 5xx park row for this leg is waiting to be written.
+fn server_5xx_write_pending(path: &std::path::Path, id: &str) -> bool {
+    park_lanes().lane(path).server_5xx_write_pending(id)
+}
+
+/// Whether an automatic 5xx park row for this leg reached the state file in
+/// this process.
+fn server_5xx_write_committed(path: &std::path::Path, id: &str) -> bool {
+    park_lanes().lane(path).server_5xx_write_committed(id)
+}
+
+/// Whether the state file can own or retract the automatic 5xx park now.
+/// A row still waiting in the writer is newer than the file snapshot, and
+/// a row that never committed must not lose its in-memory park. Once the
+/// latest row commits, the file slot is authoritative whether that row is
+/// present or was dropped by hand.
+fn server_5xx_file_can_release(path: &std::path::Path, id: &str) -> bool {
+    !server_5xx_write_pending(path, id) && server_5xx_write_committed(path, id)
+}
+
+/// Clear only the park observed before the decision. If an in-flight
+/// upstream failure writes a newer park while this runs, the compare fails
+/// and that newer outcome wins.
+fn release_file_backed_server_5xx_park(binding: &Binding) -> bool {
+    let observed = binding.server_5xx_parked_until.load(Ordering::Relaxed);
+    observed != 0
+        && binding
+            .server_5xx_parked_until
+            .compare_exchange(observed, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
 /// Whether an auth clear for this credential is waiting to be written.
 fn auth_clear_pending(path: &std::path::Path, credential: &str) -> bool {
     let key = auth_pending_key("", Some(credential));
@@ -630,6 +662,16 @@ struct ParkLane {
     /// uses this to tell "not committed yet" apart from "committed, then
     /// removed".
     auth_pending: Mutex<HashMap<String, usize>>,
+    /// Automatic 5xx rows queued or being written, by leg id. A reload uses
+    /// this to tell "not committed yet" apart from "committed, then removed
+    /// by hand".
+    server_5xx_pending: Mutex<HashMap<String, usize>>,
+    /// The latest automatic 5xx row sequence submitted for each leg.
+    server_5xx_submitted: Mutex<HashMap<String, u64>>,
+    /// The latest automatic 5xx row sequence committed for each leg. When
+    /// it matches the submitted sequence, an empty file is a later manual
+    /// removal rather than a row whose write never landed.
+    server_5xx_committed: Mutex<HashMap<String, u64>>,
     /// Auth clears queued or being written, by credential key. A poll uses
     /// this to keep an admin re-enable in force while the rows it clears are
     /// still in the file.
@@ -655,6 +697,9 @@ impl ParkLanes {
                 receiver: Mutex::new(Some(receiver)),
                 draining: Mutex::new(false),
                 auth_pending: Mutex::new(HashMap::new()),
+                server_5xx_pending: Mutex::new(HashMap::new()),
+                server_5xx_submitted: Mutex::new(HashMap::new()),
+                server_5xx_committed: Mutex::new(HashMap::new()),
                 auth_clear_pending: Mutex::new(HashMap::new()),
                 next_seq: AtomicU64::new(1),
                 auth_cleared: Mutex::new(HashMap::new()),
@@ -679,6 +724,10 @@ impl ParkLane {
             ParkOperation::Row(_) => None,
             ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
         };
+        let server_5xx_key = match &operation {
+            ParkOperation::Row(row) if row.2 == ParkReason::Server5xx => Some(row.0.clone()),
+            _ => None,
+        };
         // Count each auth operation before it can be written. The drain task
         // may receive, write and untrack it before a later increment runs;
         // an untrack of a count that does not exist is a no-op, and the
@@ -691,7 +740,16 @@ impl ParkLane {
         if let Some(key) = &clear_key {
             Self::count_pending(&self.auth_clear_pending, key);
         }
+        if let Some(key) = &server_5xx_key {
+            Self::count_pending(&self.server_5xx_pending, key);
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        if let Some(key) = &server_5xx_key {
+            self.server_5xx_submitted
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(key.clone(), seq);
+        }
         if let Err(err) = self.sender.try_send(QueuedPark {
             operation,
             seq,
@@ -702,6 +760,9 @@ impl ParkLane {
             }
             if let Some(key) = &clear_key {
                 Self::untrack_pending(&self.auth_clear_pending, key);
+            }
+            if let Some(key) = &server_5xx_key {
+                Self::untrack_pending(&self.server_5xx_pending, key);
             }
             let (id, reason) = match err {
                 tokio::sync::mpsc::error::TrySendError::Full(queued) => (
@@ -753,11 +814,14 @@ impl ParkLane {
         }
     }
 
-    fn untrack_auth_operation(&self, operation: &ParkOperation) {
+    fn untrack_operation(&self, operation: &ParkOperation) {
         match operation {
             ParkOperation::Row(row) => {
                 if let Some(key) = auth_pending_key_for_row(row) {
                     Self::untrack_pending(&self.auth_pending, &key);
+                }
+                if row.2 == ParkReason::Server5xx {
+                    Self::untrack_pending(&self.server_5xx_pending, &row.0);
                 }
             }
             ParkOperation::ClearAuth(credential) => {
@@ -791,6 +855,44 @@ impl ParkLane {
             .unwrap_or_else(|err| err.into_inner())
             .get(key)
             .is_some_and(|count| *count > 0)
+    }
+
+    fn server_5xx_write_pending(&self, id: &str) -> bool {
+        self.server_5xx_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .is_some_and(|count| *count > 0)
+    }
+
+    fn server_5xx_write_committed(&self, id: &str) -> bool {
+        let committed = self
+            .server_5xx_committed
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .copied();
+        committed.is_some()
+            && committed
+                == self
+                    .server_5xx_submitted
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get(id)
+                    .copied()
+    }
+
+    fn mark_server_5xx_committed(&self, operation: &ParkOperation, seq: u64) {
+        let ParkOperation::Row(row) = operation else {
+            return;
+        };
+        if row.2 != ParkReason::Server5xx {
+            return;
+        }
+        self.server_5xx_committed
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(row.0.clone(), seq);
     }
 
     fn auth_clear_pending(&self, key: &str) -> bool {
@@ -849,7 +951,7 @@ impl ParkLane {
                     attempts: queued.attempts + 1,
                 };
                 if self.sender.try_send(retry).is_err() {
-                    self.untrack_auth_operation(&queued.operation);
+                    self.untrack_operation(&queued.operation);
                     self.report_loss(
                         path,
                         &id,
@@ -858,7 +960,7 @@ impl ParkLane {
                     );
                 }
             } else {
-                self.untrack_auth_operation(&queued.operation);
+                self.untrack_operation(&queued.operation);
                 self.report_loss(
                     path,
                     &id,
@@ -895,7 +997,8 @@ impl ParkLane {
             match writer.write_batch(&batch) {
                 Ok(()) => {
                     for queued in &batch {
-                        self.untrack_auth_operation(&queued.operation);
+                        self.mark_server_5xx_committed(&queued.operation, queued.seq);
+                        self.untrack_operation(&queued.operation);
                     }
                 }
                 Err(err) => self.requeue_or_report(&path, batch, &err),
@@ -1874,6 +1977,33 @@ impl Executor {
     /// upstream model; a leg that names a different one starts fresh.
     pub fn adopt_runtime_usage(&mut self, previous: &Executor) {
         let now = Instant::now();
+        // The rebuilt executor starts from the state file its build read.
+        // Before adopting the prior in-memory 5xx slot, confirm the file
+        // again under its writer lock: a row absent there was either never
+        // committed or dropped by hand. The lock also keeps a queued commit
+        // from landing between this read and the decision.
+        let has_server_5xx_park = previous
+            .bindings
+            .iter()
+            .any(|binding| binding.server_5xx_parked_until.load(Ordering::Relaxed) != 0);
+        let same_state_path = has_server_5xx_park
+            && self.leg_state_path.is_some()
+            && self.leg_state_path == previous.leg_state_path;
+        let mut confirmed_file = None;
+        let _adopt_lock = if same_state_path {
+            let path = self.leg_state_path.as_deref().expect("checked above");
+            match llmux_types::leg_state::leg_state_read_lock(path) {
+                Ok(Some(lock)) => {
+                    if let Ok((fresh, _)) = LegStateFile::read_strict(path) {
+                        confirmed_file = Some(fresh);
+                    }
+                    Some(lock)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter_mut()) {
             let Some(index) = previous
                 .cfg
@@ -1911,6 +2041,22 @@ impl Executor {
                 binding.consecutive_5xx = Arc::clone(&previous_binding.consecutive_5xx);
                 binding.server_5xx_parked_until =
                     Arc::clone(&previous_binding.server_5xx_parked_until);
+                if let (Some(path), Some(file)) =
+                    (self.leg_state_path.as_deref(), confirmed_file.as_ref())
+                {
+                    let row_is_parked = file.leg(dep.id.as_ref()).is_some_and(|row| {
+                        row.state == LegState::Parked && row.park_reason() != Some(ParkReason::Auth)
+                    });
+                    // The shared slot is the handoff for outcomes not yet
+                    // represented in the file. Once the row is file-backed,
+                    // the file slot owns the park; once a committed row is
+                    // gone, its removal owns the recovery. Keep the shared
+                    // Arc either way so a later outcome on the retired
+                    // executor still parks this generation.
+                    if !row_is_parked && server_5xx_file_can_release(path, dep.id.as_ref()) {
+                        release_file_backed_server_5xx_park(binding);
+                    }
+                }
             }
         }
     }
@@ -2475,6 +2621,17 @@ impl Executor {
             if binding.file_parked_until.load(Ordering::Relaxed) != until {
                 Self::set_file_park(binding, until);
                 changed += 1;
+            }
+            // The automatic 5xx slot is only the handoff until its row is
+            // file-backed. Once the row is present, the file slot owns the
+            // park; once a committed row is removed, the same absence owns
+            // the recovery. A write still queued in this process is neither.
+            if let Some(path) = self.leg_state_path.as_deref() {
+                if server_5xx_file_can_release(path, id)
+                    && release_file_backed_server_5xx_park(binding)
+                {
+                    changed += 1;
+                }
             }
         }
         // Park slots are only half of the file's routing input: its
