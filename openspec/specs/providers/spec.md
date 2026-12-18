@@ -31,7 +31,14 @@ source SHALL record, under the same lock, which token each rotation replaced in
 a sidecar beside the file that holds fingerprints only, and a changed token
 SHALL join the source's account lineage only when those recorded edges walk
 back to a token it already owns. A token with no such chain (a sign-in that
-replaced the file) SHALL NOT join it.
+replaced the file) SHALL NOT join it. The sidecar SHALL be created only where
+nothing exists or where the file already holds this gateway's own edge list, and
+SHALL NOT replace any other file at that path, because another credential can
+name it as its secret. A rotation that echoes the token it was given SHALL
+record no edge, and a sidecar the gateway cannot write SHALL NOT prevent the
+rotated token from being stored. The token and its sidecar SHALL be read within
+the same refresh deadline, so a stalled sidecar cannot outlive the refresh that
+holds the token file's lock.
 
 #### Scenario: A shared OAuth token lock remains held at the refresh deadline
 
@@ -1204,8 +1211,10 @@ token it replaced in a `refresh.lineage` sidecar beside the file, written under
 the same advisory lock and holding a bounded window of token fingerprints only
 (never a token), mode 0600. A changed token joins the lineage only when those
 edges walk back to a token this source owns; a chain that ends outside the
-lineage, an absent, unreadable or over-long sidecar, or a build that predates
-it proves nothing and starts fresh. A reload carries a leg's spent allowance
+lineage, an absent, unreadable, over-long or unrecognized sidecar, or a build
+that predates it proves nothing and starts fresh. The sidecar is best effort:
+a destination that cannot be replaced costs only the proof, never the rotated
+token, and an issuer that echoes the token it was given records no edge. A reload carries a leg's spent allowance
 only when the lineages share a token, so the gateway's own rotation and a
 peer's rotation of the shared login both keep their spent daily window, while a
 token the operator drops in from another sign-in starts fresh. Re-signing in as

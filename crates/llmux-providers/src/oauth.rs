@@ -737,6 +737,11 @@ mod tests {
             headers[header::CONTENT_TYPE],
             "application/x-www-form-urlencoded"
         );
+        let presented = body
+            .split('&')
+            .find_map(|field| field.strip_prefix("refresh_token="))
+            .unwrap_or("")
+            .to_owned();
         state.bodies.lock().await.push(body);
         let mode = state.mode.load(Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -757,6 +762,15 @@ mod tests {
             5 => r#"{"access_token":"access","token_type":"Bearer","expires_in":0,"refresh_token":"rejected-rotated"}"#.into(),
             6 => r#"{"access_token":"","token_type":"Bearer","refresh_token":"rejected-rotated"}"#.into(),
             7 => r#"{"access_token":"access","token_type":"unsupported","refresh_token":"rejected-rotated"}"#.into(),
+            8 => {
+                serde_json::json!({
+                    "access_token": "access",
+                    "token_type": "Bearer",
+                    "expires_in": state.lifetime.load(Ordering::Relaxed),
+                    "refresh_token": presented
+                })
+                .to_string()
+            }
             _ => serde_json::json!({"access_token":"access", "token_type":"Bearer", "expires_in":state.lifetime.load(Ordering::Relaxed), "refresh_token":"rotated"}).to_string(),
         };
         (http::StatusCode::OK, body)
@@ -1384,6 +1398,71 @@ mod tests {
             !same(&first, &replacement),
             "a replacement login at the same file starts fresh"
         );
+    }
+
+    /// An issuer may return the same refresh token it was given. That is no
+    /// rotation, so the sidecar must not record a token as its own predecessor
+    /// (the walk would then follow the self-edge instead of the real one).
+    #[tokio::test]
+    async fn an_echoed_refresh_token_records_no_rotation() {
+        let (_server, endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, "account-a").unwrap();
+        config.refresh_token_path = Some(path.clone());
+        endpoint.mode.store(8, Ordering::Relaxed);
+        let _source = OAuthCredentialSource::start(config).await.unwrap();
+        // No edge at all is the same statement as an empty sidecar.
+        let body = std::fs::read_to_string(path.with_extension("lineage")).unwrap_or_default();
+        assert!(
+            body.trim().is_empty(),
+            "an echoed token is not a rotation: {body:?}"
+        );
+    }
+
+    /// Another credential can point a secret at `<token>.lineage`. The
+    /// gateway may only write lineage it recognizes, and must leave any other
+    /// file untouched while still saving the rotated token.
+    #[tokio::test]
+    async fn an_existing_secret_at_the_lineage_path_is_left_intact() {
+        let (_server, _endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, "account-a").unwrap();
+        let sidecar = dir.path().join("refresh.lineage");
+        std::fs::write(&sidecar, "operator-secret\n").unwrap();
+        config.refresh_token_path = Some(path.clone());
+        let _source = OAuthCredentialSource::start(config).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "operator-secret\n",
+            "a file that is not this gateway's lineage must never be rewritten"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "rotated");
+    }
+
+    /// The issuer can invalidate the presented refresh token as soon as it
+    /// answers. A lineage destination that cannot be replaced therefore must
+    /// not cost the rotated token: the next build has to start from the file.
+    #[tokio::test]
+    async fn a_failed_lineage_write_still_persists_the_rotated_token() {
+        let (_server, _endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, "account-a").unwrap();
+        std::fs::create_dir(dir.path().join("refresh.lineage")).unwrap();
+        let token_url = config.token_url.clone();
+        let client_id = config.client_id.clone();
+        config.refresh_token_path = Some(path.clone());
+        let _source = OAuthCredentialSource::start(config).await.unwrap();
+        let rotated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            rotated, "rotated",
+            "a lineage destination that cannot be replaced must not cost the rotated token"
+        );
+        let mut next = OAuthConfig::new(token_url, client_id, rotated);
+        next.refresh_token_path = Some(path);
+        OAuthCredentialSource::start(next).await.unwrap();
     }
 
     /// The provenance sidecar proves continuity only when the walk back
