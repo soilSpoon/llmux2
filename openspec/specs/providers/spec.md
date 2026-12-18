@@ -26,7 +26,9 @@ changes again, the gateway SHALL retry once with the changed token within the
 same refresh timeout. Grant timeouts on an adopted token SHALL NOT disable the
 credential, even across refreshes, until the token succeeds or is definitively
 rejected. A file that has not changed SHALL NOT supersede an in-memory rotation
-that could not be persisted.
+that could not be persisted. Using a changed token SHALL NOT claim it: only the
+token the config named and rotations the endpoint issued to an already-owned
+token belong to the source's account lineage.
 
 #### Scenario: A shared OAuth token lock remains held at the refresh deadline
 
@@ -1188,14 +1190,21 @@ secrets, or endpoint response bodies.
 
 WHEN an `oauth` credential sets `refresh_token = "file:<path>"`
 THEN the account a rebuild compares is that path plus the fingerprints of the
-refresh tokens the gateway has owned there: the token the source read when it
-started and every rotation it wrote back. A reload carries a leg's spent
-allowance only when the lineages share a token, so the gateway's own rotation of
-one login keeps its spent daily window, while a token the operator drops in
-from another sign-in starts fresh. Re-signing in as the same account at the
-same path may start fresh (an over-start), and a provider whose tokens carry no
-account claim is still named by this lineage rather than by an unverified
-claim. Tokens are kept as fingerprints only, never in errors or logs.
+refresh tokens the source owns: the token its config named (for this
+credential, the token the loader read from the file at start) and every
+rotation the token endpoint issued for a token it already owned. A token the
+file merely holds does not join the lineage, and neither does the rotation of
+such a token: a running build may read and exchange a replacement login's
+token before the reload, and that token still belongs to the sign-in that made
+it. A reload carries a leg's spent allowance only when the lineages share a
+token, so the gateway's own rotation of one login keeps its spent daily window,
+while a token the operator drops in from another sign-in starts fresh.
+Re-signing in as the same account at the same path may start fresh (an
+over-start), a second process that takes up another gateway's rotation starts
+fresh at its next reload rather than inheriting spend it cannot prove, and a
+provider whose tokens carry no account claim is still named by this lineage
+rather than by an unverified claim. Tokens are kept as fingerprints only,
+never in errors or logs.
 
 #### Scenario: OAuth bearer comes from a configurable token response field
 
