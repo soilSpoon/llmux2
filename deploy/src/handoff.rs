@@ -1131,11 +1131,10 @@ billing = 'billed'
         // one target means exactly one readiness chat.
         let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
         assert!(spendable.contains("metered-chat"));
-        let targets = billed_probe_targets(
-            "metered-chat",
-            &catalog(json!([{"id": "metered-chat", "root": "metered-chat", "billing": "free"}])),
-            &spendable,
-        );
+        let listed = catalog(json!([
+            {"id": "metered-chat", "root": "metered-chat", "billing": "free"}
+        ]));
+        let targets = billed_probe_targets("metered-chat", &listed, &spendable);
         assert_eq!(targets, ["metered-chat"]);
     }
 
@@ -1145,22 +1144,20 @@ billing = 'billed'
         // targets means the handoff refuses instead of chatting.
         let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
         assert!(!spendable.contains("truly-free"));
-        let targets = billed_probe_targets(
-            "truly-free",
-            &catalog(json!([{"id": "truly-free", "root": "truly-free", "billing": "free"}])),
-            &spendable,
-        );
+        let listed = catalog(json!([
+            {"id": "truly-free", "root": "truly-free", "billing": "free"}
+        ]));
+        let targets = billed_probe_targets("truly-free", &listed, &spendable);
         assert!(targets.is_empty());
     }
 
     #[test]
     fn a_billed_label_stays_proof_without_an_inventory_match() {
         let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
-        let targets = billed_probe_targets(
-            "paid-chat",
-            &catalog(json!([{"id": "paid-chat", "root": "paid-chat", "billing": "billed"}])),
-            &spendable,
-        );
+        let listed = catalog(json!([
+            {"id": "paid-chat", "root": "paid-chat", "billing": "billed"}
+        ]));
+        let targets = billed_probe_targets("paid-chat", &listed, &spendable);
         assert_eq!(targets, ["paid-chat"]);
     }
 
