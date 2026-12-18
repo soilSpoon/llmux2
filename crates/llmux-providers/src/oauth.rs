@@ -262,28 +262,6 @@ impl Inner {
         self.lineage.load().iter().any(|owned| owned == fingerprint)
     }
 
-    /// Whether the sidecar file proves `token` is a rotation of a token this
-    /// source owns. Gateways that share one refresh-token file rotate the
-    /// login in turn: each writes the edge it accepted under the same lock,
-    /// so a peer's token is attributable when walking the recorded edges
-    /// backwards reaches a token this source already owned. Arbitrary
-    /// contents are not proof: a sign-in that dropped a token into the file
-    /// leaves no edge, and a chain that ends outside the lineage proves
-    /// nothing.
-    async fn attributable(&self, token: &str) -> bool {
-        if self.owns(token) {
-            return true;
-        }
-        let Some(path) = self.config.refresh_token_path.clone() else {
-            return false;
-        };
-        let edges = tokio::task::spawn_blocking(move || read_provenance(&path)).await;
-        let Ok(edges) = edges else {
-            return false;
-        };
-        proven_owner(&self.lineage.load(), &token_fingerprint(token), &edges)
-    }
-
     /// Record that this source owns `token`. Only the token the config named
     /// and rotations the endpoint issued to an already-owned token qualify; a
     /// token a reload merely read from the file may be another sign-in's and
@@ -358,15 +336,21 @@ impl Inner {
             .clone()
             .try_acquire_owned()
             .map_err(|_| AuthError::RefreshTimedOut)?;
-        let read = tokio::task::spawn_blocking(move || -> io::Result<String> {
-            let _permit = permit;
-            let mut raw = String::new();
-            fs::File::open(path)?
-                .take(MAX_TOKEN_FILE_BYTES + 1)
-                .read_to_string(&mut raw)?;
-            Ok(raw)
-        });
-        let Ok(Ok(raw)) = tokio::time::timeout_at(deadline, read)
+        // The token and the proof that may explain it are read in one blocking
+        // task under the same permit and deadline: a sidecar on a shared
+        // filesystem must not outlive the refresh that is holding the token
+        // file's lock. A timeout leaves the token unclaimed, so the next
+        // refresh reads and attributes it again.
+        let read =
+            tokio::task::spawn_blocking(move || -> io::Result<(String, Vec<(String, String)>)> {
+                let _permit = permit;
+                let mut raw = String::new();
+                fs::File::open(&path)?
+                    .take(MAX_TOKEN_FILE_BYTES + 1)
+                    .read_to_string(&mut raw)?;
+                Ok((raw, read_provenance(&path)))
+            });
+        let Ok(Ok((raw, edges))) = tokio::time::timeout_at(deadline, read)
             .await
             .map_err(|_| AuthError::RefreshTimedOut)?
         else {
@@ -390,7 +374,13 @@ impl Inner {
             return Ok(false);
         }
         state.last_disk_token = Some(token.to_owned());
-        if self.attributable(token).await {
+        // Gateways that share one refresh-token file rotate the login in turn:
+        // each writes the edge it accepted under the same lock, so a peer's
+        // token is attributable when walking the recorded edges backwards
+        // reaches a token this source already owned. Arbitrary contents are
+        // not proof: a sign-in that dropped a token into the file leaves no
+        // edge, and a chain that ends outside the lineage proves nothing.
+        if proven_owner(&self.lineage.load(), &token_fingerprint(token), &edges) {
             self.note_token(token);
         }
         if state.refresh_token == token {
@@ -434,11 +424,14 @@ impl Inner {
                         // Record which token this rotation replaced before the
                         // new one is visible, so a peer sharing the file can
                         // link it without trusting the file's bare contents.
-                        append_provenance(
+                        // The proof is best effort: the issuer may already
+                        // have invalidated the presented token, so a sidecar
+                        // failure must never cost the rotation itself.
+                        let _proof = append_provenance(
                             &path,
                             &token_fingerprint(&previous),
                             &token_fingerprint(&token),
-                        )?;
+                        );
                         persist_token(&path, &token)
                     })
                     .await,
@@ -574,32 +567,79 @@ fn provenance_path(path: &Path) -> PathBuf {
     PathBuf::from(side)
 }
 
-fn read_provenance(path: &Path) -> Vec<(String, String)> {
-    let Ok(file) = fs::File::open(provenance_path(path)) else {
-        return Vec::new();
-    };
+/// What sits at the lineage path: nothing (safe to create), this gateway's own
+/// bounded edge list, or a file that must not be touched. A credential may
+/// name any file as its secret, so "beside the token" is not proof that the
+/// file is ours.
+enum Provenance {
+    Absent,
+    Ours(Vec<(String, String)>),
+    Foreign,
+}
+
+fn inspect_provenance(path: &Path) -> Provenance {
+    let sidecar = provenance_path(path);
     let mut raw = String::new();
-    if file
-        .take((MAX_PROVENANCE_EDGES * 160 + 1) as u64)
-        .read_to_string(&mut raw)
-        .is_err()
-        || raw.len() > MAX_PROVENANCE_EDGES * 160
-    {
-        return Vec::new();
+    match fs::File::open(&sidecar) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Provenance::Absent,
+        Err(_) => return Provenance::Foreign,
+        Ok(file) => {
+            if file
+                .take((MAX_PROVENANCE_EDGES * 160 + 1) as u64)
+                .read_to_string(&mut raw)
+                .is_err()
+                || raw.len() > MAX_PROVENANCE_EDGES * 160
+            {
+                return Provenance::Foreign;
+            }
+        }
     }
-    raw.lines()
-        .filter_map(|line| {
-            let (previous, next) = line.split_once(' ')?;
-            (previous.starts_with("sha256:") && next.starts_with("sha256:"))
-                .then(|| (previous.to_owned(), next.to_owned()))
-        })
-        .collect()
+    let mut edges = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((previous, next)) = line.split_once(' ') else {
+            return Provenance::Foreign;
+        };
+        if !previous.starts_with("sha256:") || !next.starts_with("sha256:") || next.contains(' ') {
+            return Provenance::Foreign;
+        }
+        edges.push((previous.to_owned(), next.to_owned()));
+    }
+    if edges.is_empty() {
+        // An empty file could be another credential's secret or a half-written
+        // sidecar. Either way it is not proof and must not be replaced.
+        return Provenance::Foreign;
+    }
+    Provenance::Ours(edges)
+}
+
+/// The recorded rotation edges, or none when the file is absent or is not this
+/// gateway's lineage.
+fn read_provenance(path: &Path) -> Vec<(String, String)> {
+    match inspect_provenance(path) {
+        Provenance::Ours(edges) => edges,
+        _ => Vec::new(),
+    }
 }
 
 /// Append one rotation edge and keep the newest bounded window. Callers hold
 /// the token file's advisory lock, so peers never interleave a read.
 fn append_provenance(path: &Path, previous: &str, next: &str) -> std::io::Result<()> {
-    let mut edges = read_provenance(path);
+    if previous == next {
+        // The issuer echoed the token it was given: no rotation happened, and
+        // a self-edge would hide the real predecessor from the walk.
+        return Ok(());
+    }
+    let mut edges = match inspect_provenance(path) {
+        Provenance::Absent => Vec::new(),
+        Provenance::Ours(edges) => edges,
+        // Another credential can name this path as its secret. Leave it intact
+        // and continue without proof rather than replacing a secret.
+        Provenance::Foreign => return Ok(()),
+    };
     edges.push((previous.to_owned(), next.to_owned()));
     if edges.len() > MAX_PROVENANCE_EDGES {
         let excess = edges.len() - MAX_PROVENANCE_EDGES;
