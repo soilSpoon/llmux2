@@ -26,9 +26,12 @@ changes again, the gateway SHALL retry once with the changed token within the
 same refresh timeout. Grant timeouts on an adopted token SHALL NOT disable the
 credential, even across refreshes, until the token succeeds or is definitively
 rejected. A file that has not changed SHALL NOT supersede an in-memory rotation
-that could not be persisted. Using a changed token SHALL NOT claim it: only the
-token the config named and rotations the endpoint issued to an already-owned
-token belong to the source's account lineage.
+that could not be persisted. Using a changed token SHALL NOT claim it: the
+source SHALL record, under the same lock, which token each rotation replaced in
+a sidecar beside the file that holds fingerprints only, and a changed token
+SHALL join the source's account lineage only when those recorded edges walk
+back to a token it already owns. A token with no such chain (a sign-in that
+replaced the file) SHALL NOT join it.
 
 #### Scenario: A shared OAuth token lock remains held at the refresh deadline
 
@@ -1193,15 +1196,20 @@ THEN the account a rebuild compares is that path plus the fingerprints of the
 refresh tokens the source owns: the token its config named (for this
 credential, the token the loader read from the file at start) and every
 rotation the token endpoint issued for a token it already owned. A token the
-file merely holds does not join the lineage, and neither does the rotation of
-such a token: a running build may read and exchange a replacement login's
-token before the reload, and that token still belongs to the sign-in that made
-it. A reload carries a leg's spent allowance only when the lineages share a
-token, so the gateway's own rotation of one login keeps its spent daily window,
-while a token the operator drops in from another sign-in starts fresh.
-Re-signing in as the same account at the same path may start fresh (an
-over-start), a second process that takes up another gateway's rotation starts
-fresh at its next reload rather than inheriting spend it cannot prove, and a
+file merely holds does not join the lineage: a sign-in that replaced the file
+leaves no trace, so a running build that reads and exchanges a replacement
+login's token before the reload still starts fresh after it. Gateways that
+share the file rotate the login in turn, so each rotation also records which
+token it replaced in a `refresh.lineage` sidecar beside the file, written under
+the same advisory lock and holding a bounded window of token fingerprints only
+(never a token), mode 0600. A changed token joins the lineage only when those
+edges walk back to a token this source owns; a chain that ends outside the
+lineage, an absent, unreadable or over-long sidecar, or a build that predates
+it proves nothing and starts fresh. A reload carries a leg's spent allowance
+only when the lineages share a token, so the gateway's own rotation and a
+peer's rotation of the shared login both keep their spent daily window, while a
+token the operator drops in from another sign-in starts fresh. Re-signing in as
+the same account at the same path may start fresh (an over-start), and a
 provider whose tokens carry no account claim is still named by this lineage
 rather than by an unverified claim. Tokens are kept as fingerprints only,
 never in errors or logs.
