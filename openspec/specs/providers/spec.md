@@ -1178,7 +1178,10 @@ invent one.
 The repository SHALL provide a development-only probe harness, separate from the
 gateway runtime, that builds a standard OpenAI Chat Completions request through
 the OpenCode adapter without client impersonation and sends at most one
-upstream request. It SHALL default to a dry run that opens no connection,
+upstream request. An execute request SHALL set
+`stream_options.include_usage = true` so endpoints that emit usage only when
+requested can provide the evidence the probe classifies. It SHALL default to a
+dry run that opens no connection,
 require an explicit execute flag plus a run id and a validated target row,
 enforce a 20-second total timeout and a 10-second stream-idle timeout that may
 only be shortened, capture at most 64 KiB of response data, and record redacted

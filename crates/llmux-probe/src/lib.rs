@@ -178,6 +178,7 @@ pub fn probe_body() -> Value {
             { "role": "user", "content": PROBE_PROMPT }
         ],
         "max_completion_tokens": DESIGN_TOKEN_CAP,
+        "stream_options": { "include_usage": true },
         "temperature": 0
     })
 }

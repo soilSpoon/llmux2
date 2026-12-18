@@ -817,6 +817,7 @@ fn probe_body_contains_the_standard_chat_request() {
     );
     assert_eq!(body["max_completion_tokens"], 16);
     assert_eq!(body["temperature"], 0);
+    assert_eq!(body["stream_options"]["include_usage"], true);
 }
 
 #[test]
