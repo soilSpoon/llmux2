@@ -68,6 +68,16 @@ fn counter(entry: &Value, name: &str) -> u64 {
     entry[name].as_u64().unwrap_or(0)
 }
 
+fn config_parked(entry: &Value) -> bool {
+    entry["disabled"] == true
+        && entry["not_provisioned"] != true
+        && entry["credential"]
+            .as_str()
+            .is_some_and(|credential| !credential.is_empty())
+        && entry["credential_disabled_in_config"] == true
+        && entry["credential_admin_enabled"] == false
+}
+
 fn snapshot(deployments: &[Value]) -> Value {
     let entries: Map<String, Value> = deployments
         .iter()
@@ -99,7 +109,10 @@ pub fn evaluate(
         // so it counts here: it is parked until the next config reload.
         let disabled: Vec<&str> = deployments
             .iter()
-            .filter(|entry| entry["disabled"] == true || entry["not_provisioned"] == true)
+            .filter(|entry| {
+                (entry["disabled"] == true && !config_parked(entry))
+                    || entry["not_provisioned"] == true
+            })
             .filter_map(|entry| entry["id"].as_str())
             .collect();
         if disabled.len() as u32 > max {
@@ -249,6 +262,27 @@ mod tests {
             "cooldown_ms": if cooling { json!(500) } else { Value::Null },
         })
     }
+    fn lifecycle_dep(
+        id: &str,
+        disabled: bool,
+        not_provisioned: bool,
+        disabled_in_config: bool,
+        admin_enabled: bool,
+    ) -> Value {
+        json!({
+            "id": id,
+            "routed": 0,
+            "failed_attempts": 0,
+            "stream_errors": 0,
+            "disabled": disabled,
+            "not_provisioned": not_provisioned,
+            "cooldown_ms": Value::Null,
+            "credential": "credential",
+            "credential_disabled_in_config": disabled_in_config,
+            "credential_admin_enabled": admin_enabled,
+        })
+    }
+
     fn prev(entries: &[(&str, u64, u64, u64)]) -> Map<String, Value> {
         entries
             .iter()
@@ -343,6 +377,93 @@ mod tests {
         fs::write(&path, "failure_ratio = 0.5").unwrap();
         assert_eq!(Thresholds::load(&path).unwrap().failure_ratio, Some(0.5));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_parked_deployments_do_not_count_as_unexpected_disabled() {
+        let thresholds = Thresholds {
+            max_disabled: Some(5),
+            ..Default::default()
+        };
+        let parked: Vec<Value> = (0..7)
+            .map(|index| lifecycle_dep(&format!("parked-{index}"), true, false, true, false))
+            .collect();
+        assert!(evaluate(&parked, None, &thresholds).is_empty());
+    }
+
+    #[test]
+    fn mixed_parks_and_runtime_disables_count_only_unexpected() {
+        let thresholds = Thresholds {
+            max_disabled: Some(5),
+            ..Default::default()
+        };
+        let mut entries: Vec<Value> = (0..6)
+            .map(|index| lifecycle_dep(&format!("runtime-{index}"), true, false, false, false))
+            .collect();
+        entries.push(lifecycle_dep("parked", true, false, true, false));
+        let alerts = evaluate(&entries, None, &thresholds);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].contains("disabled deployments 6 > 5"));
+        assert!(alerts[0].contains("runtime-5"));
+        assert!(!alerts[0].contains("parked"));
+    }
+
+    #[test]
+    fn missing_or_unclear_lifecycle_counts_disabled() {
+        let thresholds = Thresholds {
+            max_disabled: Some(0),
+            ..Default::default()
+        };
+        let mut missing_admin = lifecycle_dep("missing-admin", true, false, true, false);
+        missing_admin
+            .as_object_mut()
+            .unwrap()
+            .remove("credential_admin_enabled");
+        let mut missing_config = lifecycle_dep("missing-config", true, false, true, false);
+        missing_config
+            .as_object_mut()
+            .unwrap()
+            .remove("credential_disabled_in_config");
+        let mut missing_credential = lifecycle_dep("missing-credential", true, false, true, false);
+        missing_credential
+            .as_object_mut()
+            .unwrap()
+            .remove("credential");
+        let mut empty_credential = lifecycle_dep("empty-credential", true, false, true, false);
+        empty_credential["credential"] = json!("");
+        let entries = [
+            dep("legacy", 0, 0, 0, true, false),
+            missing_admin,
+            missing_config,
+            missing_credential,
+            empty_credential,
+            lifecycle_dep("reenabled", true, false, true, true),
+            lifecycle_dep("unprovisioned-park", false, true, true, false),
+        ];
+        for entry in entries {
+            let id = entry["id"].as_str().unwrap().to_string();
+            let alerts = evaluate(&[entry], None, &thresholds);
+            assert!(
+                alerts.iter().any(|alert| alert.contains(&id)),
+                "{id} must keep the existing disabled detection"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_reenabled_config_parked_credential_is_not_durable_park() {
+        let thresholds = Thresholds {
+            max_disabled: Some(0),
+            ..Default::default()
+        };
+        let entries = [
+            lifecycle_dep("recovered-open", false, false, true, true),
+            lifecycle_dep("disabled-after-recovery", true, false, true, true),
+        ];
+        let alerts = evaluate(&entries, None, &thresholds);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].contains("disabled-after-recovery"));
+        assert!(!alerts[0].contains("recovered-open"));
     }
 
     #[test]

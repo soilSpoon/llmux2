@@ -1144,6 +1144,11 @@ impl Executor {
                 })),
             ) => cool_deployment(
                 &attempt.binding.limits,
+                &attempt.binding.observed,
+                attempt
+                    .binding
+                    .adapter
+                    .deployment_quota_parks_supply_unit(attempt.dep),
                 reset_at,
                 self.cfg.cooldown.default,
                 self.cfg.cooldown.max,
@@ -1376,7 +1381,7 @@ fn outcome_of(fallback_on: &[ErrorKind], attempt: &Attempt<'_>) -> Outcome {
             // value; a refusal that persists parks the leg below.
             Outcome::StaleClientVersion
         }
-        Err(GatewayError::Client(UpstreamError::NotProvisioned)) => Outcome::NotProvisioned,
+        Err(GatewayError::Client(UpstreamError::NotProvisioned { .. })) => Outcome::NotProvisioned,
         Err(GatewayError::Client(UpstreamError::ModelNotFound { .. })) => Outcome::ModelNotFound,
         // The deployment refused the request as sent to it. The request
         // is fine, so the leg is left for this request and the next

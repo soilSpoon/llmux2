@@ -113,13 +113,39 @@ impl ObservedWindow {
 /// It is kept apart from [`DeploymentLimits`] because the two are keyed
 /// differently: limits are shared across header-only variants of a route,
 /// while a header such as `OpenAI-Organization` can select another budget.
-/// Lock order is slot, then the limits' admission lock, then windows.
+/// The same identity also carries a deployment-scoped quota park, so every
+/// configured alias of one supply unit stops sending together.
+/// Lock order is the supply-unit park, then the slot, then the limits'
+/// admission lock, then windows.
 #[derive(Clone, Default)]
-pub(super) struct ObservedSlot(Arc<Mutex<Option<ObservedWindow>>>);
+pub(super) struct ObservedSlot {
+    window: Arc<Mutex<Option<ObservedWindow>>>,
+    deployment_quota_until: Arc<Mutex<Option<Instant>>>,
+}
 
 impl ObservedSlot {
     fn lock(&self) -> MutexGuard<'_, Option<ObservedWindow>> {
-        self.0.lock().unwrap_or_else(|err| err.into_inner())
+        self.window.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn deployment_quota_lock(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.deployment_quota_until
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Parks every binding that resolves to this exact upstream supply unit
+    /// after one of them reports deployment-scoped quota exhaustion.
+    pub fn park_deployment_quota(&self, until: Instant) {
+        let mut parked = self.deployment_quota_lock();
+        if (*parked).is_none_or(|current| current < until) {
+            *parked = Some(until);
+        }
+    }
+
+    /// When the supply unit's deployment quota returns, if it is parked now.
+    pub fn deployment_quota_until(&self, now: Instant) -> Option<Instant> {
+        (*self.deployment_quota_lock()).filter(|until| *until > now)
     }
 
     /// A reported request budget with a reset becomes the window admissions
@@ -159,14 +185,20 @@ impl ObservedSlot {
             .map(|window| window.reset_at)
     }
 
-    /// Runs `admit` only while the budget has room and charges one upstream
-    /// send when it succeeds; the slot stays locked across both, so
-    /// concurrent admissions on the route cannot overspend the budget.
+    /// Runs `admit` only while the unit is not parked and the budget has
+    /// room, and charges one upstream send when it succeeds; the park and the
+    /// slot stay locked across admission, so a concurrent quota answer cannot
+    /// slip a duplicate route past the check and the route cannot overspend
+    /// the budget.
     pub fn admit<T>(
         &self,
         admit: impl FnOnce() -> Result<T, AdmissionDenial>,
     ) -> Result<T, AdmissionDenial> {
         let now = Instant::now();
+        let parked = self.deployment_quota_lock();
+        if (*parked).is_some_and(|until| until > now) {
+            return Err(AdmissionDenial::Cooldown);
+        }
         let mut slot = self.lock();
         let live = slot.as_mut().filter(|window| now < window.reset_at);
         if live.as_ref().is_some_and(|window| window.spent(now)) {
@@ -176,6 +208,8 @@ impl ObservedSlot {
         if let Some(window) = live {
             window.admitted_since = window.admitted_since.saturating_add(1);
         }
+        drop(slot);
+        drop(parked);
         Ok(admitted)
     }
 }
@@ -384,6 +418,11 @@ pub(super) struct DeploymentLimits {
     /// subscription's credential.
     gate: Option<Arc<Gate>>,
     windows: Box<[Arc<Window>]>,
+    /// How many leading entries of `windows` are this leg's own: built from
+    /// its `quota`, before any credential, family or subscription window
+    /// another leg draws on too. A rebuild may carry those; a borrowed one
+    /// belongs to a scope several legs share.
+    local: usize,
 }
 
 struct RouteState {
@@ -474,16 +513,25 @@ impl DeploymentLimits {
     /// for a free or a billed leg.
     #[cfg(test)]
     pub fn for_leg(spec: QuotaSpec, free: bool) -> Self {
-        Self::with_windows(Window::for_leg(spec.clone(), free).into(), spec.concurrent)
+        let windows = Window::for_leg(spec.clone(), free);
+        let local = windows.len();
+        Self::with_windows(windows.into(), local, spec.concurrent)
     }
 
-    fn with_windows(windows: Box<[Arc<Window>]>, concurrent: Option<u32>) -> Self {
-        Self::with_route_state(Arc::new(RouteState::new()), windows, concurrent, None)
+    fn with_windows(windows: Box<[Arc<Window>]>, local: usize, concurrent: Option<u32>) -> Self {
+        Self::with_route_state(
+            Arc::new(RouteState::new()),
+            windows,
+            local,
+            concurrent,
+            None,
+        )
     }
 
     fn with_route_state(
         route: Arc<RouteState>,
         windows: Box<[Arc<Window>]>,
+        local: usize,
         concurrent: Option<u32>,
         gate: Option<Arc<Gate>>,
     ) -> Self {
@@ -494,20 +542,72 @@ impl DeploymentLimits {
             concurrent,
             gate,
             windows,
+            local,
         }
+    }
+
+    /// A limit set over windows the caller already built and scoped, such as
+    /// a route's own windows followed by the credential, family and guard
+    /// windows. `local` counts the leading entries built from the leg's
+    /// own quota; only those may carry across a rebuild.
+    pub(crate) fn with_scoped_windows(
+        windows: Vec<Arc<Window>>,
+        local: usize,
+        concurrent: Option<u32>,
+        gate: Option<Arc<Gate>>,
+    ) -> Self {
+        Self::with_windows(windows.into(), local, concurrent).gate(gate)
     }
 
     /// The windows and the concurrency cap of this limit set on the route
     /// state of another: a sibling leg of the same route that spends as
     /// another account keeps the route's cooldowns, strikes and in-flight
     /// count and gets its own windows.
-    pub(super) fn on_route_of(&self, windows: Vec<Arc<Window>>, concurrent: Option<u32>) -> Self {
+    pub(super) fn on_route_of(
+        &self,
+        windows: Vec<Arc<Window>>,
+        local: usize,
+        concurrent: Option<u32>,
+    ) -> Self {
         Self::with_route_state(
             Arc::clone(&self.route),
             windows.into(),
+            local,
             concurrent,
             self.gate.clone(),
         )
+    }
+
+    /// Carries the fixed-window usage of the limit set this one replaces. Each
+    /// window is identified by its shape — unit, span, anchor, ceiling and
+    /// park level — not by the position it holds: an unchanged window keeps
+    /// what it spent, while a changed cap or anchor, and a boundary the clock
+    /// has crossed, start a fresh window. Only the windows built from this
+    /// leg's own quota carry; a borrowed window is one scope for several legs.
+    pub(super) fn adopt_fixed_usage(&self, previous: &DeploymentLimits, now: Instant) {
+        // The windows are built in one fixed order from the quota spec: the
+        // sliding ones, then the fixed ones. A minute cap added or dropped
+        // therefore moves the fixed daily window along that order while the
+        // provider still counts the same day, so each window is paired with
+        // the previous window of its own bucket — same kind, unit, span and
+        // anchor — never with the window that holds its old position, which
+        // would compare a sliding window with a fixed one and refill a spent
+        // daily allowance.
+        let own = self.local.min(self.windows.len());
+        let previously = previous.local.min(previous.windows.len());
+        // Each previous window feeds at most one new window: pairing without
+        // that bookkeeping would let a second window of one bucket draw the
+        // same spend again and count one day's usage twice.
+        let mut paired = vec![false; previously];
+        for window in &self.windows[..own] {
+            let found = (0..previously).find(|&index| {
+                !paired[index] && window.same_fixed_bucket(&previous.windows[index])
+            });
+            if let Some(index) = found {
+                paired[index] = true;
+                window.adopt_fixed_usage(&previous.windows[index], now);
+            }
+        }
     }
 
     /// The limit set a sibling leg of this route shares outright: the same
@@ -524,16 +624,20 @@ impl DeploymentLimits {
 
     /// `shared` windows, such as a credential's quota, also bound this
     /// deployment; an owned subscription's `gate` caps its account-wide
-    /// concurrency.
+    /// concurrency. The executor hands its pre-built windows to
+    /// `with_scoped_windows` instead, so this constructor is for tests.
+    #[cfg(test)]
     pub fn with_gate(spec: QuotaSpec, shared: &[Arc<Window>], gate: Option<Arc<Gate>>) -> Self {
         let concurrent = spec.concurrent;
-        let windows: Box<[_]> = Window::for_quota(spec)
-            .into_iter()
-            .chain(shared.iter().cloned())
-            .collect();
-        let mut limits = Self::with_windows(windows, concurrent);
-        limits.gate = gate;
-        limits
+        let own = Window::for_quota(spec);
+        let local = own.len();
+        let windows: Box<[_]> = own.into_iter().chain(shared.iter().cloned()).collect();
+        Self::with_windows(windows, local, concurrent).gate(gate)
+    }
+
+    fn gate(mut self, gate: Option<Arc<Gate>>) -> Self {
+        self.gate = gate;
+        self
     }
 
     /// Cools down after a 429. Without a provider hint, each consecutive limit doubles the wait;
@@ -575,14 +679,20 @@ impl DeploymentLimits {
     /// Cools down after a quota refusal that belongs only to this deployment.
     /// It uses the same authoritative-reset policy as credential quota, but the
     /// cooldown scope remains deployment-local.
+    ///
+    /// Returns the route-local cooldown (which keeps the existing maximum,
+    /// like every other limit) and the deadline this refusal alone
+    /// establishes. A supply-unit park must use the second: a longer cooldown
+    /// borrowed from another static-header variant on the route would
+    /// otherwise extend every alias of the refusing unit.
     pub fn deployment_quota_limited(
         &self,
         hint: Option<Duration>,
         default: Duration,
         max: Duration,
         quota_max: Duration,
-    ) -> Instant {
-        self.cool_down_after_limit(hint, default, max, quota_max, false, false)
+    ) -> (Instant, Instant) {
+        self.cool_down_after_limit_split(hint, default, max, quota_max, false, false)
     }
 
     fn cool_down_after_limit(
@@ -594,6 +704,19 @@ impl DeploymentLimits {
         credential: bool,
         quota: bool,
     ) -> Instant {
+        self.cool_down_after_limit_split(hint, default, max, hint_max, credential, quota)
+            .0
+    }
+
+    fn cool_down_after_limit_split(
+        &self,
+        hint: Option<Duration>,
+        default: Duration,
+        max: Duration,
+        hint_max: Duration,
+        credential: bool,
+        quota: bool,
+    ) -> (Instant, Instant) {
         let mut strikes = self
             .route
             .admission
@@ -620,14 +743,15 @@ impl DeploymentLimits {
                 .saturating_mul(1u32.checked_shl(strikes - 1).unwrap_or(u32::MAX))
                 .min(max),
         };
-        let until = self.register_cooldown(now + wait, credential);
+        let deadline = now + wait;
+        let until = self.register_cooldown(deadline, credential);
         if !quota {
             let reset = self.cooldown_until(now).unwrap_or(now);
             self.route
                 .strike_expires_ns
                 .store(self.offset_ns(reset + max), Ordering::Relaxed);
         }
-        until
+        (until, deadline)
     }
 
     fn strikes_fresh(&self, now: Instant) -> bool {
@@ -886,7 +1010,7 @@ impl DeploymentLimits {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unit {
     Requests,
     Tokens,
@@ -1067,6 +1191,15 @@ impl WindowGuard<'_> {
         }
     }
 
+    /// Takes the larger of what this window already spent and what its
+    /// predecessor spent: a rebuild has charged nothing yet, and a second leg
+    /// on one window must never erase the first carry.
+    fn carry_total(&mut self, carried: u64) {
+        if let Self::Fixed(used) = self {
+            used.total = used.total.max(carried);
+        }
+    }
+
     /// Replaces one admission's estimate with its reported cost. A sliding
     /// charge is edited in place, so it keeps its admission time and never
     /// takes from a newer request; one that already aged out only adds what
@@ -1147,7 +1280,9 @@ impl Window {
 
     /// Deployment-level quota windows. A request larger than the limit is
     /// admitted on an empty window so an undersized quota cannot deadlock an
-    /// idle deployment.
+    /// idle deployment. Only the test constructors above build them; an
+    /// executor builds a leg's windows with `for_leg`.
+    #[cfg(test)]
     pub fn for_quota(spec: QuotaSpec) -> Vec<Arc<Self>> {
         Self::windows(spec, false)
     }
@@ -1313,6 +1448,68 @@ impl Window {
                 WindowGuard::Fixed(used)
             }
         }
+    }
+
+    /// Whether this window and `other` count one anchored bucket: both are
+    /// fixed windows over the same unit, at the same span and phase. Two
+    /// windows of one bucket can still state different ceilings or park
+    /// levels, so the bucket only says which counter a window replaced; the
+    /// shape decides whether the spend may carry.
+    fn same_fixed_bucket(&self, other: &Self) -> bool {
+        let (
+            WindowKind::Fixed { anchor, .. },
+            WindowKind::Fixed {
+                anchor: other_anchor,
+                ..
+            },
+        ) = (&self.kind, &other.kind)
+        else {
+            return false;
+        };
+        self.unit == other.unit && self.span == other.span && *anchor == *other_anchor
+    }
+
+    /// Whether this window and `other` describe one and the same counter:
+    /// the same unit, span, anchor, ceiling and admission rule. A cap or a
+    /// phase that changed is a different window, and its old spend says
+    /// nothing about the new allowance.
+    fn same_fixed_shape(&self, other: &Self) -> bool {
+        self.max == other.max
+            && self.park_at == other.park_at
+            && self.span == other.span
+            && self.unit == other.unit
+            && self.hard == other.hard
+            && self.free_token == other.free_token
+    }
+
+    /// Carries the spent total of the fixed window this one replaces. Only an
+    /// unchanged window in the same span index carries: a crossed boundary, a
+    /// changed cap or anchor, and a sliding window all start fresh.
+    fn adopt_fixed_usage(&self, previous: &Self, now: Instant) {
+        if std::ptr::eq(self, previous) || !self.same_fixed_shape(previous) {
+            return;
+        }
+        let (
+            WindowKind::Fixed { anchor, .. },
+            WindowKind::Fixed {
+                anchor: previous_anchor,
+                ..
+            },
+        ) = (&self.kind, &previous.kind)
+        else {
+            return;
+        };
+        if *anchor != *previous_anchor {
+            return;
+        }
+        // Read the previous window first: its own clock pair places `now` in
+        // its span, and a crossed boundary there is a different window.
+        let previous_guard = previous.lock(now);
+        let mut guard = self.lock(now);
+        if previous_guard.index() != guard.index() {
+            return;
+        }
+        guard.carry_total(previous_guard.total());
     }
 
     /// When enough usage expires for the window to admit `target` more units.
@@ -1484,6 +1681,35 @@ mod tests {
         );
         assert_eq!(limits.cooldown_until(now), Some(now + cap));
         assert_eq!(limits.cooldown_until(now + cap), None);
+    }
+
+    /// The supply-unit park is the refusal's own reset, not the route's
+    /// existing maximum: a longer cooldown borrowed from another static-header
+    /// variant must not extend every alias of the refusing unit.
+    #[tokio::test(start_paused = true)]
+    async fn a_deployment_quota_park_uses_only_its_own_reset() {
+        let limits = DeploymentLimits::new(QuotaSpec::default());
+        let now = Instant::now();
+        assert_eq!(
+            limits.cool_down(Duration::from_secs(60)),
+            now + Duration::from_secs(60)
+        );
+        let (route_until, refusal_until) = limits.deployment_quota_limited(
+            Some(Duration::from_secs(5)),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            HOUR,
+        );
+        assert_eq!(
+            route_until,
+            now + Duration::from_secs(60),
+            "the route keeps its existing maximum"
+        );
+        assert_eq!(
+            refusal_until,
+            now + Duration::from_secs(5),
+            "the supply park gets only this refusal's reset"
+        );
     }
 
     fn header(remaining: u32, reset_secs: u64) -> LimitObservation {
@@ -1754,7 +1980,7 @@ mod tests {
     #[test]
     fn a_quota_refusal_does_not_escalate_a_sibling_account_s_backoff() {
         let route = DeploymentLimits::new(QuotaSpec::default());
-        let sibling = route.on_route_of(Window::for_quota(QuotaSpec::default()), None);
+        let sibling = route.on_route_of(Window::for_quota(QuotaSpec::default()), 0, None);
         let (default, max, quota_max) = (
             Duration::from_secs(1),
             Duration::from_secs(5),
@@ -2518,6 +2744,260 @@ mod tests {
             "the whole budget returns at once — none of it waits for the first charge to age out"
         );
         assert!(limits.admit(0).is_none());
+    }
+
+    /// A rebuild inside the same anchored window must keep the budget the
+    /// window already spent: a catalog re-poll or a reload hands the leg a new
+    /// limit set, not a fresh allowance the provider still counts as spent.
+    #[tokio::test(start_paused = true)]
+    async fn a_rebuilt_fixed_window_keeps_the_budget_of_the_window_it_replaces() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let rebuilt = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            rebuilt.admit(0).is_none(),
+            "an identical window must not refill on a rebuild"
+        );
+    }
+
+    /// A cap, anchor or span that changed is a different window: the old
+    /// spend says nothing about the new allowance, so it starts empty. The
+    /// unchanged rebuild in the middle is the control: without it, "starts
+    /// fresh" would be satisfied by an adoption that carries nothing at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_whose_cap_or_phase_changed_starts_fresh() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let unchanged = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        unchanged.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            unchanged.admit(0).is_none(),
+            "control: the identical rebuild did carry, so the cases below test the shape check"
+        );
+
+        // Same phase, a wider cap: the whole new allowance is available.
+        let raised = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 3, anchor)));
+        raised.adopt_fixed_usage(&previous, Instant::now());
+        for slot in 0..3 {
+            assert!(
+                raised.admit(0).is_some(),
+                "a changed cap starts a fresh window (slot {slot})"
+            );
+        }
+        assert!(raised.admit(0).is_none());
+
+        // A moved phase: the previous index does not identify this window.
+        let moved = Arc::new(DeploymentLimits::new(fixed_requests_at(
+            86_400,
+            2,
+            anchor + Duration::from_secs(1_000),
+        )));
+        moved.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            moved.admit(0).is_some(),
+            "a changed anchor starts a fresh window"
+        );
+    }
+
+    /// A rebuild after the anchored boundary must not carry the previous day's
+    /// total into the new window: the boundary returns the whole allowance.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_carried_past_the_boundary_starts_fresh() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(3_600, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the window budget is spent");
+
+        // Control: inside the same span the same rebuild must carry, or the
+        // boundary case below would pass on an adoption that carries nothing.
+        let inside = Arc::new(DeploymentLimits::new(fixed_requests_at(3_600, 2, anchor)));
+        inside.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            inside.admit(0).is_none(),
+            "control: the same-span rebuild carried the spent budget"
+        );
+
+        tokio::time::advance(Duration::from_secs(3_601)).await;
+        let rebuilt = Arc::new(DeploymentLimits::new(fixed_requests_at(3_600, 2, anchor)));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            rebuilt.admit(0).is_some(),
+            "a crossed boundary starts a fresh window"
+        );
+    }
+
+    /// A borrowed window — a credential's, a shared group's, a subscription
+    /// guard's — is one scope for several legs, so it keeps today's
+    /// fresh-on-reload behaviour: only the windows built from the leg's own
+    /// quota carry.
+    #[tokio::test(start_paused = true)]
+    async fn adoption_leaves_a_borrowed_window_fresh() {
+        let anchor = SystemTime::now();
+        // The leg's own allowance binds first: its spend must carry.
+        let key = Window::for_credential(fixed_requests_at(3_600, 5, anchor));
+        let previous = Arc::new(DeploymentLimits::with_shared(
+            fixed_requests_at(3_600, 1, anchor),
+            &key,
+        ));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the leg's own window is spent");
+
+        let rebuilt_key = Window::for_credential(fixed_requests_at(3_600, 5, anchor));
+        let rebuilt = Arc::new(DeploymentLimits::with_shared(
+            fixed_requests_at(3_600, 1, anchor),
+            &rebuilt_key,
+        ));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert!(
+            rebuilt.admit(0).is_none(),
+            "the leg's own window carried, so the borrowed case below is a scope test"
+        );
+
+        // The borrowed allowance binds instead: it belongs to the credential,
+        // which other legs draw on, so a rebuild must hand it back fresh.
+        let borrowed_key = Window::for_credential(fixed_requests_at(3_600, 1, anchor));
+        let shared_previous = Arc::new(DeploymentLimits::with_shared(
+            fixed_requests_at(3_600, 5, anchor),
+            &borrowed_key,
+        ));
+        assert!(shared_previous.admit(0).is_some());
+        assert!(
+            shared_previous.admit(0).is_none(),
+            "the borrowed credential window is spent"
+        );
+
+        let fresh_key = Window::for_credential(fixed_requests_at(3_600, 1, anchor));
+        let shared_rebuilt = Arc::new(DeploymentLimits::with_shared(
+            fixed_requests_at(3_600, 5, anchor),
+            &fresh_key,
+        ));
+        shared_rebuilt.adopt_fixed_usage(&shared_previous, Instant::now());
+        assert!(
+            shared_rebuilt.admit(0).is_some(),
+            "a borrowed window must not carry across a rebuild"
+        );
+        assert!(
+            shared_rebuilt.admit(0).is_none(),
+            "and it is fresh, not unlimited: its one unit is now spent"
+        );
+    }
+
+    /// A minute cap arrives as a sliding rate limit, and the window builder
+    /// places the sliding windows before the fixed ones: the daily window
+    /// moves from the first position to the second. Pairing windows by their
+    /// position would compare a sliding window with a fixed one and lose the
+    /// daily spend inside the same UTC day, so the pair is the one whose own
+    /// shape and anchor match.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_keeps_its_spend_when_a_sliding_window_is_added() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let mut spec = fixed_requests_at(86_400, 2, anchor);
+        spec.rpm = Some(10);
+        let rebuilt = Arc::new(DeploymentLimits::new(spec));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert_eq!(
+            rebuilt.admit_with_reason(0, false).err(),
+            Some(AdmissionDenial::FixedRequests),
+            "the rate limit added in front of it must not refill the spent daily window"
+        );
+    }
+
+    /// The reverse edit must not refill either: dropping the minute cap removes
+    /// the sliding window again, so the daily window moves back one place. Its
+    /// spend is the same day's spend, whichever position it takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_keeps_its_spend_when_a_sliding_window_is_removed() {
+        let anchor = SystemTime::now();
+        let mut spec = fixed_requests_at(86_400, 2, anchor);
+        spec.rpm = Some(10);
+        let previous = Arc::new(DeploymentLimits::new(spec));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let rebuilt = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        assert_eq!(
+            rebuilt.admit_with_reason(0, false).err(),
+            Some(AdmissionDenial::FixedRequests),
+            "dropping the rate limit must not refill the spent daily window"
+        );
+    }
+
+    /// The shape rule still decides after a sliding window moved the daily
+    /// window: a cap that changed between the two limit sets is a different
+    /// allowance, so it starts fresh even though its unit, span and anchor
+    /// still match the previous window.
+    #[tokio::test(start_paused = true)]
+    async fn a_fixed_window_whose_cap_changed_starts_fresh_beside_an_added_sliding_window() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let mut spec = fixed_requests_at(86_400, 3, anchor);
+        spec.rpm = Some(10);
+        let rebuilt = Arc::new(DeploymentLimits::new(spec));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        for slot in 0..3 {
+            assert!(
+                rebuilt.admit(0).is_some(),
+                "a raised daily cap starts fresh, not one unit short (slot {slot})"
+            );
+        }
+        assert!(rebuilt.admit(0).is_none());
+    }
+
+    /// Each previous window feeds at most one new window: pairing on shape
+    /// alone would let a second window of the same shape draw the same spend
+    /// again, counting one day's usage twice.
+    #[tokio::test(start_paused = true)]
+    async fn adoption_carries_each_previous_window_once() {
+        let anchor = SystemTime::now();
+        let previous = Arc::new(DeploymentLimits::new(fixed_requests_at(86_400, 2, anchor)));
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_some());
+        assert!(previous.admit(0).is_none(), "the daily budget is spent");
+
+        let doubled = llmux_types::FixedWindowSpec {
+            unit: llmux_types::FixedUnit::Requests,
+            max: 2,
+            span_secs: 86_400,
+            anchor,
+            price: None,
+        };
+        let rebuilt = Arc::new(DeploymentLimits::new(QuotaSpec {
+            fixed: vec![doubled, doubled],
+            ..QuotaSpec::default()
+        }));
+        rebuilt.adopt_fixed_usage(&previous, Instant::now());
+        let now = Instant::now();
+        let used: Vec<u64> = rebuilt
+            .window_snapshots(now)
+            .iter()
+            .map(|window| window.used)
+            .collect();
+        assert_eq!(
+            used,
+            vec![2, 0],
+            "one spent window must feed one new window, never two"
+        );
     }
 
     /// Availability is an estimate at the caller's scan instant, not a hidden

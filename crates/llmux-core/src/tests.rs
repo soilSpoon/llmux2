@@ -107,6 +107,10 @@ impl ProviderAdapter for Adapter {
             .unwrap_or_else(|| dep.upstream_model.clone())
     }
 
+    fn deployment_quota_parks_supply_unit(&self, dep: &Deployment) -> bool {
+        llmux_types::pins_upstream_model(dep)
+    }
+
     async fn build_request(
         &self,
         req: &GatewayRequest,
@@ -1672,7 +1676,12 @@ async fn provider_side_4xx_moves_the_same_request_to_the_next_leg() {
         ),
         ("426 client version", UpstreamError::ClientVersion),
         ("401 auth", UpstreamError::Auth { refreshable: false }),
-        ("403 not provisioned", UpstreamError::NotProvisioned),
+        (
+            "403 not provisioned",
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            },
+        ),
     ];
     for (name, error) in cases {
         // dep0 and dep1 share a credential; dep2 is on another. An account
@@ -2011,7 +2020,12 @@ async fn free_only_request_refused_by_a_provider_moves_to_the_next_free_leg_and_
         ),
         ("426 client version", UpstreamError::ClientVersion),
         ("401 auth", UpstreamError::Auth { refreshable: false }),
-        ("403 not provisioned", UpstreamError::NotProvisioned),
+        (
+            "403 not provisioned",
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            },
+        ),
         (
             "429 free quota spent (Arrearage 400 classifies the same)",
             UpstreamError::QuotaExhausted {
@@ -2345,7 +2359,9 @@ async fn context_preflight_ignores_parked_deployments() {
     // split_routes gives dep1 its own upstream model so dep0's missing
     // allowance parks only dep0's leg.
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [Some(4000), Some(100), Some(100)],
         &[("model", &[0, 1])],
@@ -4476,6 +4492,177 @@ async fn committed_stream_deployment_quota_cools_only_that_deployment_without_re
     assert_eq!(adapter.wire_calls.load(Ordering::Relaxed), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn deployment_supply_quota_parks_every_alias_of_one_unit() {
+    let (mut executor, adapter, _, _server) =
+        fixture_supply_aliases(["upstream", "upstream", "other"]).await;
+    // The reset window is opened only after the fixture is ready, and the
+    // clock is paused, so only the explicit advance below can consume it:
+    // processing time cannot expire the park before the assertions run.
+    let reset = SystemTime::now() + Duration::from_millis(250);
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(reset),
+            body: Bytes::new(),
+        });
+
+    let first = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.deployment.as_ref(), "dep2");
+    let served = supply_calls(&adapter);
+    assert_eq!(
+        served,
+        ["dep0", "dep2"],
+        "the second alias of the refusing unit is skipped, not retried"
+    );
+
+    executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    let during = supply_calls(&adapter);
+    assert_eq!(
+        during,
+        ["dep0", "dep2", "dep2"],
+        "neither alias of the parked unit is retried while the supply park is active"
+    );
+
+    // The admin snapshot must report the alias as parked: it is skipped solely
+    // by the shared supply-unit deadline, not by a cooldown of its own row.
+    for binding in &mut executor.bindings {
+        binding.stats = Some(Default::default());
+    }
+    let stats = serde_json::to_value(executor.deployment_stats()).unwrap();
+    let cooldown = |id: &str| {
+        stats
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|dep| dep["id"] == id)
+            .unwrap()["cooldown_ms"]
+            .clone()
+    };
+    assert!(
+        cooldown("dep0").is_number(),
+        "the refusing row reports its park"
+    );
+    assert!(
+        cooldown("dep1").is_number(),
+        "the shared alias reports the same supply park"
+    );
+    assert!(cooldown("dep2").is_null(), "a sibling unit stays available");
+
+    tokio::time::advance(Duration::from_millis(350)).await;
+    let recovered = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.deployment.as_ref(),
+        "dep0",
+        "the unit becomes eligible again after its park expires"
+    );
+}
+
+#[tokio::test]
+async fn deployment_supply_park_is_only_for_deployment_quota_refusals() {
+    let (executor, adapter, _, _server) =
+        fixture_supply_aliases(["upstream", "upstream", "other"]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::RateLimited { retry_after: None });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        supply_calls(&adapter),
+        ["dep0", "dep1"],
+        "a rate limit cools only the deployed leg; the alias keeps serving"
+    );
+}
+
+#[tokio::test]
+async fn deployment_supply_park_keeps_catch_all_rows_route_local() {
+    let (executor, adapter, _, _server) = fixture_supply_aliases(["*", "*", "other"]).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::DeploymentQuotaExhausted {
+            reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
+            body: Bytes::new(),
+        });
+
+    let routed = executor
+        .execute(GatewayRequest {
+            model: "a".into(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    assert_eq!(
+        supply_calls(&adapter),
+        ["dep0", "dep1"],
+        "a `*` row names no unit of its own, so its refusal leaves the alias eligible"
+    );
+}
+
+/// dep0 and dep1 resolve to one supply unit (provider, credential, static
+/// headers, base URL and upstream model) but bind different local quotas;
+/// dep2 is a separate unit that keeps serving.
+async fn fixture_supply_aliases(upstreams: [&str; 3]) -> Fixture {
+    fixture_shared_group(
+        &[("a", &[0, 1, 2])],
+        &[],
+        [None; 3],
+        ["first", "first", "second"],
+        upstreams,
+        [
+            Default::default(),
+            llmux_types::QuotaSpec {
+                rpm: Some(5),
+                ..Default::default()
+            },
+            Default::default(),
+        ],
+        None,
+    )
+    .await
+}
+
+fn supply_calls(adapter: &Adapter) -> Vec<String> {
+    adapter
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(dep, _)| dep.to_string())
+        .collect()
+}
+
 #[tokio::test]
 async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
     // The plan-missing error can arrive after the response commits: it must
@@ -4498,7 +4685,9 @@ async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
         .stream_errors
         .lock()
         .unwrap()
-        .push_back(UpstreamError::NotProvisioned);
+        .push_back(UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        });
     let routed = executor
         .execute(GatewayRequest {
             model: "a".into(),
@@ -4514,7 +4703,12 @@ async fn committed_stream_not_provisioned_parks_the_leg_without_replay() {
     let events: Vec<_> = events.collect().await;
     assert!(matches!(
         events.as_slice(),
-        [Ok(_), Err(UpstreamError::NotProvisioned)]
+        [
+            Ok(_),
+            Err(UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN
+            })
+        ]
     ));
     assert_eq!(adapter.calls.lock().unwrap().len(), 1, "no stream replay");
     assert!(executor.bindings[0].limits.not_provisioned());
@@ -5240,7 +5434,9 @@ async fn a_not_provisioned_deployment_is_skipped_until_reload() {
     // split_routes gives dep1 its own upstream model: a missing allowance on
     // dep0 parks only dep0, even though both draw on credential "first".
     let (mut executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [None; 3],
         &[("model", &[0, 1, 2])],
@@ -5288,7 +5484,9 @@ async fn a_not_provisioned_deployment_is_skipped_until_reload() {
 #[tokio::test]
 async fn an_all_not_provisioned_model_exhausts_immediately() {
     let (executor, adapter, _, _server) = fixture_full(
-        vec![UpstreamError::NotProvisioned],
+        vec![UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        }],
         false,
         [None; 3],
         &[("model", &[0])],
@@ -5302,7 +5500,9 @@ async fn an_all_not_provisioned_model_exhausts_immediately() {
     .await;
     assert!(matches!(
         executor.execute(request()).await,
-        Err(GatewayError::Client(UpstreamError::NotProvisioned))
+        Err(GatewayError::Client(UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN
+        }))
     ));
     // Later requests short-circuit: no attempt, no retry hint.
     assert!(matches!(
@@ -12289,4 +12489,120 @@ async fn a_committed_stream_auth_error_uses_the_live_leg_expiry() {
         !executor.bindings[0].disabled.load(Ordering::Relaxed),
         "the shared credential stays enabled"
     );
+}
+
+/// A test source that sends a new bearer on every call while naming one
+/// account, as an OAuth source does across a reload. Two builds of one
+/// account share the counter, so the second build sends its own bearer.
+struct RotatingAccount {
+    identity: AccountIdentity,
+    issued: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl CredentialSource for RotatingAccount {
+    fn current(&self) -> Result<AuthMaterial, AuthError> {
+        Ok(AuthMaterial::Bearer(
+            format!("access-{}", self.issued.fetch_add(1, Ordering::Relaxed)).into(),
+        ))
+    }
+
+    async fn refresh(&self) -> Result<(), AuthError> {
+        Ok(())
+    }
+
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        Some(self.identity.clone())
+    }
+}
+
+/// A test source that names no account of its own: the trait default compares
+/// the material it sends.
+struct SentBearer(AuthMaterial);
+
+#[async_trait]
+impl CredentialSource for SentBearer {
+    fn current(&self) -> Result<AuthMaterial, AuthError> {
+        Ok(self.0.clone())
+    }
+
+    async fn refresh(&self) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
+    let provider = ProviderKind("openai_compat".into());
+    let plain: http::Uri = "http://127.0.0.1:9/v1".parse().unwrap();
+    let slashed: http::Uri = "http://127.0.0.1:9/v1/".parse().unwrap();
+    let other_endpoint: http::Uri = "http://127.0.0.1:9/v2".parse().unwrap();
+    let account = |label: &str, issued: &Arc<AtomicUsize>| RotatingAccount {
+        identity: AccountIdentity::from_coordinates([label.to_owned()]),
+        issued: Arc::clone(issued),
+    };
+    let counter = Arc::new(AtomicUsize::new(0));
+    let first = account("account-a", &counter);
+    let second = account("account-a", &counter);
+    let other = account("account-b", &counter);
+    let subject = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &plain,
+        identity: first.account_identity(),
+    };
+
+    // Two builds of one account: a new bearer and the endpoint respelled with
+    // the trailing slash the adapters trim, so the spend carries.
+    assert!(
+        first.current().unwrap() != second.current().unwrap(),
+        "each build sends its own bearer"
+    );
+    let rebuilt = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &slashed,
+        identity: second.account_identity(),
+    };
+    assert!(subject.same_as(&rebuilt));
+
+    // Any other fact about the account starts fresh.
+    let replaced = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &plain,
+        identity: other.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&replaced),
+        "a different account behind the same credential name starts fresh"
+    );
+    let renamed = UpstreamAccount {
+        credential: "orca-key-b",
+        provider: &provider,
+        base_url: &plain,
+        identity: second.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&renamed),
+        "a different credential name starts fresh"
+    );
+    let moved = UpstreamAccount {
+        credential: "orca-key",
+        provider: &provider,
+        base_url: &other_endpoint,
+        identity: second.account_identity(),
+    };
+    assert!(
+        !subject.same_as(&moved),
+        "a different endpoint starts fresh"
+    );
+}
+
+#[test]
+fn a_source_without_an_account_identity_is_compared_by_the_material_it_sends() {
+    let key = |token: &str| SentBearer(AuthMaterial::Bearer(token.into())).account_identity();
+    assert!(key("key-a").is_some());
+    assert!(key("key-a") == key("key-a"));
+    assert!(key("key-a") != key("key-b"));
 }

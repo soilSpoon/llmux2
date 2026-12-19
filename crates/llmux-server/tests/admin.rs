@@ -154,6 +154,9 @@ async fn status_deployments_models_and_credentials() {
     assert_eq!(dep["model"], "shared");
     assert_eq!(dep["provider"], "openai_compat");
     assert_eq!(dep["disabled"], false);
+    assert_eq!(dep["credential"], "key");
+    assert_eq!(dep["credential_disabled_in_config"], false);
+    assert_eq!(dep["credential_admin_enabled"], false);
     assert_eq!(dep["expired"], false);
     assert!(dep["expires_at_unix"].is_null());
 
@@ -363,6 +366,21 @@ async fn config_disabled_credential() {
     assert_eq!(cred["disabled"], true);
     assert_eq!(cred["disabled_in_config"], true);
 
+    let (status, body) = call(
+        &client,
+        "GET",
+        &format!("{}/admin/deployments", gateway.url()),
+        Some("admin-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dep = &body["deployments"][0];
+    assert_eq!(dep["disabled"], true);
+    assert_eq!(dep["credential"], "key");
+    assert_eq!(dep["credential_disabled_in_config"], true);
+    assert_eq!(dep["credential_admin_enabled"], false);
+
     let request = Request::post(format!("{}/v1/chat/completions", gateway.url()))
         .header(header::AUTHORIZATION, "Bearer client-key")
         .header(header::CONTENT_TYPE, "application/json")
@@ -398,6 +416,20 @@ async fn config_disabled_credential() {
     let cred = &body["credentials"][0];
     assert_eq!(cred["disabled"], false);
     assert_eq!(cred["disabled_in_config"], true);
+
+    let (status, body) = call(
+        &client,
+        "GET",
+        &format!("{}/admin/deployments", gateway.url()),
+        Some("admin-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dep = &body["deployments"][0];
+    assert_eq!(dep["disabled"], false);
+    assert_eq!(dep["credential_disabled_in_config"], true);
+    assert_eq!(dep["credential_admin_enabled"], true);
 }
 
 #[tokio::test]
@@ -617,5 +649,89 @@ async fn reloading_a_new_client_version_state_dir_warns_or_switches_the_tracker(
             .iter()
             .any(|warning| warning.contains("client_version_state_dir")),
         "the stale tracker path must be switched or warned about: {warnings:?}"
+    );
+}
+
+/// A written leg with one fixed daily request window. Its anchor is long
+/// past, so the current window index is whatever today is.
+fn fixed_window_config(upstream: &str) -> String {
+    format!(
+        r#"
+[server]
+client_keys = ["env:LLMUX_ADMIN_TEST_CLIENT"]
+dashboard_key = "env:LLMUX_ADMIN_TEST_ADMIN"
+[[credentials]]
+id = "key"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:LLMUX_ADMIN_TEST_PROVIDER"
+[[models]]
+name = "limited"
+[[models.deployments]]
+id = "limited"
+credential = "key"
+base_url = "{upstream}/v1"
+upstream_model = "test"
+quota = {{ fixed = [ {{ unit = "requests", max = 2, span_secs = 86400, anchor = "2020-01-01T00:00:00Z" }} ] }}
+"#
+    )
+}
+
+async fn chat(client: &HttpClient, gateway: &TestServer, model: &str) -> StatusCode {
+    call(
+        client,
+        "POST",
+        &format!("{}/v1/chat/completions", gateway.url()),
+        Some("client-key"),
+        Some(json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})),
+    )
+    .await
+    .0
+}
+
+/// A written leg's fixed window is rebuilt empty on reload — the behaviour
+/// every leg has today — because the carry-over is scoped to catalog-discovered
+/// legs. The reload must not adopt a written window even though a real config
+/// carries fixed windows of exactly this shape.
+#[tokio::test]
+async fn reload_starts_a_written_legs_fixed_window_fresh() {
+    env();
+    let upstream = upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    std::fs::write(&path, fixed_window_config(&upstream.url())).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    assert_eq!(chat(&client, &gateway, "limited").await, StatusCode::OK);
+    assert_eq!(chat(&client, &gateway, "limited").await, StatusCode::OK);
+    assert_eq!(
+        chat(&client, &gateway, "limited").await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the written daily allowance of two must be spent"
+    );
+
+    let (status, _) = call(
+        &client,
+        "POST",
+        &format!("{}/admin/reload", gateway.url()),
+        Some("admin-key"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The rebuilt window is the written config's, so the whole two-request
+    // allowance returns: two pass, the third is refused again.
+    assert_eq!(chat(&client, &gateway, "limited").await, StatusCode::OK);
+    assert_eq!(chat(&client, &gateway, "limited").await, StatusCode::OK);
+    assert_eq!(
+        chat(&client, &gateway, "limited").await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a written leg keeps today's fresh-on-reload window"
     );
 }

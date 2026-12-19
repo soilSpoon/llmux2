@@ -297,6 +297,100 @@ fn a_malformed_cache_registers_nothing_and_never_breaks_the_load() {
     assert!(!config.model_names.contains_key("kilo-synthetic-chat"));
 }
 
+#[test]
+fn cached_caps_land_on_the_generated_leg_quota() {
+    let dir = write_dir();
+    let path = write_config(
+        &dir,
+        &kilo_catalog_block("https://ai-gateway.kilo.ai/api/v1/models"),
+    );
+    write_cache(
+        &dir,
+        cache_with_catalog(
+            "kilo",
+            serde_json::json!([
+                {"upstream_id": "big-pickle", "max_context": 200000, "expires_at": null,
+                 "minute_limit": 10, "daily_limit": 500}
+            ]),
+        ),
+    );
+    let config = RuntimeConfig::load(&path).unwrap();
+    let index = *config.model_names.get("kilo-big-pickle").unwrap();
+    let deployment = &config.deployments[config.models[index].deployments[0].0 as usize];
+    assert_eq!(
+        deployment.quota.rpm,
+        Some(10),
+        "the catalog's minute cap must become the leg's sliding rpm window"
+    );
+    assert_eq!(
+        deployment.quota.fixed.len(),
+        1,
+        "the daily cap is one fixed window, not a second mechanism"
+    );
+    let window = deployment.quota.fixed[0];
+    assert_eq!(window.unit, llmux_types::FixedUnit::Requests);
+    assert_eq!(window.max, 500);
+    assert_eq!(window.span_secs, 86_400);
+    assert_eq!(
+        window.anchor,
+        std::time::SystemTime::UNIX_EPOCH,
+        "an epoch anchor puts every boundary on UTC midnight"
+    );
+    assert_eq!(window.price, None);
+    assert_eq!(
+        deployment.quota.park_at_percent, 100,
+        "a discovered cap keeps the default parking level"
+    );
+}
+
+#[test]
+fn an_uncapped_cache_entry_keeps_the_default_quota() {
+    let dir = write_dir();
+    let path = write_config(
+        &dir,
+        &kilo_catalog_block("https://ai-gateway.kilo.ai/api/v1/models"),
+    );
+    // The cache a 2026-12-17 catalog writes: no cap fields at all.
+    write_cache(
+        &dir,
+        cache_with_catalog(
+            "kilo",
+            serde_json::json!([
+                {"upstream_id": "big-pickle", "max_context": 200000, "expires_at": null}
+            ]),
+        ),
+    );
+    let config = RuntimeConfig::load(&path).unwrap();
+    let index = *config.model_names.get("kilo-big-pickle").unwrap();
+    let deployment = &config.deployments[config.models[index].deployments[0].0 as usize];
+    assert_eq!(deployment.quota, llmux_types::QuotaSpec::default());
+}
+
+#[test]
+fn a_zero_cap_in_the_cache_never_becomes_a_zero_budget() {
+    let dir = write_dir();
+    let path = write_config(
+        &dir,
+        &kilo_catalog_block("https://ai-gateway.kilo.ai/api/v1/models"),
+    );
+    // A hand-edited or old cache can carry a stated zero; zero means "no cap
+    // stated", and a zero budget would park the leg on its first request.
+    write_cache(
+        &dir,
+        cache_with_catalog(
+            "kilo",
+            serde_json::json!([
+                {"upstream_id": "big-pickle", "max_context": 200000, "expires_at": null,
+                 "minute_limit": 0, "daily_limit": 0}
+            ]),
+        ),
+    );
+    let config = RuntimeConfig::load(&path).unwrap();
+    let index = *config.model_names.get("kilo-big-pickle").unwrap();
+    let deployment = &config.deployments[config.models[index].deployments[0].0 as usize];
+    assert_eq!(deployment.quota, llmux_types::QuotaSpec::default());
+}
+
 fn write_cache_raw(dir: &tempfile::TempDir, cache: serde_json::Value) {
     std::fs::write(
         dir.path().join("llmux-free-catalogs.json"),
