@@ -647,6 +647,7 @@ fn reconcile_file_backed_server_5xx_park(
     if binding.server_5xx_park_version.load(Ordering::SeqCst) != version {
         return false;
     }
+    let current = binding.server_5xx_parked_until.load(Ordering::Relaxed);
     let target = match row {
         // A reasonless row is the automatic park itself: converge to its end.
         Some(row) if row.state == LegState::Parked && row.park_reason().is_none() => {
@@ -655,11 +656,17 @@ fn reconcile_file_backed_server_5xx_park(
         // Any other parked row can carry the automatic outcome merged under
         // its own reason and longer end — the file merge rule keeps the
         // longer park's reason, so the reasonless outcome is invisible in
-        // it. The slot cannot converge to such a row and is simply kept:
-        // clearing it would release a serving replacement whose own file
-        // slot has not applied the row yet. Only the row's absence — or a
-        // row no longer parked — is the manual recovery.
-        Some(row) if row.state == LegState::Parked => return false,
+        // it. The slot can only converge down toward such a row's end: the
+        // end may be longer because of the other cause, which the file slot
+        // already covers, so it never raises the automatic outcome. An
+        // operator shortening the merged row below the automatic deadline
+        // is a partial recovery, while clearing the slot would release a
+        // serving replacement whose own file slot has not applied the row.
+        // Only the row's absence — or a row no longer parked — is the full
+        // manual recovery.
+        Some(row) if row.state == LegState::Parked => {
+            current.min(epoch_nanos(park_until(row.parked_until)))
+        }
         _ => 0,
     };
     binding

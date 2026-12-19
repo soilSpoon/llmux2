@@ -232,8 +232,11 @@ recovery — rather than being cleared while the row is present, which would
 release a serving replacement before it applies the file. Any other parked
 row — a legacy auth row or a longer manual park — can carry the automatic
 outcome merged under its own reason and later end, since the file merge
-rule keeps the longer park's reason; the shared park SHALL be kept rather
-than converged or cleared while such a row is present. Only the absence of
+rule keeps the longer park's reason. While such a row is present the shared
+park SHALL NOT be cleared, and it SHALL converge down toward the row's end
+without ever rising: the end may be longer because of the other cause,
+which the file slot already covers, so an operator shortening the merged
+row below the automatic deadline is a partial recovery. Only the absence of
 a previously committed row, or a row no longer parked, is the full manual
 recovery.
 
