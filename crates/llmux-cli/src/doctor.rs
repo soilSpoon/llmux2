@@ -130,7 +130,9 @@ pub enum Status {
     #[serde(rename = "ADVERTISED_NO_FREE_LEG")]
     AdvertisedNoFreeLeg,
     /// A leg's `billing` contradicts the class its provider's metadata
-    /// states for the model: supply advertised or hidden on a wrong word.
+    /// states for the model, or a `free` word sits on a leg the operator
+    /// marked `balance_consuming`: supply advertised or hidden on a wrong
+    /// word.
     #[serde(rename = "BILLING_DISAGREES_WITH_PROVIDER")]
     BillingDisagreesWithProvider,
 }
