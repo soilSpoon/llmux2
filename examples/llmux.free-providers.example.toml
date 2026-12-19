@@ -45,11 +45,12 @@ kind = "api_key"
 provider = "openai_compat"
 key = "env:MORPH_API_KEY"
 
-# Local guards are not provider entitlements. The Experiential 900K daily cap
-# conservatively stays below its separate 1M shared daily plan allowance; its
-# upstream per-model token ceilings are documented in docs/free-providers.md.
-# FreeModel's plan is 1M tokens per 30 days from signup, not calendar months;
-# its fixed-window anchor is illustrative and must be set to the account cycle.
+# Local token guards are not provider entitlements. Experiential now publishes
+# 10 requests/min and 250K input tokens/min per model plus 1M input+output
+# tokens/day shared across the account; its 900K daily cap conservatively stays
+# below that shared allowance. FreeModel's plan is 1M tokens per 30 days from
+# signup, not calendar months; its fixed-window anchor is illustrative and must
+# be set to the account cycle.
 
 [[shared_quotas]]
 name = "experiential-free"
@@ -143,8 +144,8 @@ billing = "free"
 shared_quota = "experiential-free"
 priority = 0
 timeout_ms = 60000
-# Local recheck cutoff, not a provider-published expiry. Revisit only against
-# current official eligibility evidence.
+# Free eligibility ended at this verified cutoff. Keep the lane parked; do not
+# extend it or add a static Clef route without fresh official evidence.
 expires_at = 2026-12-19T00:00:00Z
 
 # Packet's official billing docs confirm the free window ended at

@@ -1,7 +1,7 @@
 # Official free API providers
 
 Research snapshot: **2026-11-20** for the standing provider comparison; the
-temporary-offer eligibility audit was refreshed **2026-12-18** and is configured in
+temporary-offer eligibility audit was refreshed **2026-12-19** and is configured in
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml),
 a separate sample because it needs five extra provider keys the quickstart does
 not. Official pages were
@@ -104,27 +104,27 @@ poll_interval_secs = 3600      # default; how often the catalog is re-read
   not grant external-client free eligibility. New catalog kinds require both
   an explicit free marker and provider terms that permit external free use.
 
-### Eligibility audit on 2026-12-18
+### Eligibility audit on 2026-12-19
 
-This dated audit supersedes the 2026-12-17 eligibility summary. The free-provider
+This dated audit supersedes the 2026-12-18 eligibility summary. The free-provider
 sample is optional capacity, not a production SLA. Provider terms determine
 eligibility; local `rpm`, token and recheck values are controls, not entitlements.
 Cloudflare Workers AI, Kilo and Morph Ultra remain unchanged.
 
 | Provider | Sample status | Verified terms and local controls |
 | --- | --- | --- |
-| Experiential Labs | Three chat routes remain | The 1M-token daily base plan is shared across the account [XE1]. The model page for the launch route publishes 15M input / 3M output tokens per hour, 50M / 10M per day (reset 00:00 UTC), and 200M / 50M total [XE2]. Total refill, provider expiry and numeric provider RPM are unpublished. The sample's shared `tpd = 900000` and `rpm = 10` are local controls; the 900K cap stays below the separate 1M shared daily allowance. The `2026-12-19T00:00:00Z` `expires_at` is a local recheck cutoff, not an upstream expiry; do not extend it without fresh official evidence. The decisions-only endpoint is not chat. |
+| Experiential Labs | Two chat routes remain; the uncensored launch route is parked | The free core publishes 10 requests/min and 250K input tokens/min per model, plus 1M input+output tokens/day shared across the account and reset at 00:00 UTC; payment verification is required [XE1, XE2]. `deepseek-v4.1-flash-1214-uncensored` free eligibility has ended: keep its `2026-12-19T00:00:00Z` expiry parked, do not extend it, and do not add Clef statically without fresh official evidence. The sample's `tpd = 900000` remains a local control below the shared daily allowance; `rpm = 10` now matches the published free-core limit. The decisions-only endpoint is not chat. |
 | Packet Token Factory | Three routes remain expired: `packet-deepseek-v4.1-flash`, `packet-minimax-m3.1-flash`, and `packet-qwen2.5-1.5b-instruct` | Official billing docs confirm the free window ended at `2026-12-16T00:00:00Z` [P2]. All three sample entries retain that expiry for this dated audit and can be deleted normally; no permanent test pins their names, count or date. The example's `rpm = 20` is local-only; no provider RPM is published. The current billing page describes per-token balance billing and a limited-time discount, not continuing free access [P1, P2]. |
 | OpenCode Zen | Excluded from free routing | The Inference API docs limit free chat to the OpenCode client even with a key [Z2]; the catalog's zero prices do not grant third-party permission [Z1]. The gateway does not poll or overlay OpenCode catalog/cache entries, and the shipped sample has no static OpenCode free routes. Explicit paid deployments keep ordinary configured authentication; a refusal does not trigger paid fallback. |
 | NVIDIA hosted NIM endpoints | Excluded from the general free-provider sample | NVIDIA's hosted free endpoints are for prototyping, research, development, testing and evaluation unless a separate entitlement applies [N5, N6]. Trial markers do not establish durable production access or guaranteed quotas. Caps, refill and expiry are unpublished; the former `rpm = 20` was a local guard, not an NVIDIA limit. Decision 8B's specialized endpoint is not chat. |
-| FreeModel | Six published chat models remain eligible | The free plan is $0 with 1M account tokens every 30 days from signup (not calendar months), 30 RPM, 400K TPM and concurrency 3 [F2]. The sample's fixed-window anchor is illustrative and must match the account's signup cycle. Astra and GLM maintenance changes availability, not eligibility; it is not encoded as expiry. |
+| FreeModel | Six published chat models remain eligible; GLM-5.3 Flash is Operational | The free plan is $0 with 1M account tokens every 30 days from signup (not calendar months), 30 RPM, 400K TPM and concurrency 3 [F2]. Overage is deducted from the next cycle, and concurrency drops to 1 when remaining quota falls below 131,072 tokens. Model pages publish input/output multipliers of 4x/20x for Astra and 1x/4x for Luna, conflicting with the general free-plan page's 1.5x multiplier. The sample's fixed-window anchor is illustrative and must match the account's signup cycle. Availability status changes are not encoded as expiry. |
 
 Zero price, a trial label or an operator-side guard is not enough to establish
 external free eligibility. The sample contains no OpenCode free routes or
 direct NVIDIA NIM trial routes; its Kilo, Cloudflare, FreeModel, Experiential
-and Morph entries are not disabled by this audit. The Packet cutoff is verified
-provider evidence, while the
-Experiential recheck cutoff and all conservative guards are explicitly local.
+and Morph entries are not disabled by this audit. The Packet and
+uncensored-lane cutoffs are verified evidence, while all conservative guards
+are explicitly local.
 
 ## Fixture candidates whose free class is not settled (WO-SUPPLY-REPAIR N)
 
@@ -191,7 +191,7 @@ or live catalog, not a guarantee that they remain free or available.
 | Hold: LLM7 | `https://api.llm7.io/v1`; dashboard API token; `default`, `fast`, `pro` selectors [L1] | No current free allowance or limits verified. Homepage advertises lower prices, not free access | First-party docs establish keyed OpenAI client support, not underlying provider authorization. Training/resale/multi-account terms and provenance **unverified**. Technically Chat yes; do not recommend until those are established. |
 | Expired: packet.ai Token Factory | `https://api.packet.ai/v1`; account API key [P1, P2] | Official docs confirm free service ended at `2026-12-16T00:00:00Z`; the three sample routes remain expired. Provider RPM is unpublished; `rpm = 20` is local-only. | Ended promotion, not recurring free access. Current billing is per token from the account balance. |
 | Excluded: OpenCode free pool | `https://opencode.ai/inference/openai/v1`; catalog at `https://opencode.ai/zen/v1/models` [Z1, Z2] | Zero-price catalog entries do not grant external-client permission; free chat requires the OpenCode client even with a key [Z2]. | Static free routes to OpenCode's inference API are hidden and skipped before send, including legacy default and compatibility paths. If another eligible route keeps a model routable, billed fallbacks are excluded and restricted routes do not consume equal-priority affinity slots. Explicit paid routes and other eligible providers remain available. |
-| Eligible: freemodel.in Free plan | `https://freemodel.in/v1`; account key [F2] | $0 plan: 1M account tokens every 30 days from signup, 30 RPM, 400K TPM, 3 concurrent requests; six included chat models [F2]. | Third-party aggregator; upstream training/resale terms remain **unverified**. The sample anchor is illustrative, not a calendar-month reset. Astra and GLM maintenance affects availability, not eligibility or expiry. |
+| Eligible: freemodel.in Free plan | `https://freemodel.in/v1`; account key [F2] | $0 plan: 1M account tokens every 30 days from signup, 30 RPM, 400K TPM, 3 concurrent requests; six included chat models [F2]. Overage rolls into the next cycle; concurrency drops to 1 below 131,072 remaining tokens. | Third-party aggregator; upstream training/resale terms remain **unverified**. GLM-5.3 Flash is Operational. Model pages state Astra 4x input / 20x output and Luna 1x input / 4x output multipliers, conflicting with the general free-plan page's 1.5x. The sample anchor is illustrative, not a calendar-month reset. |
 | Exclude: OpenRouter | `https://openrouter.ai/api/v1`; API key | Free variants exist [O1–O2], but they are not usable in llmux2 | Excluded by operator policy: route nothing through `openrouter.ai`, regardless of zero price. |
 
 Do not treat “unverified” ToS fields as permission. Before serving other users,
@@ -362,21 +362,22 @@ page only exposes account-specific limits, no number is invented.
   tiers are “based on total revenue received through prepaid credit purchases or successfully fulfilled invoices.”
   No current free-credit entitlement verified. Do not assume old promotions still apply.
 - **XE1** [Experiential free-models guide](https://docs.experientiallabs.ai/kb/free-models) and
-  [free directory](https://api.experientiallabs.ai/api/models?free=true) (retrieved 2026-12-17):
-  The free core includes a separate 1M input+output tokens/day account plan;
-  the free-only model spelling is `<slug>:free`. `gpt-6-luna-decisions:free`
-  uses `POST /v1/decisions` and is not a chat or streaming model. Free core
-  allowance can continue on credits when exhausted, so the sample keeps a
-  local guard below the shared daily plan. The directory's `serving: "external"`
-  rows are unverified and out of scope.
+  [free directory](https://api.experientiallabs.ai/api/models?free=true) (retrieved 2026-12-19):
+  The free core requires payment verification and publishes 10 requests/min
+  and 250K input tokens/min per model, plus 1M input+output tokens/day shared
+  across the account and reset at 00:00 UTC. The free-only model spelling is
+  `<slug>:free`. `gpt-6-luna-decisions:free` uses `POST /v1/decisions` and is
+  not a chat or streaming model. Free core allowance can continue on credits
+  when exhausted, so the sample keeps a local token guard below the shared
+  daily plan. The directory's `serving: "external"` rows are unverified and
+  out of scope.
 - **XE2** [Experiential DeepSeek V4.1 Flash 1214 Uncensored model page](https://platform.experientiallabs.ai/models/deepseek-v4.1-flash-1214-uncensored)
-  (retrieved 2026-12-18): publishes per-model ceilings of 15M input / 3M output
-  tokens per hour, 50M / 10M per day (daily reset 00:00 UTC), and 200M / 50M
-  total. Total refill, provider expiry and numeric RPM are unpublished. This
-  replaces the earlier dollar-cap summary. The sample's 900K daily cap and
-  `rpm = 10` are local guards; `2026-12-19T00:00:00Z` is a local recheck
-  cutoff, not an upstream expiry. Do not extend it without fresh official
-  evidence.
+  (retrieved 2026-12-19): free eligibility for this launch route has ended.
+  Its `2026-12-19T00:00:00Z` `expires_at` stays parked as the verified end of
+  the sample's free lane; do not extend it, infer a continuing promotion, or
+  add Clef statically without fresh official evidence. The published free-core
+  account and per-model rate limits in XE1 apply only to routes that remain
+  free-eligible.
 - **P1** [packet.ai Token Factory](https://packet.ai/token-factory) (retrieved
   2026-12-17): “Token Factory serves open-weight models behind an OpenAI-compatible
   API.” The 2026-11-30 copy said “Every token, input and output, is free until
@@ -444,19 +445,20 @@ page only exposes account-specific limits, no number is invented.
   the former 20 RPM setting was only a local guard.
 - **F2** [freemodel.in pricing](https://freemodel.in/pricing),
   [free plan](https://freemodel.in/docs/free-plan), [limits](https://freemodel.in/docs/rate-limits)
-  and [live models](https://freemodel.in/v1/models) (retrieved 2026-12-18): “1M
+  and [live models](https://freemodel.in/v1/models) (retrieved 2026-12-19): “1M
   tokens every 30 days”, “30 requests/min”, “400K tokens/min”, “3 parallel requests”,
   no card required, after a one-time Telegram verification. “Tokens cover both
-  your prompt and the model's reply, combined”;
-  once used up, requests pause with HTTP 402. The cycle is rolling/account-specific,
-  from signup, not a calendar month. The free-plan page lists six included chat models:
+  your prompt and the model's reply, combined”. Overage is deducted from the
+  next cycle, and concurrency drops to 1 when the account has fewer than
+  131,072 tokens remaining. The cycle is rolling/account-specific, from signup,
+  not a calendar month. The free-plan page lists six included chat models:
   `gpt-6.2-astra`, `gpt-6-luna`, `grok-4.7`, `claude-haiku-5.5`,
-  `glm-5.3-flash` and `deepseek-v4.1-flash-1017`. `gpt-6-luna` returned to both
-  the free plan and live catalog, so its deployment was restored;
-  `qwen3.8-omni-flash` remains absent. `gpt-6.2-astra` burns the allowance at
-  1.5× per the plan page. Astra and GLM maintenance is an availability status,
-  not loss of free eligibility or an expiry. The page states no data-retention
-  policy.
+  `glm-5.3-flash` and `deepseek-v4.1-flash-1017`; GLM-5.3 Flash is Operational.
+  `qwen3.8-omni-flash` remains absent. The model pages publish input/output
+  multipliers of 4x/20x for Astra and 1x/4x for Luna, while the general
+  free-plan page still states a 1.5x multiplier; this conflict is unresolved
+  by the provider documentation. Availability status is not loss of free
+  eligibility or an expiry. The page states no data-retention policy.
 
 ## What current llmux2 can configure
 
@@ -863,7 +865,7 @@ timestamps, upstream IDs and `billing = "free"` markers for Experiential,
 Packet, FreeModel, Cloudflare, Kilo and Morph. OpenCode and NVIDIA hosted trial
 routes are intentionally excluded. Before copying it, set FreeModel's
 illustrative fixed-window anchor to the account's signup cycle; local guards
-and recheck cutoffs are identified as such above.
+are identified as such above.
 Groq is a conditional candidate, not a verified free recommendation in this
 snapshot. Its real config shape is already demonstrated in
 [`examples/llmux.example.toml`](../examples/llmux.example.toml); confirm account
