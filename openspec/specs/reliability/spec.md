@@ -192,6 +192,156 @@ upstream reset hint. It applies the existing cooldown to deployments sharing
 the credential and tries the next eligible deployment if quota fallback is
 enabled. Other HTTP 400s retain their existing behavior.
 
+### Requirement: Automatic park of a repeatedly failing free leg
+
+The gateway SHALL count consecutive upstream 5xx answers on each free or
+included-capacity leg. A success or any non-5xx outcome resets the count.
+When the count reaches the automatic-park threshold, the leg SHALL park for
+the configured free-5xx park interval and the runtime leg state file SHALL
+carry the same timed park. A billed or owned-subscription leg keeps ordinary
+failover and cooldown behavior without this automatic park.
+
+A reload or catalog-driven routing rebuild is not an upstream outcome, so it
+SHALL NOT reset the count. The replacement executor SHALL carry the count
+onto the same leg only when the leg id and upstream account still match
+(credential, account identity, static headers, provider, base endpoint,
+upstream model, and automatic-park billing class); a leg whose account,
+endpoint, upstream model, or automatic-park billing class changed starts
+fresh. An upstream outcome from a request already in flight through the
+rebuild is newer than the rebuild and SHALL apply to the carried count. When
+that outcome reaches the automatic-park threshold, the timed park SHALL apply
+to the replacement executor as well. Only the consecutive-5xx count and that
+automatic park carry this way; budget-guard and free-ledger parks SHALL stay
+with the generation that measured them, so a rebuilt free ledger enforces the
+slot its own routing reads and a guard removed from the new config cannot keep
+the replacement executor closed.
+
+Once the automatic park's row commits, the runtime leg state file owns that
+park: dropping the row is the manual recovery, whether the file is applied by
+the next poll or read again on reload, and the in-memory carry SHALL NOT
+recreate it. A threshold crossing whose row is still queued or otherwise
+unwritten when routing rebuilds SHALL still apply to the replacement executor;
+a row whose write never committed SHALL NOT be treated as manually removed.
+A poll or reload release decision and its write SHALL apply to the same
+automatic-park outcome version: a threshold crossing registered or published
+after that decision is newer input and SHALL NOT be overwritten as part of
+the older recovery. Once the row has committed, the file is the authority:
+a reasonless row is the automatic park itself, so the shared in-memory park
+SHALL converge to the row's end — an operator shortening it is a partial
+recovery — rather than being cleared while the row is present, which would
+release a serving replacement before it applies the file. Any other parked
+row — a legacy auth row or a longer manual park — can carry the automatic
+outcome merged under its own reason and later end, since the file merge
+rule keeps the longer park's reason. While such a row is present the shared
+park SHALL NOT be cleared, and it SHALL converge down toward the row's end
+without ever rising: the end may be longer because of the other cause,
+which the file slot already covers, so an operator shortening the merged
+row below the automatic deadline is a partial recovery. Only the absence of
+a previously committed row, or a row no longer parked, is the full manual
+recovery.
+
+The automatic-5xx channel is handed off through one runtime leg state file:
+the streak's park commits there, and that file's rows own its recovery. A
+reload pointing at a different state file SHALL NOT inherit the carried
+streak or park — none of the first file's rows committed there, so the
+carried park could be neither owned nor released; the replacement starts the
+channel fresh. Both generations having no state file is the memory-only
+channel the carry exists for.
+
+#### Scenario: Rebuild preserves a free leg's failure streak
+
+WHEN a free leg answers consecutive upstream 5xx below the automatic-park
+threshold, routing is rebuilt without an intervening upstream outcome, and
+the same leg then answers enough further consecutive 5xx to reach the
+threshold
+THEN it parks for the free-5xx park interval instead of restarting the count
+at the rebuild.
+
+#### Scenario: Late success resets a carried failure streak
+
+WHEN a free leg answers consecutive upstream 5xx below the automatic-park
+threshold, routing is rebuilt while another request on that leg is in flight,
+and that in-flight request then succeeds on the prior routing generation
+THEN the carried count resets before any later upstream 5xx.
+
+#### Scenario: Automatic-park billing class changes start fresh
+
+WHEN a leg changes between a billed class and a free or included-capacity
+class across a routing rebuild
+THEN the replacement leg starts a fresh consecutive-5xx count.
+
+#### Scenario: Late threshold failure parks the replacement leg
+
+WHEN a free leg answers consecutive upstream 5xx below the automatic-park
+threshold, routing is rebuilt while another request on that leg is in flight,
+and that in-flight request then answers the threshold-crossing 5xx on the
+prior routing generation
+THEN the replacement leg parks for the configured free-5xx park interval.
+
+#### Scenario: Dropping a committed automatic park recovers the leg
+
+WHEN an automatic free-leg 5xx park has committed to the runtime leg state
+file, that row is dropped, and the file is applied or read again on reload
+THEN the leg recovers instead of the prior executor's in-memory park being
+copied onto the replacement.
+
+#### Scenario: A newer threshold failure survives a release in progress
+
+WHEN a committed automatic-park row has been dropped, a poll or reload has
+already decided that the older park may be released, and a request already in
+flight then reaches the automatic-park threshold before that release clears
+memory
+THEN the newer threshold park survives and the release clears only the older
+park version it decided on.
+
+#### Scenario: A retired generation's poll cannot unpark the replacement
+
+WHEN a reload has published a replacement executor, a threshold-crossing 5xx
+on that replacement has committed its automatic-park row, and a poll captured
+on the retired executor then applies the same file
+THEN the retired executor may apply the row to its own file park slot but
+SHALL NOT clear the shared automatic park used by the serving replacement.
+
+
+#### Scenario: A shortened committed cooldown ends the park at its new end
+
+WHEN an automatic park's reasonless row has committed, the operator shortens
+its end in the runtime leg state file, and a poll or reload then applies the
+file
+THEN the shared automatic park converges to the row's new end, so the leg
+recovers at the shortened end even though the original end has not passed.
+
+
+#### Scenario: A merged manual row cannot unpark the replacement
+
+WHEN an automatic park's outcome has merged on disk into a longer manual
+park row of another reason, and a poll captured on a retired executor then
+applies that file
+THEN the retired executor may apply the row to its own file park slot but
+SHALL NOT clear the shared automatic park used by the serving replacement.
+
+#### Scenario: A reload pointing at a new state file starts fresh
+
+WHEN a free leg's automatic 5xx park has committed to one runtime leg state
+file and routing is rebuilt pointing at a different state file
+THEN the replacement executor starts a fresh consecutive-5xx count with no
+carried park, because the new file can neither own nor release the first
+file's outcome.
+
+#### Scenario: An unwritten threshold failure still carries across a rebuild
+
+WHEN a free leg reaches the automatic-park threshold but its state-file row
+has not committed when routing is rebuilt
+THEN the replacement leg parks without waiting for another failure streak,
+and the state file takes over the park once the row commits.
+
+#### Scenario: Budget parks do not ride the failure-streak carry
+
+WHEN a budget guard or free ledger parks a free leg, routing is rebuilt, and
+the replacement config no longer republishes that park
+THEN the replacement leg starts without it while the automatic 5xx streak and
+its own park still carry.
+
 ### Requirement: Unprovisioned deployments park until reload
 
 When the provider reports that the credential's plan does not provision API
