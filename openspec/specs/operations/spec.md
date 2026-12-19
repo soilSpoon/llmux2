@@ -438,8 +438,8 @@ requested name, with zero considered, the request's attempt budget and
 free-only flag, and each configured candidate counted once under the reason
 it could not serve (`free_only_billed`, `free_only_balance_consuming`,
 `fallback_leg`, `disabled`, `expired`, `free_account_unqualified`, or
-`not_offered` for a leg the config offered and the pre-routing check still
-refused), so a structural refusal is not read as an unknown name; a name the
+`not_offered` for a leg the config holds but does not offer), so a
+structural refusal is not read as an unknown name; a name the
 config does not know SHALL carry no `candidate_selection`. Skip reason keys
 SHALL distinguish pre-send policy skips (`free_only_billed`,
 `free_only_balance_consuming`, and

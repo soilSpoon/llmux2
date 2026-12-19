@@ -19,9 +19,10 @@
 //! - `ZERO_200_ERR`: no 200, and at least one failed leg in the window.
 //! - `ZERO_200_IDLE`: no 200 and no traffic in the window.
 //! - `BILLING_DISAGREES_WITH_PROVIDER`: a leg whose `billing` contradicts
-//!   the class its provider's metadata states for the model, or a `free`
-//!   word on a leg the operator marked `balance_consuming` (the meter
-//!   prices what the word calls free; `free_only_eligible` is false).
+//!   the class its provider's metadata states for the model, or a `free`,
+//!   `included`, or `owned_subscription` word on a leg the operator marked
+//!   `balance_consuming` (the meter prices what the word calls free;
+//!   `free_only_eligible` is false).
 //!   Registered free, it is advertised as free supply and can only answer
 //!   a billing error; registered billed, free-only routing never chooses
 //!   it.
@@ -130,9 +131,9 @@ pub enum Status {
     #[serde(rename = "ADVERTISED_NO_FREE_LEG")]
     AdvertisedNoFreeLeg,
     /// A leg's `billing` contradicts the class its provider's metadata
-    /// states for the model, or a `free` word sits on a leg the operator
-    /// marked `balance_consuming`: supply advertised or hidden on a wrong
-    /// word.
+    /// states for the model, or a `free`, `included`, or
+    /// `owned_subscription` word sits on a leg the operator marked
+    /// `balance_consuming`: supply advertised or hidden on a wrong word.
     #[serde(rename = "BILLING_DISAGREES_WITH_PROVIDER")]
     BillingDisagreesWithProvider,
 }
