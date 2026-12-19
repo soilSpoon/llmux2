@@ -2783,6 +2783,10 @@ impl Executor {
                             stats::LiveState {
                                 disabled: binding.closed(),
                                 not_provisioned: binding.limits.not_provisioned(),
+                                credential_disabled_in_config: self
+                                    .credential_config_disabled(dep.credential.as_ref()),
+                                credential_admin_enabled: self
+                                    .credential_admin_enabled(dep.credential.as_ref()),
                                 cooldown_ms: cooldown_end
                                     .map(|end| (end.duration_since(now).as_millis() as u64).max(1)),
                                 cooldown_scope: if supply_cooldown.max(local_cooldown)

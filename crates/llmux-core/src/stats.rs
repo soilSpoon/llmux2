@@ -134,6 +134,8 @@ fn snapshot_counts<const N: usize>(
 pub(crate) struct LiveState {
     pub disabled: bool,
     pub not_provisioned: bool,
+    pub credential_disabled_in_config: bool,
+    pub credential_admin_enabled: bool,
     pub cooldown_ms: Option<u64>,
     /// "credential" when the cooldown is a credential-shared quota reset.
     pub cooldown_scope: Option<&'static str>,
@@ -164,6 +166,8 @@ pub struct DeploymentStats<'a> {
     priority: i32,
     disabled: bool,
     not_provisioned: bool,
+    credential_disabled_in_config: bool,
+    credential_admin_enabled: bool,
     expired: bool,
     expires_at_unix: Option<u64>,
     cooldown_ms: Option<u64>,
@@ -224,6 +228,8 @@ impl AttemptStats {
             priority: dep.priority,
             disabled: state.disabled,
             not_provisioned: state.not_provisioned,
+            credential_disabled_in_config: state.credential_disabled_in_config,
+            credential_admin_enabled: state.credential_admin_enabled,
             expired: effective_expiry(dep).is_some_and(|end| std::time::SystemTime::now() >= end),
             expires_at_unix: effective_expiry(dep).and_then(|end| {
                 end.duration_since(std::time::UNIX_EPOCH)
