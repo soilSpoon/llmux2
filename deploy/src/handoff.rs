@@ -471,7 +471,7 @@ fn free_probe_upstreams(
         let mut free_legs = model
             .deployments
             .iter()
-            .filter(|leg| free_only_eligible(leg.billing, false, false));
+            .filter(|leg| free_only_eligible(leg.billing, leg.balance_consuming, false));
         let workers = free_legs
             .next()
             .filter(|leg| {
@@ -503,7 +503,7 @@ fn free_probe_upstreams(
         let hosts: Option<BTreeSet<_>> = model
             .deployments
             .iter()
-            .filter(|leg| free_only_eligible(leg.billing, false, false))
+            .filter(|leg| free_only_eligible(leg.billing, leg.balance_consuming, false))
             .map(|leg| {
                 let url = url::Url::parse(&leg.base_url).ok()?;
                 let host = url.host_str()?.trim_end_matches('.');
