@@ -46,7 +46,10 @@ environment key references from the candidate process, not the deploy shell.
 The default probe
 SHALL only send free-only requests and SHALL try up to three canonical free
 models in catalog order, excluding Claude, models with upgrade substitutions,
-and models whose configured `allowed_keys` exclude the probe key.
+and models whose configured `allowed_keys` exclude the probe key. A candidate
+model SHALL have a free-only probe route only when the free gate accepts its
+leg, so a `free` leg whose meter draws a prepaid balance
+(`balance_consuming`) SHALL receive zero free-only probe chats.
 Selected models SHALL have disjoint sets of configured free
 upstream hostnames. Repeated `--probe-free-model MODEL` arguments SHALL
 restrict eligibility and set preference within ordinary and Workers AI selections, without bypassing the
@@ -60,7 +63,14 @@ logging arbitrary keys or text. An unsuccessful attempt
 SHALL advance to the next selected model unless the candidate indicates it
 is draining. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
-request per window to the named canonical billed model. The tool SHALL refuse
+request per window to the selected canonical model when its catalog entry is
+labelled `billed`, or when a non-fallback leg of it spends money: a leg
+labelled `billed`, or a `free` leg whose meter draws a prepaid balance
+(`balance_consuming`). The tool SHALL read the candidate config inventory to
+decide that second condition, so a balance-backed model the catalog still
+labels `free` is accepted, and a fallback leg SHALL NOT count as spending
+supply. The billed chat SHALL NOT carry the free-only header, so the
+gateway may route it to a metered or balance-backed leg. The tool SHALL refuse
 to stage a candidate if its selected billed probe model has an upgrade
 substitution. The tool SHALL require HTTP 200 with nonempty chat message
 content except for the Workers AI probe described below.

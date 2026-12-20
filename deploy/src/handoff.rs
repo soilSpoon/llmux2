@@ -517,6 +517,50 @@ fn free_probe_upstreams(
     Ok(routes)
 }
 
+/// The canonical models a billed probe may chat with, from the catalog's
+/// `data` array: the selected name when the catalog labels it `billed`, or
+/// when a regular leg of it spends money while the label still says `free`
+/// (a prepaid balance pays the meter).
+fn billed_probe_targets<'a>(
+    selected: &str,
+    listed: &'a [Value],
+    spendable: &BTreeSet<String>,
+) -> Vec<&'a str> {
+    listed
+        .iter()
+        .filter_map(|entry| {
+            let model = entry["id"].as_str()?;
+            let canonical = entry["root"].as_str().is_none_or(|root| root == model);
+            (canonical
+                && model == selected
+                && (entry["billing"] == "billed" || spendable.contains(model)))
+            .then_some(model)
+        })
+        .collect()
+}
+
+/// The canonical models whose regular supply spends money: a leg bills
+/// `billed`, or a prepaid balance pays for it (`balance_consuming`, which
+/// advertises as `free`). A fallback leg is not proof, since it never serves
+/// a plain lookup.
+fn billed_spendable_models(config: &[u8]) -> Result<BTreeSet<String>> {
+    const UNREADABLE: &str = "cannot read candidate upstream inventory for the deploy probe";
+    let inventory = std::str::from_utf8(config)
+        .map_err(|_| UNREADABLE)
+        .and_then(|text| ConfigInventory::parse(text).map_err(|_| UNREADABLE))?;
+    Ok(inventory
+        .models
+        .iter()
+        .filter(|model| {
+            model
+                .deployments
+                .iter()
+                .any(|leg| !leg.fallback && (leg.billing.spends_money() || leg.balance_consuming))
+        })
+        .map(|model| model.name.to_string())
+        .collect())
+}
+
 fn completion_failure(response: &probe::Response, workers: bool) -> Option<&'static str> {
     let Ok(completion) = serde_json::from_slice::<Value>(&response.body) else {
         return Some("invalid chat response");
@@ -784,20 +828,20 @@ pub(super) fn inference(
     }
     require_ok(&discovery, "/v1/models")?;
     let catalog: Value = serde_json::from_slice(&discovery.body)?;
-    let models = catalog["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let model = entry["id"].as_str()?;
-            let canonical = entry["root"].as_str().is_none_or(|root| root == model);
-            let eligible = match probes {
-                ProbeModels::Billed(selected) => model == selected && entry["billing"] == "billed",
-                ProbeModels::Free(_) => entry["billing"] == "free",
-            };
-            (canonical && eligible).then_some(model)
-        })
-        .collect::<Vec<_>>();
+    let listed = catalog["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let models = match probes {
+        ProbeModels::Billed(selected) => {
+            billed_probe_targets(selected, listed, &billed_spendable_models(config)?)
+        }
+        ProbeModels::Free(_) => listed
+            .iter()
+            .filter_map(|entry| {
+                let model = entry["id"].as_str()?;
+                let canonical = entry["root"].as_str().is_none_or(|root| root == model);
+                (canonical && entry["billing"] == "free").then_some(model)
+            })
+            .collect(),
+    };
     let mut attempts = Vec::new();
     let mut workers_attempt = None;
     match probes {
@@ -1096,5 +1140,106 @@ balance_consuming = true
         }
         drop(other.stdin.take());
         other.wait().unwrap();
+    }
+
+    /// One metered model whose only regular supply advertises `free` because
+    /// a prepaid balance pays the meter, one truly free model, and one leg
+    /// with the `billed` label.
+    const BILLED_PROBE_CONFIG: &str = "\
+[server]
+client_keys = ['env:LLMUX_SYNTHETIC_PROBE_UNUSED']
+
+[[models]]
+name = 'metered-chat'
+[[models.deployments]]
+id = 'metered-leg'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://metered.example.invalid/v1'
+upstream_model = 'up-metered'
+billing = 'free'
+balance_consuming = true
+
+[[models]]
+name = 'truly-free'
+[[models.deployments]]
+id = 'free-leg'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://free.example.invalid/v1'
+upstream_model = 'up-free'
+billing = 'free'
+
+[[models]]
+name = 'paid-chat'
+[[models.deployments]]
+id = 'paid-leg'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://paid.example.invalid/v1'
+upstream_model = 'up-paid'
+billing = 'billed'
+";
+
+    fn catalog(entries: Value) -> Vec<Value> {
+        entries.as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_billed_probe_accepts_a_balance_backed_model_as_one_chat() {
+        // The gateway advertises the balance-backed leg as `free`, yet that
+        // chat spends money, so `--probe-billed-model` must authorize it:
+        // one target means exactly one readiness chat.
+        let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
+        assert!(spendable.contains("metered-chat"));
+        let listed = catalog(json!([
+            {"id": "metered-chat", "root": "metered-chat", "billing": "free"}
+        ]));
+        let targets = billed_probe_targets("metered-chat", &listed, &spendable);
+        assert_eq!(targets, ["metered-chat"]);
+    }
+
+    #[test]
+    fn a_billed_probe_spends_nothing_on_a_truly_free_model() {
+        // A free leg with no balance behind it is not a billed proof: zero
+        // targets means the handoff refuses instead of chatting.
+        let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
+        assert!(!spendable.contains("truly-free"));
+        let listed = catalog(json!([
+            {"id": "truly-free", "root": "truly-free", "billing": "free"}
+        ]));
+        let targets = billed_probe_targets("truly-free", &listed, &spendable);
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn a_billed_label_stays_proof_without_an_inventory_match() {
+        let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
+        let listed = catalog(json!([
+            {"id": "paid-chat", "root": "paid-chat", "billing": "billed"}
+        ]));
+        let targets = billed_probe_targets("paid-chat", &listed, &spendable);
+        assert_eq!(targets, ["paid-chat"]);
+    }
+
+    #[test]
+    fn a_billed_probe_stays_with_the_selected_canonical_name() {
+        let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
+        let listed = catalog(json!([
+            {"id": "metered-chat-alias", "root": "metered-chat", "billing": "free"},
+            {"id": "other", "root": "other", "billing": "free"}
+        ]));
+        assert!(billed_probe_targets("metered-chat", &listed, &spendable).is_empty());
+        assert!(billed_probe_targets("other", &listed, &spendable).is_empty());
+    }
+
+    #[test]
+    fn a_fallback_balance_leg_is_not_a_billed_proof() {
+        let config = BILLED_PROBE_CONFIG.replace(
+            "billing = 'billed'\n",
+            "billing = 'free'\nbalance_consuming = true\nfallback = true\n",
+        );
+        let spendable = billed_spendable_models(config.as_bytes()).unwrap();
+        assert!(!spendable.contains("paid-chat"));
     }
 }
