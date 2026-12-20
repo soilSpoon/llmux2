@@ -499,39 +499,26 @@ fn proposed_exact_overlay_fixture_has_native_d4a_shape() {
 }
 
 #[test]
-fn shipped_bigpickle_example_uses_the_native_shape() {
+fn shipped_example_has_no_free_opencode_deployments() {
     let docs = include_str!("../../../docs/free-providers.md");
     let example = include_str!("../../../examples/llmux.free-providers.example.toml");
-    for (label, text) in [("docs", docs), ("example", example)] {
-        assert!(!text.contains("zen-big-pickle"), "{label}");
-    }
-    let example_pos = example.find("name = \"big-pickle\"").unwrap();
-    let example_end = example[example_pos..]
-        .find("\n[[models]]")
-        .map(|offset| example_pos + offset)
-        .unwrap_or(example.len());
-    let example_block = &example[example_pos..example_end];
-    for required in [
-        "id = \"opencode-big-pickle\"",
-        "auth = \"none\"",
-        "provider = \"opencode\"",
-        "upstream_model = \"big-pickle\"",
-        "billing = \"free\"",
-        "max_context = 200000",
-    ] {
+    let example = parse(example).expect("shipped example is TOML");
+    let models = example
+        .get("models")
+        .and_then(TomlValue::as_array)
+        .expect("shipped example has models");
+    for deployment in models
+        .iter()
+        .filter_map(TomlValue::as_table)
+        .filter_map(|model| model.get("deployments"))
+        .filter_map(TomlValue::as_array)
+        .flatten()
+        .filter_map(TomlValue::as_table)
+    {
         assert!(
-            example_block.contains(required),
-            "example missing {required}"
-        );
-    }
-    for forbidden in [
-        "credential = \"zen-key\"",
-        "base_url = \"https://opencode.ai/inference/openai/v1\"",
-        "provider = \"openai_compat\"",
-    ] {
-        assert!(
-            !example_block.contains(forbidden),
-            "example retains {forbidden}"
+            deployment.get("provider").and_then(TomlValue::as_str) != Some("opencode")
+                || deployment.get("billing").and_then(TomlValue::as_str) != Some("free"),
+            "shipped examples must not present restricted OpenCode lanes as free"
         );
     }
 
@@ -540,12 +527,8 @@ fn shipped_bigpickle_example_uses_the_native_shape() {
         "docs must point at the canonical free-provider example"
     );
     assert!(
-        docs.contains("`opencode-big-pickle`"),
-        "docs missing the Big Pickle inventory entry"
-    );
-    assert!(
         !docs.contains("name = \"big-pickle\""),
-        "docs must not carry a second Big Pickle config copy"
+        "docs must not carry a second model config copy"
     );
 }
 

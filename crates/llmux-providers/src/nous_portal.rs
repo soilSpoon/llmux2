@@ -10,8 +10,8 @@ use bytes::Bytes;
 use http::{header, HeaderValue, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{
-    http_client, is_https_or_loopback_http, AuthError, AuthMaterial, CredentialSource, HttpClient,
-    NousState,
+    http_client, is_https_or_loopback_http, AccountIdentity, AuthError, AuthMaterial,
+    CredentialSource, HttpClient, NousState,
 };
 use serde::Deserialize;
 use std::{
@@ -151,6 +151,15 @@ impl CredentialSource for NousPortalSource {
 
     async fn refresh(&self) -> Result<(), AuthError> {
         self.inner.refresh().await
+    }
+
+    /// The state file holds the account's rotating refresh token, so the file
+    /// names the account across a rebuild while the token inside it changes.
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        Some(AccountIdentity::from_coordinates([
+            "nous".to_owned(),
+            self.inner.config.state_path.display().to_string(),
+        ]))
     }
 }
 

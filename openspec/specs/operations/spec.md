@@ -333,8 +333,14 @@ admin endpoints SHALL themselves be breaches.
 SHALL support `listen`, `key_file`, `failure_ratio`, `min_attempts`,
 `max_cooldowns` and `max_disabled`; a missing file uses defaults (only
 reachability checks). An unset threshold disables its check. `max_disabled`
-SHALL count deployments the provider left unprovisioned alongside
-admin-disabled ones, since a parked leg can serve no traffic until a reload.
+SHALL count unexpected disabled deployments, and deployments the provider left
+unprovisioned count alongside them since a parked leg can serve no traffic
+until a reload. A disabled deployment MAY be excluded as an intentional
+config park only when the admin snapshot explicitly reports a nonempty
+`credential`, `credential_disabled_in_config: true`,
+`credential_admin_enabled: false`, and no `not_provisioned` state. Missing or
+unclear lifecycle fields SHALL keep the deployment in the disabled count, and
+`not_provisioned` SHALL always count.
 `failure_ratio`
 SHALL compare against the previous counter snapshot persisted atomically in
 `alert-state.json`, counting `failed_attempts` plus `stream_errors` over new
@@ -426,8 +432,17 @@ kind, even when the terminal routing failure is an aggregate kind such as
 record SHALL also carry `candidate_selection` with the configured candidate
 count, the count considered before selection stopped, the attempt budget,
 whether the request was free-only, the retry delay in milliseconds when one
-is known, and per-request counts of candidate skip reasons. Skip reason keys
-SHALL distinguish pre-send policy skips (`free_only_billed` and
+is known, and per-request counts of candidate skip reasons. A refusal before
+routing SHALL also carry `candidate_selection` when the config knows the
+requested name, with zero considered, the request's attempt budget and
+free-only flag, and each configured candidate counted once under the reason
+it could not serve (`free_only_billed`, `free_only_balance_consuming`,
+`fallback_leg`, `disabled`, `expired`, `free_account_unqualified`, or
+`not_offered` for a leg the config holds but does not offer), so a
+structural refusal is not read as an unknown name; a name the
+config does not know SHALL carry no `candidate_selection`. Skip reason keys
+SHALL distinguish pre-send policy skips (`free_only_billed`,
+`free_only_balance_consuming`, and
 `terminal_quota_billed`), eligibility skips (`disabled`, `not_provisioned`,
 `unsupported_format`, `expired`, `context_length`, `unsupported_conversion`,
 `output_token_limit`, and `upstream_unavailable`), cooldowns (`cooldown`),
@@ -619,10 +634,12 @@ THEN `/admin` routes do not exist.
 
 The admin API SHALL expose gateway status (uptime, version, counters),
 deployment state (provider, priority, limits, disabled, cooldown and its
-scope, in-flight, counters, and whether the provider left it unprovisioned),
-credential state (id, kind, provider — never secrets), and the
-canonical model map. It SHALL allow enabling or disabling a credential's
-routing state, which affects every deployment drawing on it.
+scope, in-flight, counters, whether the provider left it unprovisioned, the
+credential id, whether that credential is disabled in config, and whether the
+admin API re-enabled it since load), credential state (id, kind, provider —
+never secrets), and the canonical model map. It SHALL allow enabling or
+disabling a credential's routing state, which affects every deployment drawing
+on it.
 
 #### Scenario: Disable a provider's key
 

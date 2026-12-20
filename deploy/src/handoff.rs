@@ -1,6 +1,6 @@
 use crate::{host::socket_address, probe, scoped_address_parts, ProbeModels, Result};
 use llmux_config::{ConfigInventory, DeploymentInventory};
-use llmux_types::{Billing, FixedUnit};
+use llmux_types::{free_only_eligible, Billing, FixedUnit};
 use serde_json::{json, Value};
 use std::{
     cell::OnceCell,
@@ -471,7 +471,7 @@ fn free_probe_upstreams(
         let mut free_legs = model
             .deployments
             .iter()
-            .filter(|leg| leg.billing.eligible(true, false));
+            .filter(|leg| free_only_eligible(leg.billing, leg.balance_consuming, false));
         let workers = free_legs
             .next()
             .filter(|leg| {
@@ -497,11 +497,13 @@ fn free_probe_upstreams(
         {
             continue;
         }
-        // Routing can use any free leg, including a fallback.
+        // Routing can use any free leg, including a fallback, but the probe
+        // speaks for free-only requests, which a balance-spending leg never
+        // serves.
         let hosts: Option<BTreeSet<_>> = model
             .deployments
             .iter()
-            .filter(|leg| leg.billing.eligible(true, false))
+            .filter(|leg| free_only_eligible(leg.billing, leg.balance_consuming, false))
             .map(|leg| {
                 let url = url::Url::parse(&leg.base_url).ok()?;
                 let host = url.host_str()?.trim_end_matches('.');
@@ -1055,6 +1057,60 @@ mod tests {
         child.wait().unwrap();
         assert!(routes.contains_key("probe"));
         assert!(wrong_key_routes.is_empty());
+    }
+
+    /// A free-only probe route is a leg the gateway would actually use
+    /// under the free-only header. A `free` leg whose meter draws a prepaid
+    /// balance is refused there, so the probe's route map must not offer
+    /// it: the mixed model keeps only its unmarked host, and a model with
+    /// metered supply alone has no free route at all.
+    #[test]
+    fn free_probe_routes_exclude_a_leg_that_spends_a_balance() {
+        const CONFIG: &str = "\
+[server]
+client_keys = ['env:LLMUX_SYNTHETIC_PROBE_UNUSED']
+
+[[models]]
+name = 'mixed'
+[[models.deployments]]
+id = 'mixed-free'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://free.example.invalid/v1'
+upstream_model = 'up-free'
+billing = 'free'
+[[models.deployments]]
+id = 'mixed-metered'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://metered.example.invalid/v1'
+upstream_model = 'up-metered'
+billing = 'free'
+balance_consuming = true
+
+[[models]]
+name = 'metered-only'
+[[models.deployments]]
+id = 'metered'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://metered.example.invalid/v1'
+upstream_model = 'up-metered-only'
+billing = 'free'
+balance_consuming = true
+";
+        let keys = KeyReferences::new(Path::new("."), Path::new("/proc/self"));
+        let routes =
+            free_probe_upstreams(&keys, CONFIG.as_bytes(), CONFIG.as_bytes(), "probe").unwrap();
+        let hosts = match routes.get("mixed") {
+            Some(FreeRoute::Standard(hosts)) => hosts.clone(),
+            _ => panic!("mixed model has no standard free route"),
+        };
+        assert_eq!(hosts, BTreeSet::from(["free.example.invalid".to_owned()]));
+        assert!(
+            !routes.contains_key("metered-only"),
+            "a metered-only model is no free route"
+        );
     }
 
     #[test]

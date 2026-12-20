@@ -1,10 +1,9 @@
-//! Single-shot probe harness for the native `opencode` `big-pickle` lane.
+//! Single-shot probe harness for an OpenCode endpoint.
 //!
-//! The harness builds its request through the merged [`OpenCode`] adapter and
-//! its pinned protocol artifact. It sends at most one HTTP request, records
-//! redacted evidence, and classifies the terminal outcome with the design v8
-//! §6.7 predicates. Nothing here is wired into the gateway, config, keysync, or
-//! a deployment path.
+//! It sends a standard Chat Completions request without simulating the
+//! OpenCode client, records redacted evidence, and classifies the terminal
+//! outcome. Nothing here is wired into the gateway, config, keysync, or a
+//! deployment path.
 
 pub mod classify;
 pub mod evidence;
@@ -16,7 +15,6 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use llmux_providers::opencode::pinned_system_prompt;
 use llmux_providers::OpenCode;
 use llmux_types::{
     provider, AuthMaterial, Billing, Deployment, DeploymentIdx, GatewayRequest, InboundFormat,
@@ -50,7 +48,6 @@ pub const PROBE_MODEL: &str = "big-pickle";
 /// Design v8 §6.4.
 pub const PROBE_PROMPT: &str = "Reply with exactly: READY";
 
-const SYSTEM_PROMPT_PLACEHOLDER: &str = "<redacted:system-prompt>";
 const PROMPT_PLACEHOLDER: &str = "<redacted:prompt>";
 const SYNTHETIC_CLIENT: &str = "synthetic-probe-client";
 const MAX_RECORDED_EVENTS: usize = 64;
@@ -172,7 +169,7 @@ pub fn load_config(run_id: &str, path: &Path) -> Result<ProbeConfig, String> {
     })
 }
 
-/// The exact design v8 §6.4 body, before the adapter rewrites it.
+/// The probe's standard chat request body.
 pub fn probe_body() -> Value {
     json!({
         "model": PROBE_MODEL,
@@ -181,6 +178,7 @@ pub fn probe_body() -> Value {
             { "role": "user", "content": PROBE_PROMPT }
         ],
         "max_completion_tokens": DESIGN_TOKEN_CAP,
+        "stream_options": { "include_usage": true },
         "temperature": 0
     })
 }
@@ -212,7 +210,6 @@ fn deployment(config: &ProbeConfig) -> Deployment {
     }
 }
 
-/// Build the probe request through the merged adapter and its pinned prompt.
 pub async fn build_probe_request(config: &ProbeConfig) -> Result<Request<Bytes>, String> {
     let body = serde_json::to_vec(&probe_body())
         .map_err(|err| format!("probe body is not JSON: {err}"))?;
@@ -384,11 +381,7 @@ async fn read_response(
     let version = format!("{:?}", response.version());
     let headers = response.headers().clone();
     let content_type = header_string(&headers, header::CONTENT_TYPE);
-    let system_prompt = pinned_system_prompt();
-    let secrets = [
-        (system_prompt.as_str(), SYSTEM_PROMPT_PLACEHOLDER),
-        (PROBE_PROMPT, PROMPT_PLACEHOLDER),
-    ];
+    let secrets = [(PROBE_PROMPT, PROMPT_PLACEHOLDER)];
 
     let mut capture = Capture {
         first_byte_ms: Some(started.elapsed().as_millis()),

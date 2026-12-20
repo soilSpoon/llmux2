@@ -16,6 +16,7 @@ pub mod oauth;
 mod openai_compat;
 mod openai_responses;
 pub mod opencode;
+pub mod release_bundle;
 mod responses;
 mod sse;
 mod truncate;

@@ -17,8 +17,8 @@ use http::{HeaderName, Uri};
 use llmux_types::{
     provider, AcpAgentSpec, AcpSessionMode, AutoClawState, Billing, CanonicalModel, Capabilities,
     CatalogVerdict, ChatRequestField, ContextOverflow, Deployment, DeploymentIdx, ErrorKind,
-    FixedUnit, NousState, ProviderKind, QuotaSpec, SubscriptionGuard, TrafficClass,
-    DEFAULT_TRIP_429S,
+    FixedUnit, FixedWindowSpec, NousState, ProviderKind, QuotaSpec, SubscriptionGuard,
+    TrafficClass, DEFAULT_TRIP_429S,
 };
 use serde::Deserialize;
 use std::{
@@ -48,6 +48,26 @@ pub enum ConfigError {
     Parse { offset: usize },
     #[error("{0}")]
     Invalid(String),
+}
+
+/// Whether a free deployment targets OpenCode's client-restricted hosted
+/// inference API. The public host is blocked regardless of adapter; the
+/// `opencode` adapter's default and compatibility paths are also blocked on
+/// alternate hosts.
+pub fn is_restricted_opencode_free_route(
+    provider: &ProviderKind,
+    billing: Billing,
+    base_url: &Uri,
+) -> bool {
+    if billing != Billing::Free {
+        return false;
+    }
+    let hosted = base_url.host().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("opencode.ai")
+    });
+    hosted
+        || (provider.0.as_ref() == provider::OPENCODE && base_url.path().starts_with("/inference/"))
 }
 
 pub struct ServerConfig {
@@ -241,8 +261,9 @@ pub struct CreditPool {
 /// provider means adding a kind here and its parser in llmux-server.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub enum FreeCatalogKind {
-    /// <https://opencode.ai/inference/v1/models>: free when `type` is chat
-    /// and every price the entry states is an explicit zero.
+    /// Accepted for backward-compatible config parsing only. OpenCode's free
+    /// chat access is restricted to its own client, so the gateway never polls
+    /// this kind or overlays its cached entries.
     #[serde(rename = "opencode_zen")]
     OpenCodeZen,
     /// <https://ai-gateway.kilo.ai/api/v1/models>: free on an explicit
@@ -354,6 +375,14 @@ pub struct CachedFreeModel {
     pub max_context: Option<u32>,
     /// RFC 3339 instant the free offer ends, when the catalog states one.
     pub expires_at: Option<String>,
+    /// Requests per minute the catalog states for this free alias; absent
+    /// when the catalog states none, so a zero reads as unstated, not as a
+    /// zero allowance.
+    #[serde(default)]
+    pub minute_limit: Option<u32>,
+    /// Requests per day the catalog states for this free alias, likewise.
+    #[serde(default)]
+    pub daily_limit: Option<u32>,
 }
 
 impl FreeCatalogCache {
@@ -574,8 +603,13 @@ impl ConfigInventory {
         now: SystemTime,
         owned_subscription: bool,
     ) -> bool {
-        dep.billing.eligible(true, owned_subscription)
-            && !dep.fallback
+        dep.base_url.parse::<Uri>().is_ok_and(|base_url| {
+            !is_restricted_opencode_free_route(&dep.provider, dep.billing, &base_url)
+        }) && llmux_types::free_only_eligible(
+            dep.billing,
+            dep.balance_consuming,
+            owned_subscription,
+        ) && !dep.fallback
             && dep.upstream_model.as_ref() != "*"
             && self
                 .credentials
@@ -586,8 +620,10 @@ impl ConfigInventory {
     }
 
     /// Every model name a free-only key's list advertises that has no leg
-    /// the key could use, as the server's `/v1/models` decides it. It
-    /// follows the server's `/v1/models`: a name the global `server.deny`
+    /// the key could use, as the server's `/v1/models` decides it. It omits
+    /// models the runtime hides because their only routes are restricted
+    /// OpenCode free legs or billed fallbacks. It follows the server's
+    /// `/v1/models`: a name the global `server.deny`
     /// list matches is not offered, whatever the key's list says; an empty
     /// `models` list offers only the names that have a free leg, so it
     /// advertises nothing without one; a `models` entry (exact or glob)
@@ -607,6 +643,9 @@ impl ConfigInventory {
             .iter()
             .filter(|model| {
                 if self.denied(&model.name) {
+                    return false;
+                }
+                if self.has_only_restricted_opencode_free_routes(model) {
                     return false;
                 }
                 self.free_only_policies.iter().any(|policy| {
@@ -629,6 +668,34 @@ impl ConfigInventory {
                     .collect(),
             })
             .collect()
+    }
+
+    fn has_only_restricted_opencode_free_routes(&self, model: &ModelInventory) -> bool {
+        let mut candidates: Vec<&DeploymentInventory> = model.deployments.iter().collect();
+        for upgrade in self
+            .model_upgrades
+            .iter()
+            .filter(|upgrade| upgrade.request == model.name.as_ref())
+        {
+            candidates.extend(
+                self.upgrade_supply_legs(&upgrade.supply, upgrade.supply_deployments.as_deref()),
+            );
+        }
+
+        let mut has_restricted_route = false;
+        for dep in candidates {
+            if dep.base_url.parse::<Uri>().is_ok_and(|base_url| {
+                is_restricted_opencode_free_route(&dep.provider, dep.billing, &base_url)
+            }) {
+                has_restricted_route = true;
+                continue;
+            }
+            if dep.fallback && dep.billing == Billing::Billed {
+                continue;
+            }
+            return false;
+        }
+        has_restricted_route
     }
 
     /// Whether the global `server.deny` list hides `name`.
@@ -946,6 +1013,25 @@ impl RuntimeConfig {
         )
     }
 
+    /// Whether every route is restricted OpenCode free supply or a billed
+    /// fallback behind it. Such a model is not offered: a paid fallback must
+    /// not silently replace the restricted free route.
+    pub fn has_only_restricted_opencode_free_routes(&self, index: usize) -> bool {
+        let mut has_restricted_route = false;
+        for idx in self.deployment_candidates(index) {
+            let dep = &self.deployments[idx.0 as usize];
+            if is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url) {
+                has_restricted_route = true;
+                continue;
+            }
+            if dep.fallback && dep.billing == Billing::Billed {
+                continue;
+            }
+            return false;
+        }
+        has_restricted_route
+    }
+
     /// Whether the request may be offered `name` at all: the same config-level
     /// leg test `/v1/models` and routing apply, with `owned_subscription` legs
     /// counting when the request's key opted into them. Keeps an owned-only
@@ -1025,7 +1111,12 @@ impl RuntimeConfig {
             self.deployment_candidates(index).any(|idx| {
                 let dep = &self.deployments[idx.0 as usize];
                 !dep.fallback
-                    && dep.billing.eligible(true, owned_subscription)
+                    && !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url)
+                    && llmux_types::free_only_eligible(
+                        dep.billing,
+                        dep.balance_consuming,
+                        owned_subscription,
+                    )
                     && (!self.credential_disabled.contains(&dep.credential)
                         || live_enabled(&dep.credential))
                     && llmux_types::effective_expiry(dep).is_none_or(|end| now < end)
@@ -1057,12 +1148,42 @@ fn load_raw(path: impl AsRef<Path>) -> Result<RawConfig, ConfigError> {
     Ok(raw)
 }
 
+/// The quota a discovered entry states: the catalog's minute cap as the leg's
+/// sliding `rpm` window and its daily cap as one fixed `requests` window whose
+/// boundaries are whole days from the epoch, so every reset falls on UTC
+/// midnight. An entry that states neither keeps the default quota, exactly as
+/// every discovered lane did before the catalog carried caps; a stated 0 is
+/// still "no cap stated" and never becomes a zero budget.
+fn discovered_quota(entry: &CachedFreeModel) -> QuotaSpec {
+    let mut quota = QuotaSpec::default();
+    if let Some(rpm) = entry.minute_limit.filter(|rpm| *rpm > 0) {
+        quota.rpm = Some(rpm);
+    }
+    if let Some(max) = entry.daily_limit.filter(|max| *max > 0) {
+        quota.fixed.push(FixedWindowSpec {
+            unit: FixedUnit::Requests,
+            max,
+            span_secs: 86_400,
+            anchor: SystemTime::UNIX_EPOCH,
+            price: None,
+        });
+    }
+    quota
+}
+
 impl RawConfig {
     /// Append one canonical model with one free deployment per cached
     /// catalog entry. A name the static config (or an earlier catalog)
     /// already carries is skipped: the written config always wins, and a
     /// model is never registered twice.
     fn apply_free_catalog_overlay(&mut self, cache: &FreeCatalogCache, now: SystemTime) {
+        if !self.free_catalogs.iter().any(|catalog| {
+            catalog
+                .catalog_kind()
+                .is_some_and(|kind| kind != FreeCatalogKind::OpenCodeZen)
+        }) {
+            return;
+        }
         let mut model_names: HashSet<String> = self
             .models
             .iter()
@@ -1086,6 +1207,9 @@ impl RawConfig {
             else {
                 continue;
             };
+            if kind == FreeCatalogKind::OpenCodeZen {
+                continue;
+            }
             // A cache written for a different source under the same id is
             // not this catalog's last known good set.
             let source = format!(
@@ -1171,7 +1295,10 @@ impl RawConfig {
                         upstream_model: entry.upstream_id.clone(),
                         strip_request_fields: Box::default(),
                         priority: catalog.priority.unwrap_or(0),
-                        quota: QuotaSpec::default(),
+                        // The catalog's stated caps ride on the leg, so a
+                        // catalog edit that caps or narrows an offer takes
+                        // effect on the next rebuild with no code edit.
+                        quota: discovered_quota(entry),
                         shared_quota: catalog.shared_quota.clone(),
                         timeout_ms: catalog.timeout_ms,
                         max_context: entry.max_context,
@@ -3650,6 +3777,7 @@ fn unknown_free_allowance(config: &RuntimeConfig) -> Box<[Arc<str>]> {
         .deployments
         .iter()
         .filter(|dep| dep.billing == Billing::Free)
+        .filter(|dep| !is_restricted_opencode_free_route(&dep.provider, dep.billing, &dep.base_url))
         .filter(|dep| !config.free_allowance_stated(dep, now))
         .map(|dep| dep.id.clone())
         .collect()
@@ -4117,13 +4245,55 @@ billing = "billed"
                 .all(|deployment| deployment.base_url.host() != Some("openrouter.ai")),
             "the shipped free-provider example must not route through OpenRouter"
         );
+        assert!(
+            parsed
+                .free_catalogs
+                .iter()
+                .all(|spec| { spec.kind != super::FreeCatalogKind::OpenCodeZen }),
+            "the shipped example must not request restricted OpenCode free discovery"
+        );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free || dep.provider.0.as_ref() != provider::OPENCODE
+            }),
+            "the shipped example must not advertise OpenCode chat as free"
+        );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free || dep.base_url.host() != Some("opencode.ai")
+            }),
+            "the shipped example must not route free traffic to OpenCode through another adapter"
+        );
+        assert!(
+            parsed.deployments.iter().all(|dep| {
+                dep.billing != Billing::Free
+                    || dep.base_url.host() != Some("integrate.api.nvidia.com")
+            }),
+            "NVIDIA hosted trial endpoints are not general production-free routes"
+        );
+        for host in [
+            "freemodel.in",
+            "api.experientiallabs.ai",
+            "api.cloudflare.com",
+            "ai-gateway.kilo.ai",
+            "api.morphllm.com",
+        ] {
+            assert!(
+                parsed.deployments.iter().any(|dep| {
+                    dep.billing == Billing::Free && dep.base_url.host() == Some(host)
+                }),
+                "eligible free provider {host} must remain in the sample"
+            );
+        }
         // Structure and generic rules only. Temporary offers rotate, so this
         // permanent check must not pin deployment IDs, expiry dates, or exact
         // route counts; aliases and multiple legs are covered by the synthetic
-        // test below. The dated 2026-12-17 NIM status is audit evidence in
-        // docs/free-providers.md, not an automated guarantee.
+        // test below. Provider eligibility terms belong in the dated audit,
+        // not in a model-name or route-count assertion.
         for dep in parsed.deployments.iter() {
-            assert_eq!(dep.billing, Billing::Free, "{}", dep.id);
+            if dep.billing != Billing::Free {
+                continue;
+            }
             let family = dep
                 .shared_quota
                 .as_deref()
@@ -4134,16 +4304,6 @@ billing = "billed"
                 dep.id
             );
             assert_ne!(dep.base_url.host(), Some("openrouter.ai"), "{}", dep.id);
-            // A keyless OpenCode leg never carries a credential.
-            if dep.provider.0.as_ref() == provider::OPENCODE {
-                assert!(dep.credential.is_empty(), "{}", dep.id);
-                assert_eq!(
-                    dep.base_url.to_string(),
-                    provider::OPENCODE_BASE_URL,
-                    "{}",
-                    dep.id
-                );
-            }
         }
         // Morph Ultra: three free legs on one plan allowance. The USD guard
         // reads the account's `ultraDailyAllowance`; the abliterated model
@@ -4165,26 +4325,18 @@ billing = "billed"
                 .all(|dep| !dep.id.contains("abliterated")),
             "a metered Morph model is never a free leg"
         );
-        for (kind, catalog_url, shared_quota) in [
-            (
-                super::FreeCatalogKind::OpenCodeZen,
-                "https://opencode.ai/inference/v1/models",
-                "opencode-free",
-            ),
-            (
-                super::FreeCatalogKind::Kilo,
-                "https://ai-gateway.kilo.ai/api/v1/models",
-                "kilo-anonymous",
-            ),
-        ] {
-            let spec = parsed
-                .free_catalogs
-                .iter()
-                .find(|spec| spec.kind == kind)
-                .expect("runtime free-catalog source");
-            assert_eq!(spec.catalog_url, catalog_url);
-            assert_eq!(spec.shared_quota.as_deref(), Some(shared_quota));
-        }
+        let (kind, catalog_url, shared_quota) = (
+            super::FreeCatalogKind::Kilo,
+            "https://ai-gateway.kilo.ai/api/v1/models",
+            "kilo-anonymous",
+        );
+        let spec = parsed
+            .free_catalogs
+            .iter()
+            .find(|spec| spec.kind == kind)
+            .expect("runtime free-catalog source");
+        assert_eq!(spec.catalog_url, catalog_url);
+        assert_eq!(spec.shared_quota.as_deref(), Some(shared_quota));
         assert_eq!(
             parsed.credential_quotas["freemodel-key"].concurrent,
             Some(3)
@@ -4198,7 +4350,6 @@ billing = "billed"
         // Kilo anonymous: 200 requests/hour/IP [K2]; rpm=3 admits at most
         // 180/hour — the closest bound that never exceeds the real cap.
         assert_eq!(parsed.shared_quotas["kilo-anonymous"].rpm, Some(3));
-        assert_eq!(parsed.shared_quotas["nvidia-free"].rpm, Some(20));
         // Cloudflare free allocation: 10,000 neurons/day resetting 00:00 UTC
         // [CF1]. The most expensive configured lane charges ~0.291 neurons
         // per output token (qwen3.8-27b), so 30,000 tokens/day can never
@@ -6361,7 +6512,7 @@ billing = "free"
         assert!(glm.balance_consuming);
         assert!(
             !glm.billing.spends_money(),
-            "a marker only: still free to routing"
+            "still free in its billing class: the marker is read by the gate"
         );
         let deepseek = inventory
             .models
@@ -6450,6 +6601,98 @@ billing = "free"
         let advertised = inventory.advertised_without_free_leg();
         let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(names, ["no-allowance"]);
+    }
+
+    #[test]
+    fn a_hidden_restricted_model_is_not_reported_as_advertised_without_free_supply() {
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+
+[[server.key_policies]]
+key = "env:LLMUX_TEST_KEY"
+models = ["restricted-model"]
+free_only = true
+
+[[models]]
+name = "restricted-model"
+[[models.deployments]]
+id = "restricted-opencode"
+auth = "none"
+provider = "opencode"
+base_url = "https://opencode.ai/inference/openai/v1"
+upstream_model = "restricted-model"
+billing = "free"
+"#;
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        assert!(
+            advertised.is_empty(),
+            "hidden restricted supply is not advertised: {advertised:?}"
+        );
+    }
+
+    /// K: a `free` marker on a leg whose provider meter draws a prepaid
+    /// balance is money, so a free-only key has no structural free leg for
+    /// it — the server's 404 gate and the doctor's advertisement both read
+    /// this. An unmarked free leg keeps the name offered.
+    #[test]
+    fn balance_gate_a_metered_free_leg_is_no_structural_free_leg() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            std::env::set_var("LLMUX_CONFIG_BALANCE_GATE_KEY", "test-key");
+        });
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_BALANCE_GATE_KEY"]
+
+[[server.key_policies]]
+key = "env:LLMUX_CONFIG_BALANCE_GATE_KEY"
+models = ["metered", "plain"]
+free_only = true
+
+[[models]]
+name = "metered"
+[[models.deployments]]
+id = "metered-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "metered-upstream"
+billing = "free"
+balance_consuming = true
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+
+[[models]]
+name = "plain"
+[[models.deployments]]
+id = "plain-leg"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "plain-upstream"
+billing = "free"
+quota = { fixed = [ { unit = "tokens", max = 1000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" } ] }
+"#;
+        // The catalog and doctor report path counts a name advertised with
+        // no usable supply.
+        let inventory = ConfigInventory::parse(config).expect("the config loads");
+        let advertised = inventory.advertised_without_free_leg();
+        let names: Vec<_> = advertised.iter().map(|row| row.name.as_ref()).collect();
+        assert_eq!(names, ["metered"]);
+
+        // The server's 404 gate reads the same rule.
+        let runtime = RuntimeConfig::parse(config).expect("the runtime config loads");
+        let now = SystemTime::now();
+        assert!(
+            !runtime.has_structural_offered_leg("metered", now, |_| true, false),
+            "a leg that spends a prepaid balance is no structural free leg"
+        );
+        assert!(
+            runtime.has_structural_offered_leg("plain", now, |_| true, false),
+            "an unmarked free leg stays free supply"
+        );
     }
 
     /// A leg the provider table knows no class for is never a disagreement:

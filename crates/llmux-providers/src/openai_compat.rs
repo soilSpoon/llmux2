@@ -939,6 +939,17 @@ impl ProviderAdapter for OpenAiCompat {
                     request.headers_mut().insert(name, value);
                 }
             }
+            // The check-in and proof headers, when a check-in state exists.
+            // The slot is wired; the values come from the check-in procedure
+            // once it is analysed, so an empty list adds nothing.
+            for (name, value) in tracker.checkin_headers() {
+                if let (Ok(name), Ok(value)) = (
+                    http::header::HeaderName::from_bytes(name.as_bytes()),
+                    HeaderValue::from_str(&value),
+                ) {
+                    request.headers_mut().insert(name, value);
+                }
+            }
         }
         apply_auth(
             request.headers_mut(),
@@ -1012,6 +1023,17 @@ impl ProviderAdapter for OpenAiCompat {
 
     fn provider_error_code(&self, dep: &Deployment, error: &UpstreamError) -> Option<&'static str> {
         documented_provider_error_code(dep, error)
+    }
+
+    /// This adapter reports `DeploymentQuotaExhausted` only for a
+    /// provider-structured code that names one upstream model's allowance
+    /// (Alibaba's `AllocationQuota.FreeTierOnly`, DeepAI's `theos_insufficient`).
+    /// That allowance belongs to the exact supply unit the route identity
+    /// names, so every alias of it parks together. The scope is read from the
+    /// route identity (`pins_upstream_model`) and this adapter's own provider
+    /// kind, never from a provider, model or endpoint list.
+    fn deployment_quota_parks_supply_unit(&self, dep: &Deployment) -> bool {
+        dep.provider == self.kind && llmux_types::pins_upstream_model(dep)
     }
 
     fn observe_limits(&self, headers: &HeaderMap) -> Option<LimitObservation> {
@@ -1449,7 +1471,9 @@ fn classify_error_details(
         .filter(|_| details.is_null())
         .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64));
     match status.as_u16() {
-        _ if not_provisioned => UpstreamError::NotProvisioned,
+        _ if not_provisioned => UpstreamError::NotProvisioned {
+            detail: llmux_types::not_provisioned::PLAN,
+        },
         // A 402 whose code or message says the balance is spent (not a
         // quota window) is `BalanceSpent`, and the free-limit ledger parks
         // the credential (G6): "subscription" (case-insensitive, anywhere
@@ -1530,7 +1554,9 @@ fn classify_error_details(
         // so retrying the same request on this leg fails identically. Park the
         // leg only; the credential keeps serving sibling quotas and paid legs.
         429 if free_reason.as_deref() == Some("err_free_access_denied") => {
-            UpstreamError::NotProvisioned
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            }
         }
         429 => UpstreamError::RateLimited { retry_after: wait },
         // The provider refuses this client's protocol or app version (426,
@@ -1555,21 +1581,34 @@ fn classify_error_details(
                 .or_else(|| Some(next_utc_midnight(now))),
             body: body.clone(),
         },
-        // DeepAI Code refuses a client it cannot attest, or one it places on
-        // a network it does not serve: `machine_required`, `check_in_refused`,
-        // `machine_bound`, `network_bound`, and the 401 `not_available` (the
-        // provider classed this server's address as VPN or proxy traffic).
-        // The key is valid and no lane value repairs it: the gateway does
-        // not imitate the app's check-in or its proof headers, and it does
-        // not retry from the same address, so the leg parks until someone
-        // decides, with no retry and the key untouched.
+        // DeepAI Code refuses a client it cannot attest: `machine_required`
+        // and `check_in_refused`. The key is valid and no lane value repairs
+        // it. The check-in and proof headers are not implemented yet, so the
+        // leg parks with no retry and the key untouched, and the detail names
+        // what is missing so the park is not read as a plan refusal.
+        _status
+            if matches!(code, "machine_required" | "check_in_refused")
+                || matches!(kind, "machine_required" | "check_in_refused") =>
+        {
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::CHECKIN_PROOF_REQUIRED,
+            }
+        }
+        // DeepAI Code refuses a client it places on a network it does not
+        // serve, or one bound to another machine or network: `machine_bound`,
+        // `network_bound`, and the 401 `not_available` (the provider classed
+        // this server's address as VPN or proxy traffic). No check-in or
+        // proof header repairs that, so the leg parks until someone decides,
+        // with no retry and the key untouched.
         _status
             if deepai_refusal(code)
                 || deepai_refusal(kind)
                 || (status == StatusCode::UNAUTHORIZED
                     && matches!(code, "not_available" | "not_available_region")) =>
         {
-            UpstreamError::NotProvisioned
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            }
         }
         401 => UpstreamError::Auth { refreshable: true },
         // DeepAI Code reports its daily metered balance on the system lane as a
@@ -2665,7 +2704,10 @@ mod tests {
         // all, so this leg never serves until the config changes. Parking the
         // leg (not the credential) keeps sibling quotas and paid legs alive.
         let body = r#"{"error":{"message":"Free access denied.","type":"rate_limit_error","code":"free_rate_limited","metadata":{"reason":"err_free_access_denied","retryable":false,"buy_credits_url":"https://orcarouter.ai/billing"}}}"#;
-        assert!(matches!(classify(429, body), UpstreamError::NotProvisioned));
+        assert!(matches!(
+            classify(429, body),
+            UpstreamError::NotProvisioned { .. }
+        ));
     }
 
     #[test]
@@ -2843,7 +2885,9 @@ mod tests {
                 403,
                 r#"{"code":810000,"error":{"code":"no_api_allowance"}}"#,
             ),
-            UpstreamError::NotProvisioned
+            UpstreamError::NotProvisioned {
+                detail: llmux_types::not_provisioned::PLAN,
+            }
         ));
     }
 
@@ -2925,6 +2969,115 @@ mod tests {
             .headers
             .insert(header::USER_AGENT, HeaderValue::from_static("custom/1"));
         assert_eq!(build(&deployment).headers()[header::USER_AGENT], "custom/1");
+    }
+
+    /// A tracker that also carries a check-in state, standing in for the
+    /// check-in procedure whose values are not analysed yet.
+    struct CheckinTracker {
+        headers: Vec<(&'static str, String)>,
+    }
+
+    #[async_trait]
+    impl llmux_types::ClientVersionTracker for CheckinTracker {
+        fn header(&self) -> &'static str {
+            "x-deepai-code-theos"
+        }
+
+        fn current(&self) -> Option<Arc<str>> {
+            None
+        }
+
+        async fn refresh(&self) -> Result<Option<Arc<str>>, llmux_types::TrackerError> {
+            Ok(None)
+        }
+
+        fn checkin_headers(&self) -> Vec<(&'static str, String)> {
+            self.headers.clone()
+        }
+    }
+
+    /// The adapter carries the check-in and proof headers a tracker holds,
+    /// and nothing when it holds none. The slot is wired here; the values
+    /// are the check-in procedure's to supply.
+    #[test]
+    fn check_in_headers_from_the_tracker_are_sent_with_the_request() {
+        use futures_util::FutureExt;
+        use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
+        let tracker = Arc::new(CheckinTracker {
+            headers: vec![
+                ("x-deepai-code-proof", "proof-value".to_owned()),
+                ("x-deepai-code-machine", "machine-value".to_owned()),
+            ],
+        });
+        let adapter = OpenAiCompat::with_version_tracker(provider::DEEPAI_CODE, tracker);
+        let deployment = Deployment {
+            headers: HeaderMap::new(),
+            idx: DeploymentIdx(0),
+            id: "d".into(),
+            provider: adapter.kind().clone(),
+            credential: "key".into(),
+            base_url: "https://api.deepai.org/deepai_code".parse().unwrap(),
+            upstream_model: "m".into(),
+            strip_request_fields: Box::default(),
+            shared_quota: None,
+            priority: 0,
+            quota: QuotaSpec::default(),
+            timeout: Duration::from_secs(5),
+            max_context: None,
+            nonstream_max_output_tokens: None,
+            expires_at: None,
+            priority_boost: None,
+            priority_boost_until: None,
+            free_until: None,
+            free_until_source: None,
+            billing: Billing::Billed,
+            balance_consuming: false,
+            fallback: false,
+        };
+        let req = GatewayRequest {
+            format: InboundFormat::OpenAiChat,
+            model: "m".into(),
+            stream: false,
+            body: Bytes::from_static(br#"{"model":"m","messages":[]}"#),
+            est_input_tokens: 0,
+            anthropic_headers: HeaderMap::new(),
+            max_output_tokens: None,
+            context_overflow: None,
+            request_id: RequestId("r".into()),
+            end_user: None,
+            client_key: None,
+            image_count: 0,
+            free_only: false,
+            owned_subscription: false,
+        };
+        let auth = AuthMaterial::None;
+        let request = adapter
+            .build_request(&req, &deployment, &auth)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let headers = request.headers();
+        assert_eq!(headers["x-deepai-code-proof"], "proof-value");
+        assert_eq!(headers["x-deepai-code-machine"], "machine-value");
+        assert!(
+            !headers.contains_key("x-deepai-code-theos"),
+            "no lane, no header"
+        );
+
+        // No check-in state: nothing is added, so a deployment header by that
+        // name is left as configured.
+        let empty = OpenAiCompat::with_version_tracker(
+            provider::DEEPAI_CODE,
+            Arc::new(CheckinTracker {
+                headers: Vec::new(),
+            }),
+        );
+        let request = empty
+            .build_request(&req, &deployment, &auth)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(!request.headers().contains_key("x-deepai-code-proof"));
     }
 
     /// A tracker whose observed value the test moves by hand between builds,
@@ -3464,7 +3617,15 @@ mod tests {
             ),
             now,
         );
-        assert!(matches!(error, UpstreamError::NotProvisioned), "{error:?}");
+        assert!(
+            matches!(
+                error,
+                UpstreamError::NotProvisioned {
+                    detail: llmux_types::not_provisioned::PLAN
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     /// A refusal DeepAI Code ties to the client's machine or check-in
@@ -3477,11 +3638,23 @@ mod tests {
     fn deepai_code_machine_and_check_in_refusals_park_the_leg_without_a_retry() {
         let now = SystemTime::UNIX_EPOCH;
         for status in [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED] {
-            for body in [
-                r#"{"error":{"code":"machine_required","message":"Restart DeepAI Code."}}"#,
-                r#"{"error":{"type":"check_in_refused","message":"Check in again."}}"#,
-                r#"{"error":{"code":"machine_bound","message":"This key is bound to another machine."}}"#,
-                r#"{"error":{"code":"network_bound","message":"This key is bound to another network."}}"#,
+            for (body, detail) in [
+                (
+                    r#"{"error":{"code":"machine_required","message":"Restart DeepAI Code."}}"#,
+                    llmux_types::not_provisioned::CHECKIN_PROOF_REQUIRED,
+                ),
+                (
+                    r#"{"error":{"type":"check_in_refused","message":"Check in again."}}"#,
+                    llmux_types::not_provisioned::CHECKIN_PROOF_REQUIRED,
+                ),
+                (
+                    r#"{"error":{"code":"machine_bound","message":"This key is bound to another machine."}}"#,
+                    llmux_types::not_provisioned::PLAN,
+                ),
+                (
+                    r#"{"error":{"code":"network_bound","message":"This key is bound to another network."}}"#,
+                    llmux_types::not_provisioned::PLAN,
+                ),
             ] {
                 let error = classify_error(
                     status,
@@ -3489,8 +3662,11 @@ mod tests {
                     Bytes::from_static(body.as_bytes()),
                     now,
                 );
+                // The park is read apart by its detail: a check-in or proof
+                // refusal names what the gateway is missing, a machine or
+                // network binding stays a plain park.
                 assert!(
-                    matches!(error, UpstreamError::NotProvisioned),
+                    matches!(error, UpstreamError::NotProvisioned { detail: named } if named == detail),
                     "{status} {body}: {error:?}"
                 );
             }
@@ -4106,7 +4282,9 @@ mod tests {
                         Bytes::from_static(body.as_bytes()),
                         SystemTime::UNIX_EPOCH
                     ),
-                    UpstreamError::NotProvisioned
+                    UpstreamError::NotProvisioned {
+                        detail: llmux_types::not_provisioned::PLAN,
+                    }
                 ),
                 "{status} {body}"
             );

@@ -312,7 +312,7 @@ key_file = "/home/opc/llmux2/dashboard.key"  # bearer for /admin stats
 failure_ratio = 0.2                # new failures / new attempts per deployment
 min_attempts = 10                  # window floor for failure_ratio (default 10; 0 disables it)
 max_cooldowns = 2                  # more than this many cooling deployments
-max_disabled = 0                   # any disabled deployment alerts
+max_disabled = 0                   # any unexpected disabled deployment alerts
 ```
 
 The dashboard key is sent over plain HTTP only to loopback or to an IP address
@@ -329,6 +329,13 @@ behind a loopback forward such as
 `ssh -N -L 127.0.0.1:18090:192.168.1.20:8090 opc@host` with
 `listen = "127.0.0.1:18090"`; do not expose the key to plaintext network
 traffic.
+
+`max_disabled` counts unexpected disabled deployments and every
+`not_provisioned` deployment. A deployment disabled only as an intentional
+config park is excluded when `/admin/deployments` explicitly reports its
+nonempty credential, `credential_disabled_in_config: true`, and
+`credential_admin_enabled: false`; missing or unclear lifecycle fields keep
+the existing conservative count.
 
 `failure_ratio` compares new `failed_attempts + stream_errors` against new
 attempts (`routed + failed_attempts` — `routed` already counts requests that

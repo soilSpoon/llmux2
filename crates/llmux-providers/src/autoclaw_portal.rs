@@ -12,8 +12,9 @@ use bytes::Bytes;
 use http::{header, HeaderName, HeaderValue, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use llmux_types::{
-    http_client, is_https_or_loopback_http, jwt_exp, AuthError, AuthMaterial, AutoClawState,
-    CredentialSource, HttpClient, AUTOCLAW_AGENT_REFRESH_PATH, AUTOCLAW_REFRESH_PATH,
+    http_client, is_https_or_loopback_http, jwt_exp, AccountIdentity, AuthError, AuthMaterial,
+    AutoClawState, CredentialSource, HttpClient, AUTOCLAW_AGENT_REFRESH_PATH,
+    AUTOCLAW_REFRESH_PATH,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -190,6 +191,16 @@ impl CredentialSource for AutoClawPortalSource {
 
     async fn refresh(&self) -> Result<(), AuthError> {
         self.inner.refresh().await
+    }
+
+    /// The state file and the app id name the AutoClaw account; the access and
+    /// refresh tokens inside the file rotate.
+    fn account_identity(&self) -> Option<AccountIdentity> {
+        Some(AccountIdentity::from_coordinates([
+            "autoclaw".to_owned(),
+            self.inner.config.state_path.display().to_string(),
+            self.inner.config.app_id.clone(),
+        ]))
     }
 }
 
