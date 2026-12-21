@@ -725,6 +725,49 @@ impl LegStateFile {
         Ok(dropped)
     }
 
+    /// Drop the auth history a request at `served_at` proved stale: the
+    /// credential served a request, so every row naming it that still ended
+    /// by time was a refusal before that success, and its renewal count
+    /// belongs to a window that is over. Rows waiting for their recovery
+    /// signal (no `parked_until`) stay: only a person ends those. A row
+    /// observed after the success is a newer refusal and stays too, so a
+    /// refusal the routing saw after this write cannot be erased by it.
+    /// `credential` names the key; `None` is a nameless leg, whose own row
+    /// is the only one the success proves. One lock, one read and one
+    /// write; nothing is written when no row matches, and a file that does
+    /// not parse is an error, never overwritten.
+    pub fn drop_lapsed_auth_rows_of(
+        path: &std::path::Path,
+        id: &str,
+        credential: Option<&str>,
+        served_at: SystemTime,
+    ) -> std::io::Result<usize> {
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        let before = file.auth.len() + file.leg.len();
+        let same_key = |row_credential: Option<&str>, row_id: &str| match credential {
+            Some(credential) => row_credential == Some(credential),
+            None => row_credential.is_none() && row_id == id,
+        };
+        file.auth.retain(|row| {
+            !(same_key(row.credential.as_deref(), &row.id)
+                && row.parked_until.is_some()
+                && row.observed_at <= served_at)
+        });
+        file.leg.retain(|row| {
+            !(row.state == LegState::Parked
+                && row.park_reason() == Some(ParkReason::Auth)
+                && same_key(row.credential.as_deref(), &row.id)
+                && row.parked_until.is_some()
+                && row.observed_at <= served_at)
+        });
+        let dropped = before - (file.auth.len() + file.leg.len());
+        if dropped > 0 {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(dropped)
+    }
+
     /// Record credential-auth park rows in the file at `path`, apart from
     /// the legs' own rows. One lock, one read and one write; a new row
     /// never shortens the auth park already in the file. Returns the row the

@@ -567,6 +567,17 @@ const PARK_WRITE_ATTEMPTS: u8 = 2;
 enum ParkOperation {
     Row(ParkRow),
     ClearAuth(String),
+    /// A request proved the leg's credential serves again. The writer drops
+    /// the auth rows that still ended by time and were observed before this
+    /// request, so a refusal after the success starts the key's first
+    /// window instead of renewing a window that is over. A row waiting for
+    /// its recovery signal stays: only a person ends it, and a refusal
+    /// observed after this instant stays too.
+    AuthRecovered {
+        id: String,
+        credential: Option<String>,
+        served_at: SystemTime,
+    },
 }
 
 impl ParkOperation {
@@ -574,6 +585,9 @@ impl ParkOperation {
         match self {
             Self::Row(row) => &row.id,
             Self::ClearAuth(credential) => credential,
+            Self::AuthRecovered { id, credential, .. } => {
+                credential.as_deref().unwrap_or(id)
+            }
         }
     }
 }
@@ -795,6 +809,11 @@ struct ParkLane {
     next_seq: AtomicU64,
     /// The sequence of the latest successful auth clear, by credential key.
     auth_cleared: Mutex<HashMap<String, u64>>,
+    /// Credential keys this process knows hold an auth park row that ends
+    /// by time, so a success on that key has history to reset. Set when the
+    /// row is submitted or read from the file, cleared when the recovery
+    /// write removes the rows; a success on a key without it costs no write.
+    auth_history: Mutex<HashSet<String>>,
     /// Every row this lane reported lost, for tests: stderr cannot be
     /// read back under the test harness.
     #[cfg(test)]
@@ -817,6 +836,7 @@ impl ParkLanes {
                 auth_clear_pending: Mutex::new(HashMap::new()),
                 next_seq: AtomicU64::new(1),
                 auth_cleared: Mutex::new(HashMap::new()),
+                auth_history: Mutex::new(HashSet::new()),
                 #[cfg(test)]
                 lost: Mutex::new(Vec::new()),
             })
@@ -837,10 +857,10 @@ impl ParkLane {
     ) -> bool {
         let pending_key = match &operation {
             ParkOperation::Row(row) => auth_pending_key_for_row(row),
-            ParkOperation::ClearAuth(_) => None,
+            ParkOperation::ClearAuth(_) | ParkOperation::AuthRecovered { .. } => None,
         };
         let clear_key = match &operation {
-            ParkOperation::Row(_) => None,
+            ParkOperation::Row(_) | ParkOperation::AuthRecovered { .. } => None,
             ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
         };
         let server_5xx_key = match &operation {
@@ -861,6 +881,23 @@ impl ParkLane {
         }
         if let Some(key) = &server_5xx_key {
             Self::count_pending(&self.server_5xx_pending, key);
+        }
+        // A row that ends by time is history a later success must reset; a
+        // row waiting for its recovery signal is a person's call and stays.
+        // An admin clear drops every row of its credential, so no success
+        // has anything left to reset there.
+        match &operation {
+            ParkOperation::Row(row)
+                if row.reason == ParkReason::Auth && row.until.is_some() =>
+            {
+                if let Some(key) = auth_pending_key_for_row(row) {
+                    self.mark_auth_history(&key);
+                }
+            }
+            ParkOperation::ClearAuth(credential) => {
+                self.clear_auth_history(&auth_pending_key("", Some(credential)));
+            }
+            _ => {}
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         if let Some(key) = &server_5xx_key {
@@ -948,6 +985,7 @@ impl ParkLane {
                 let key = auth_pending_key("", Some(credential));
                 Self::untrack_pending(&self.auth_clear_pending, &key);
             }
+            ParkOperation::AuthRecovered { .. } => {}
         }
     }
 
@@ -967,6 +1005,27 @@ impl ParkLane {
             .unwrap_or_else(|err| err.into_inner());
         let previous = cleared.get(&key).copied().unwrap_or(0);
         cleared.insert(key, seq.max(previous));
+    }
+
+    fn mark_auth_history(&self, key: &str) {
+        self.auth_history
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(key.to_owned());
+    }
+
+    fn clear_auth_history(&self, key: &str) {
+        self.auth_history
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(key);
+    }
+
+    fn auth_history(&self, key: &str) -> bool {
+        self.auth_history
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(key)
     }
 
     fn auth_write_pending(&self, key: &str) -> bool {
@@ -1195,6 +1254,30 @@ impl BalanceSpentWriter {
     /// that task, one line per row.
     ///
     /// The reason is written with the row, except for a 5xx park (see
+    /// Queue the reset a request proved: the request on `id` served, so
+    /// the credential's auth rows that still end by time are history of a
+    /// window that is over. A refusal after this instant starts a first
+    /// window instead of renewing one. Only a key this process knows holds
+    /// such a row pays for the write; a success on a key never refused
+    /// queues nothing.
+    fn record_auth_recovery_if_historic(&self, id: &str, credential: &str) -> bool {
+        let lane = self.lanes.lane(&self.path);
+        let credential = (!credential.is_empty()).then_some(credential);
+        let key = auth_pending_key(id, credential);
+        if !lane.auth_history(&key) {
+            return false;
+        }
+        lane.submit(
+            &self.path,
+            ParkOperation::AuthRecovered {
+                id: id.to_owned(),
+                credential: credential.map(str::to_owned),
+                served_at: SystemTime::now(),
+            },
+            None,
+        )
+    }
+
     /// [`write_batch`](Self::write_batch)).
     fn record(
         &self,
@@ -1367,6 +1450,24 @@ impl BalanceSpentWriter {
                     flush(&self.path, &mut leg_rows, &mut auth_rows, &mut slots)?;
                     llmux_types::LegStateFile::drop_auth_rows_of(&self.path, credential)?;
                     lane.mark_auth_cleared(credential, queued.seq);
+                }
+                ParkOperation::AuthRecovered {
+                    id,
+                    credential,
+                    served_at,
+                } => {
+                    // The success is newer than every refusal this batch
+                    // holds: its row is written first, then removed as the
+                    // stale window it is. A refusal queued after the success
+                    // is a later row, written after this clear.
+                    flush(&self.path, &mut leg_rows, &mut auth_rows, &mut slots)?;
+                    llmux_types::LegStateFile::drop_lapsed_auth_rows_of(
+                        &self.path,
+                        id,
+                        credential.as_deref(),
+                        *served_at,
+                    )?;
+                    lane.clear_auth_history(&auth_pending_key(id, credential.as_deref()));
                 }
             }
         }
@@ -1980,7 +2081,12 @@ impl Executor {
         // One park representation: the state file's parked rows land in
         // the same slot `park_budget_guard` and `budget_parked_until`
         // use, so routing and `deployment_available` agree.
-        Self::install_file_parks(&bindings, &cfg.deployments, &leg_state_file);
+        Self::install_file_parks(
+            &bindings,
+            &cfg.deployments,
+            &leg_state_file,
+            cfg.server.leg_state_path.as_deref(),
+        );
         // Free-limit ledgers (G6): one per `[[ledger]]` row. A deployment
         // draws on the row naming it, else its `shared_quota` family (the
         // existing grouping key: no second one), else its credential.
@@ -2678,7 +2784,14 @@ impl Executor {
     /// Park every leg the file marks `parked`, and clear the file's park on
     /// every other leg the file names. Only the park this file installed is
     /// cleared: a budget-guard or spent-balance park on the same leg stays.
-    fn install_file_parks(bindings: &[Binding], deployments: &[Deployment], file: &LegStateFile) {
+    /// `state_path` is the file these rows were read from, when the build
+    /// names one; its timed auth rows are the history a later success resets.
+    fn install_file_parks(
+        bindings: &[Binding],
+        deployments: &[Deployment],
+        file: &LegStateFile,
+        state_path: Option<&std::path::Path>,
+    ) {
         for row in &file.leg {
             let Some(idx) = deployments.iter().position(|dep| dep.id.as_ref() == row.id) else {
                 continue;
@@ -2721,6 +2834,29 @@ impl Executor {
                 bindings[idx]
                     .auth_parked_until
                     .fetch_max(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
+            }
+        }
+        // A row that ends by time is history a later success resets; a row
+        // waiting for its recovery signal is a person's call and stays.
+        if let Some(path) = state_path {
+            let lane = park_lanes().lane(path);
+            for row in &file.auth {
+                if row.parked_until.is_some() {
+                    lane.mark_auth_history(&auth_pending_key(
+                        &row.id,
+                        row.credential.as_deref(),
+                    ));
+                }
+            }
+            for row in &file.leg {
+                if row.parked_until.is_some()
+                    && row.park_reason() == Some(ParkReason::Auth)
+                {
+                    lane.mark_auth_history(&auth_pending_key(
+                        &row.id,
+                        row.credential.as_deref(),
+                    ));
+                }
             }
         }
     }
@@ -2868,6 +3004,31 @@ impl Executor {
             if let Some(path) = self.leg_state_path.as_deref() {
                 if reconcile_file_backed_server_5xx_park(path, id, binding, row) {
                     changed += 1;
+                }
+            }
+        }
+        // Remember which keys hold an auth row that still ends by time: a
+        // success on one of them has a streak to reset. The rows are the
+        // file's, so this covers a restart and a poll, and a row still
+        // waiting in this process's writer is marked at submit instead.
+        if let Some(path) = self.leg_state_path.as_deref() {
+            let lane = park_lanes().lane(path);
+            for row in &file.auth {
+                if row.parked_until.is_some() {
+                    lane.mark_auth_history(&auth_pending_key(
+                        &row.id,
+                        row.credential.as_deref(),
+                    ));
+                }
+            }
+            for row in &file.leg {
+                if row.parked_until.is_some()
+                    && row.park_reason() == Some(ParkReason::Auth)
+                {
+                    lane.mark_auth_history(&auth_pending_key(
+                        &row.id,
+                        row.credential.as_deref(),
+                    ));
                 }
             }
         }
