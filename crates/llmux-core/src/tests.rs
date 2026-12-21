@@ -12867,7 +12867,7 @@ async fn a_refusal_observed_inside_the_window_repeats_it_even_written_late() {
     .await;
     executor.set_leg_state_path(path.clone());
     // A window short enough that the held write lands after its end.
-    executor.ledger_recheck = Duration::from_millis(500);
+    executor.ledger_recheck = Duration::from_secs(1);
     let end = SystemTime::now() + executor.ledger_recheck;
     let seen = SystemTime::now();
     let mut file = llmux_types::LegStateFile::default();
@@ -12901,10 +12901,15 @@ async fn a_refusal_observed_inside_the_window_repeats_it_even_written_late() {
     );
     // The refusal was observed now, inside the window; only its write is
     // late, because the queue held it past the window's end.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
     let writer = executor.balance_spent_writer().expect("a state writer");
     writer.write_batch(&rows).unwrap();
-    lane.drain(path.clone(), receiver);
+    // The held rows are now committed by the batch above. Put the lane back
+    // the way it was taken, so the test leaves no half-drained task behind:
+    // `drain` waits on the queue, and must not run on the test's runtime
+    // thread.
+    *lane.receiver.lock().unwrap_or_else(|err| err.into_inner()) = Some(receiver);
+    *lane.draining.lock().unwrap_or_else(|err| err.into_inner()) = false;
     let file = llmux_types::LegStateFile::load(&path).unwrap();
     let row = file
         .auth("dep0")
