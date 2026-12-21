@@ -12938,7 +12938,7 @@ async fn a_refusal_observed_inside_the_window_repeats_it_even_written_late() {
 async fn a_queued_refusal_cannot_restore_a_park_an_admin_cleared() {
     let dir = tempfile::tempdir().unwrap();
     let path = state_file(&dir);
-    let (executor, _adapter, _credential, _server) = fixture_full(
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
         Vec::new(),
         false,
         [None; 3],
