@@ -12928,6 +12928,75 @@ async fn a_refusal_observed_inside_the_window_repeats_it_even_written_late() {
     );
 }
 
+/// A request that succeeds after the credential's park lapsed proves the
+/// key works again: the next refusal starts a new streak instead of
+/// renewing the window that already ended. The file keeps the lapsed row
+/// across the recovery, so without a reset on the success three refusals
+/// spread over successes park the credential until a person acts.
+#[tokio::test]
+async fn a_successful_recheck_starts_a_fresh_refusal_streak() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    // dep0 and dep1 share "first". Each has one renewal behind it and a
+    // window that has lapsed, so one more renewal would wait for a person.
+    let seen = SystemTime::now() - Duration::from_secs(2 * 3_600);
+    let end = SystemTime::now() - Duration::from_secs(3_600);
+    let mut file = llmux_types::LegStateFile::default();
+    for id in ["dep0", "dep1"] {
+        let mut row = llmux_types::leg_state::AuthRow::parked(id, Some(end), seen);
+        row.credential = Some("first".into());
+        row.upstream_model = Some("model".into());
+        row.rechecks = llmux_types::leg_state::AUTH_PARK_RECHECK_LIMIT - 1;
+        file.auth.push(row);
+    }
+    std::fs::write(&path, file.to_toml()).unwrap();
+    executor.set_leg_state_path(path.clone());
+    executor.sync_leg_state(&file);
+
+    // The re-check succeeds: dep0 serves the request.
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    super::park_writes_idle(&path).await;
+
+    // A later re-check is refused again.
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::Auth { refreshable: false });
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep2",
+        "the refused credential falls back to another one"
+    );
+    super::park_writes_idle(&path).await;
+
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.auth("dep0").expect("the later refusal is recorded");
+    assert_eq!(
+        row.rechecks, 0,
+        "a success between refusals starts a new streak: {row:?}"
+    );
+    assert!(
+        row.parked_until.is_some(),
+        "the new streak ends at its own re-check instead of waiting for a person: {row:?}"
+    );
+}
+
 /// Auth and cooldown parks of one leg are independent rows. Recovering
 /// the credential must not erase the leg's own unexpired cooldown.
 #[tokio::test]
