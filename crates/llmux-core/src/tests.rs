@@ -12928,6 +12928,69 @@ async fn a_refusal_observed_inside_the_window_repeats_it_even_written_late() {
     );
 }
 
+/// A reload is not an upstream outcome, and a request that was already in
+/// flight through it keeps the routing generation it started on. A refusal
+/// that request observes after the reload's read is written by the retired
+/// generation; with polling off nothing later reads the file, so the
+/// serving generation must see the same park or it keeps routing to a
+/// credential that was refused.
+#[tokio::test]
+async fn a_late_auth_park_closes_the_generation_a_reload_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    // One renewal behind each leg of "first" and a window that has lapsed:
+    // the next refusal is the one whose row waits for a person instead of
+    // ending by time.
+    let seen = SystemTime::now() - Duration::from_secs(2 * 3_600);
+    let end = SystemTime::now() - Duration::from_secs(3_600);
+    let mut file = llmux_types::LegStateFile::default();
+    for id in ["dep0", "dep1"] {
+        let mut row = llmux_types::leg_state::AuthRow::parked(id, Some(end), seen);
+        row.credential = Some("first".into());
+        row.upstream_model = Some("model".into());
+        row.rechecks = llmux_types::leg_state::AUTH_PARK_RECHECK_LIMIT - 1;
+        file.auth.push(row);
+    }
+    std::fs::write(&path, file.to_toml()).unwrap();
+    executor.set_leg_state_path(path.clone());
+    executor.sync_leg_state(&file);
+    // The window the refusal will be observed inside ends at once, so only
+    // the row it commits, with no end, can keep the leg closed.
+    executor.ledger_recheck = Duration::ZERO;
+    // An unchanged reload reads this same file and publishes a new
+    // generation over the same state domain.
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, None);
+    rebuilt.set_leg_state_path(path.clone());
+    rebuilt.adopt_runtime_usage(&executor);
+    // The reload's wake-up poll applies the file it read: the row has
+    // lapsed, so the new generation still routes to the credential.
+    rebuilt.sync_leg_state(&file);
+    assert!(rebuilt.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // The request that started the retry before the reload returns its
+    // fatal refusal after it. The retired generation holds the observation;
+    // the writer commits the untimed row and must close the serving one.
+    executor.park_credential_auth("first");
+    super::park_writes_idle(&path).await;
+    assert!(
+        !rebuilt.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the refusal the retired generation observed closes the serving generation"
+    );
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+}
+
 /// An admin re-enable is a person's decision made when it is made, not
 /// when its file deletion commits. A refusal already waiting in the writer
 /// when the admin clears the live slot must not put its untimed park back
