@@ -12928,6 +12928,89 @@ async fn a_refusal_observed_inside_the_window_repeats_it_even_written_late() {
     );
 }
 
+/// An admin re-enable is a person's decision made when it is made, not
+/// when its file deletion commits. A refusal already waiting in the writer
+/// when the admin clears the live slot must not put its untimed park back
+/// after the clear: the row it would write is deleted by that clear anyway,
+/// and with polling off nothing later re-reads the file, so the leg the
+/// admin opened would stay closed until the next restart.
+#[tokio::test]
+async fn a_queued_refusal_cannot_restore_a_park_an_admin_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    // One renewal behind each leg of "first" and a window that has lapsed:
+    // the next refusal is the one whose row waits for a person instead of
+    // ending by time.
+    let seen = SystemTime::now() - Duration::from_secs(2 * 3_600);
+    let end = SystemTime::now() - Duration::from_secs(3_600);
+    let mut file = llmux_types::LegStateFile::default();
+    for id in ["dep0", "dep1"] {
+        let mut row = llmux_types::leg_state::AuthRow::parked(id, Some(end), seen);
+        row.credential = Some("first".into());
+        row.upstream_model = Some("model".into());
+        row.rechecks = llmux_types::leg_state::AUTH_PARK_RECHECK_LIMIT - 1;
+        file.auth.push(row);
+    }
+    std::fs::write(&path, file.to_toml()).unwrap();
+    executor.set_leg_state_path(path.clone());
+    executor.sync_leg_state(&file);
+    // Hold the writer so the refusal and the clear wait as their own
+    // batches, in the order they were decided.
+    let lane = super::park_lanes().lane(&path);
+    *lane.draining.lock().unwrap_or_else(|err| err.into_inner()) = true;
+    let mut receiver = lane
+        .receiver
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+        .unwrap();
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    let mut refusal = Vec::new();
+    while let Ok(queued) = receiver.try_recv() {
+        refusal.push(queued);
+    }
+    assert_eq!(
+        refusal.len(),
+        2,
+        "one auth row per leg of the refused credential"
+    );
+    // A person re-enables the credential while that batch waits: the live
+    // slot is cleared now, the file deletion is queued behind the refusal.
+    assert!(executor.set_credential_disabled("first", false));
+    let mut clear = Vec::new();
+    while let Ok(queued) = receiver.try_recv() {
+        clear.push(queued);
+    }
+    assert_eq!(clear.len(), 1, "the re-enable queues its file removal");
+    let writer = executor.balance_spent_writer().expect("a state writer");
+    writer.write_batch(&refusal).expect("the refusal batch commits");
+    writer.write_batch(&clear).expect("the clear batch commits");
+    // Put the lane back the way it was taken, so the test leaves no
+    // half-drained task behind.
+    *lane.receiver.lock().unwrap_or_else(|err| err.into_inner()) = Some(receiver);
+    *lane.draining.lock().unwrap_or_else(|err| err.into_inner()) = false;
+    // No poll runs: the file deletion by itself cannot reopen the leg.
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the admin re-enable outranks the refusal that was waiting before it"
+    );
+    assert!(executor.deployment_available(DeploymentIdx(1), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
 /// A request that succeeds after the credential's park lapsed proves the
 /// key works again: the next refusal starts a new streak instead of
 /// renewing the window that already ended. The file keeps the lapsed row
