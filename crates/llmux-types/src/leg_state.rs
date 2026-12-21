@@ -1660,6 +1660,149 @@ observed_at = 2026-12-04T00:00:00Z
         );
     }
 
+    fn auth_row(
+        id: &str,
+        credential: &str,
+        until: Option<SystemTime>,
+        observed_at: SystemTime,
+    ) -> AuthRow {
+        let mut row = AuthRow::parked(id, until, observed_at);
+        row.credential = Some(credential.to_owned());
+        row
+    }
+
+    /// Each refusal in a window that had already ended is a renewal: a
+    /// credential refused in three consecutive windows stops ending its
+    /// park by time and waits for its removal.
+    #[test]
+    fn a_credential_refused_in_lapsed_windows_stops_parking_by_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        // The first refusal parks the leg for one re-check window.
+        let end = seen + window;
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "dead-key", Some(end), seen)],
+        )
+        .unwrap();
+        // Two more refusals, each at least one full window after the
+        // previous end: the key was tried again after its park and refused
+        // again both times.
+        for observed in [
+            end + Duration::from_secs(1),
+            end + window + Duration::from_secs(2),
+        ] {
+            LegStateFile::extend_auth_park_all(
+                &path,
+                vec![auth_row(
+                    "dep",
+                    "dead-key",
+                    Some(observed + window),
+                    observed,
+                )],
+            )
+            .unwrap();
+        }
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.auth("dep").unwrap();
+        assert_eq!(
+            row.parked_until, None,
+            "a key refused in three windows waits for its recovery signal"
+        );
+    }
+
+    /// A refusal inside the open window repeats the park; it is not a
+    /// renewal, so it must not bring the untimed park one refusal closer.
+    #[test]
+    fn a_refusal_inside_the_open_auth_window_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "dead-key", Some(seen + window), seen)],
+        )
+        .unwrap();
+        // While the window is open, the credential is refused again, and
+        // the park extends from that refusal.
+        let repeat = seen + Duration::from_secs(600);
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "dead-key", Some(repeat + window), repeat)],
+        )
+        .unwrap();
+        // One refusal after the window ended: still timed.
+        let lapsed = repeat + window + Duration::from_secs(1);
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "dead-key", Some(lapsed + window), lapsed)],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert!(
+            file.auth("dep").unwrap().parked_until.is_some(),
+            "one lapsed-window refusal is below the limit, so the park still ends by time: {:?}",
+            file.auth("dep").unwrap()
+        );
+        // The second refusal after a lapsed window is the limit.
+        let lapsed_again = lapsed + window + Duration::from_secs(1);
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row(
+                "dep",
+                "dead-key",
+                Some(lapsed_again + window),
+                lapsed_again,
+            )],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(
+            file.auth("dep").unwrap().parked_until,
+            None,
+            "two lapsed-window refusals reach the limit"
+        );
+    }
+
+    /// The recovery signal of an untimed auth park is the row's removal,
+    /// and a credential's clear removes no other credential's rows.
+    #[test]
+    fn only_the_removal_of_an_untimed_auth_row_recovers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        let dead = auth_row("dep", "dead-key", None, seen);
+        let live = auth_row("dep2", "live-key", None, seen);
+        LegStateFile::extend_auth_park_all(&path, vec![dead.clone(), live.clone()]).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.auth("dep"), Some(&dead));
+        // A later refusal is the same state: no end comes back.
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row(
+                "dep",
+                "dead-key",
+                Some(seen + window),
+                seen + Duration::from_secs(3_600),
+            )],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.auth("dep").unwrap().parked_until, None);
+        // An admin re-enable of the dead key drops its rows only.
+        assert_eq!(
+            LegStateFile::drop_auth_rows_of(&path, "dead-key").unwrap(),
+            1
+        );
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.auth("dep"), None);
+        assert_eq!(file.auth("dep2"), Some(&live));
+    }
+
     #[test]
     fn an_empty_or_missing_file_is_no_park() {
         assert_eq!(LegStateFile::parse("").unwrap().0, LegStateFile::default());

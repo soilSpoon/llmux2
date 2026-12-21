@@ -12676,6 +12676,76 @@ async fn a_new_auth_row_added_during_polling_closes_the_leg() {
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
 }
 
+/// Three parks of one credential whose windows each ended and were
+/// refused again stop parking by time: the row waits for its removal, and
+/// a poll and a rebuild keep the leg closed.
+#[tokio::test]
+async fn a_credential_refused_in_three_lapsed_windows_parks_until_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let mut file = llmux_types::LegStateFile::default();
+    std::fs::write(&path, file.to_toml()).unwrap();
+    executor.set_leg_state_path(path.clone());
+    for attempt in 1..=3 {
+        assert_eq!(executor.park_credential_auth("first"), 2);
+        super::park_writes_idle(&path).await;
+        file = llmux_types::LegStateFile::load(&path).unwrap();
+        let row = file.auth("dep0").unwrap().clone();
+        if attempt < 3 {
+            assert!(
+                row.parked_until.is_some(),
+                "attempt {attempt} parks for its re-check window: {row:?}"
+            );
+            // The window lapses, the leg takes an attempt again, and the
+            // credential is refused again.
+            let mut lapsed = row;
+            lapsed.parked_until = Some(SystemTime::now() - Duration::from_secs(1));
+            file.upsert_auth(lapsed);
+            std::fs::write(&path, file.to_toml()).unwrap();
+            executor.sync_leg_state(&file);
+        }
+    }
+    let row = file.auth("dep0").unwrap();
+    assert_eq!(
+        row.parked_until, None,
+        "three refused windows wait for the row's removal: {row:?}"
+    );
+    executor.sync_leg_state(&file);
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    let rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(file.clone()));
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+    // The recovery signal: an admin re-enable clears the credential and
+    // its rows leave the file.
+    assert!(executor.set_credential_disabled("first", false));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .auth("dep0")
+        .is_some()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the credential's auth row remained after 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
 /// Auth and cooldown parks of one leg are independent rows. Recovering
 /// the credential must not erase the leg's own unexpired cooldown.
 #[tokio::test]
