@@ -201,20 +201,33 @@ struct Binding {
     /// none. The park lapses by itself once the wall clock reaches it. Shared
     /// so a test seam can land a park at an exact point in the request.
     budget_parked_until: Arc<AtomicU64>,
+    /// End of the automatic free-leg 5xx park as nanoseconds since the Unix
+    /// epoch; 0 is none. Kept apart from the budget guard and free ledger:
+    /// their parks belong to the generation that measured them, while this
+    /// outcome belongs to the upstream leg across a rebuild.
+    server_5xx_parked_until: Arc<AtomicU64>,
+    /// Version of the automatic 5xx park outcome. It changes even when the
+    /// new deadline is hidden by an equal or longer one, so a release can
+    /// tell a newer outcome apart from the park it decided to clear.
+    server_5xx_park_version: Arc<AtomicU64>,
+    /// Serializes automatic 5xx park publication with file-backed release.
+    /// The atomic above remains the hot-path read; this lock is held only
+    /// while a park outcome or a release decision commits.
+    server_5xx_park_write_lock: Arc<Mutex<()>>,
     /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
     /// park of a free leg. Reset by a success or any other outcome.
-    consecutive_5xx: AtomicU32,
+    consecutive_5xx: Arc<AtomicU32>,
     resetless_402: Option<Arc<Resetless402>>,
     /// The park the runtime leg state file installed, as nanoseconds since
     /// the Unix epoch; 0 is none. The runtime also writes it for a cause
     /// whose row a relist clears (gone): the row and this slot are then
     /// one park until a poll no longer sees the row. Kept apart from
     /// budget_parked_until, which the budget guard, a spent balance and
-    /// the file all write: a poll that no longer sees the file's park
+    /// the free ledger write: a poll that no longer sees the file's park
     /// clears only its own.
     file_parked_until: Arc<AtomicU64>,
     /// The end of the auth park, as nanoseconds since the Unix epoch; 0 is
-    /// none. Kept apart from both slots above: an auth failure is about the
+    /// none. Kept apart from the slots above: an auth failure is about the
     /// credential, so its park ends when an admin re-enables the credential
     /// or its row leaves the leg state file, without touching a budget,
     /// balance or check-in park on the same leg. Such a leg is closed, not
@@ -327,13 +340,15 @@ impl Binding {
     }
 
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
-        // Two slots, two owners: the budget guard, a spent balance and the
-        // free ledger write `budget_parked_until`; the runtime leg state
-        // file writes `file_parked_until`. A leg is parked until the later
-        // of the two, so dropping one park never ends the other's.
+        // Three slots, three owners: the budget guard, a spent balance and
+        // the free ledger write `budget_parked_until`; the automatic free-leg
+        // 5xx path writes `server_5xx_parked_until`; the runtime leg state
+        // file writes `file_parked_until`. A leg is parked until the latest
+        // of them, so dropping one park never ends another's.
         let until = self
             .budget_parked_until
             .load(Ordering::Relaxed)
+            .max(self.server_5xx_parked_until.load(Ordering::Relaxed))
             .max(self.file_parked_until.load(Ordering::Relaxed));
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
@@ -554,6 +569,112 @@ fn auth_write_pending(path: &std::path::Path, key: &str) -> bool {
     park_lanes().lane(path).auth_write_pending(key)
 }
 
+/// Whether an automatic 5xx park row for this leg is waiting to be written.
+fn server_5xx_write_pending(path: &std::path::Path, id: &str) -> bool {
+    park_lanes().lane(path).server_5xx_write_pending(id)
+}
+
+/// Whether an automatic 5xx park row for this leg reached the state file in
+/// this process.
+fn server_5xx_write_committed(path: &std::path::Path, id: &str) -> bool {
+    park_lanes().lane(path).server_5xx_write_committed(id)
+}
+
+/// Whether the state file can own or retract the automatic 5xx park now.
+/// A row still waiting in the writer is newer than the file snapshot, and
+/// a row that never committed must not lose its in-memory park. Once the
+/// latest row commits, the file slot is authoritative whether that row is
+/// present or was dropped by hand.
+fn server_5xx_file_can_release(path: &std::path::Path, id: &str) -> bool {
+    !server_5xx_write_pending(path, id) && server_5xx_write_committed(path, id)
+}
+
+#[cfg(test)]
+type Server5xxReleaseTestGate = (
+    std::path::PathBuf,
+    String,
+    Arc<std::sync::Barrier>,
+    Arc<std::sync::Barrier>,
+);
+
+#[cfg(test)]
+static SERVER_5XX_RELEASE_TEST_GATE: std::sync::Mutex<Vec<Server5xxReleaseTestGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Apply the state file's authority over the automatic 5xx park inside its
+/// write critical section, as one decision with the outcome version: a
+/// threshold crossing is a newer outcome even when its deadline does not
+/// change the atomic because an equal or longer park is already present.
+/// Once the leg's latest row has committed, the file is the authority. A
+/// reasonless row is that automatic park itself, so the shared slot
+/// converges to the row's end: an operator shortening it is a partial
+/// recovery, and a generation still serving shares the same end. The row's
+/// absence is the full recovery. Any other parked row — a legacy auth row
+/// or a longer manual park — can carry the automatic outcome merged under
+/// its own reason, so the slot cannot converge to it and is simply kept. A row
+/// still waiting in the writer, or one that never committed, is newer than
+/// this snapshot and decides nothing.
+fn reconcile_file_backed_server_5xx_park(
+    _path: &std::path::Path,
+    _id: &str,
+    binding: &Binding,
+    row: Option<&llmux_types::LegRow>,
+) -> bool {
+    let version = binding.server_5xx_park_version.load(Ordering::SeqCst);
+    let _write = binding
+        .server_5xx_park_write_lock
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if binding.server_5xx_park_version.load(Ordering::SeqCst) != version
+        || !server_5xx_file_can_release(_path, _id)
+    {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        let gate = SERVER_5XX_RELEASE_TEST_GATE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .find(|(gate_path, gate_id, _, _)| gate_path == _path && gate_id == _id)
+            .map(|(_, _, entered, resume)| (entered.clone(), resume.clone()));
+        if let Some((entered, resume)) = gate {
+            entered.wait();
+            resume.wait();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if binding.server_5xx_park_version.load(Ordering::SeqCst) != version {
+        return false;
+    }
+    let current = binding.server_5xx_parked_until.load(Ordering::Relaxed);
+    let target = match row {
+        // A reasonless row is the automatic park itself: converge to its end.
+        Some(row) if row.state == LegState::Parked && row.park_reason().is_none() => {
+            epoch_nanos(park_until(row.parked_until))
+        }
+        // Any other parked row can carry the automatic outcome merged under
+        // its own reason and longer end — the file merge rule keeps the
+        // longer park's reason, so the reasonless outcome is invisible in
+        // it. The slot can only converge down toward such a row's end: the
+        // end may be longer because of the other cause, which the file slot
+        // already covers, so it never raises the automatic outcome. An
+        // operator shortening the merged row below the automatic deadline
+        // is a partial recovery, while clearing the slot would release a
+        // serving replacement whose own file slot has not applied the row.
+        // Only the row's absence — or a row no longer parked — is the full
+        // manual recovery.
+        Some(row) if row.state == LegState::Parked => {
+            current.min(epoch_nanos(park_until(row.parked_until)))
+        }
+        _ => 0,
+    };
+    binding
+        .server_5xx_parked_until
+        .swap(target, Ordering::Relaxed)
+        != target
+}
+
 /// Whether an auth clear for this credential is waiting to be written.
 fn auth_clear_pending(path: &std::path::Path, credential: &str) -> bool {
     let key = auth_pending_key("", Some(credential));
@@ -623,6 +744,16 @@ struct ParkLane {
     /// uses this to tell "not committed yet" apart from "committed, then
     /// removed".
     auth_pending: Mutex<HashMap<String, usize>>,
+    /// Automatic 5xx rows queued or being written, by leg id. A reload uses
+    /// this to tell "not committed yet" apart from "committed, then removed
+    /// by hand".
+    server_5xx_pending: Mutex<HashMap<String, usize>>,
+    /// The latest automatic 5xx row sequence submitted for each leg.
+    server_5xx_submitted: Mutex<HashMap<String, u64>>,
+    /// The latest automatic 5xx row sequence committed for each leg. When
+    /// it matches the submitted sequence, an empty file is a later manual
+    /// removal rather than a row whose write never landed.
+    server_5xx_committed: Mutex<HashMap<String, u64>>,
     /// Auth clears queued or being written, by credential key. A poll uses
     /// this to keep an admin re-enable in force while the rows it clears are
     /// still in the file.
@@ -648,6 +779,9 @@ impl ParkLanes {
                 receiver: Mutex::new(Some(receiver)),
                 draining: Mutex::new(false),
                 auth_pending: Mutex::new(HashMap::new()),
+                server_5xx_pending: Mutex::new(HashMap::new()),
+                server_5xx_submitted: Mutex::new(HashMap::new()),
+                server_5xx_committed: Mutex::new(HashMap::new()),
                 auth_clear_pending: Mutex::new(HashMap::new()),
                 next_seq: AtomicU64::new(1),
                 auth_cleared: Mutex::new(HashMap::new()),
@@ -672,6 +806,10 @@ impl ParkLane {
             ParkOperation::Row(_) => None,
             ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
         };
+        let server_5xx_key = match &operation {
+            ParkOperation::Row(row) if row.2 == ParkReason::Server5xx => Some(row.0.clone()),
+            _ => None,
+        };
         // Count each auth operation before it can be written. The drain task
         // may receive, write and untrack it before a later increment runs;
         // an untrack of a count that does not exist is a no-op, and the
@@ -684,7 +822,16 @@ impl ParkLane {
         if let Some(key) = &clear_key {
             Self::count_pending(&self.auth_clear_pending, key);
         }
+        if let Some(key) = &server_5xx_key {
+            Self::count_pending(&self.server_5xx_pending, key);
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        if let Some(key) = &server_5xx_key {
+            self.server_5xx_submitted
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(key.clone(), seq);
+        }
         if let Err(err) = self.sender.try_send(QueuedPark {
             operation,
             seq,
@@ -695,6 +842,9 @@ impl ParkLane {
             }
             if let Some(key) = &clear_key {
                 Self::untrack_pending(&self.auth_clear_pending, key);
+            }
+            if let Some(key) = &server_5xx_key {
+                Self::untrack_pending(&self.server_5xx_pending, key);
             }
             let (id, reason) = match err {
                 tokio::sync::mpsc::error::TrySendError::Full(queued) => (
@@ -746,11 +896,14 @@ impl ParkLane {
         }
     }
 
-    fn untrack_auth_operation(&self, operation: &ParkOperation) {
+    fn untrack_operation(&self, operation: &ParkOperation) {
         match operation {
             ParkOperation::Row(row) => {
                 if let Some(key) = auth_pending_key_for_row(row) {
                     Self::untrack_pending(&self.auth_pending, &key);
+                }
+                if row.2 == ParkReason::Server5xx {
+                    Self::untrack_pending(&self.server_5xx_pending, &row.0);
                 }
             }
             ParkOperation::ClearAuth(credential) => {
@@ -784,6 +937,44 @@ impl ParkLane {
             .unwrap_or_else(|err| err.into_inner())
             .get(key)
             .is_some_and(|count| *count > 0)
+    }
+
+    fn server_5xx_write_pending(&self, id: &str) -> bool {
+        self.server_5xx_pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .is_some_and(|count| *count > 0)
+    }
+
+    fn server_5xx_write_committed(&self, id: &str) -> bool {
+        let committed = self
+            .server_5xx_committed
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(id)
+            .copied();
+        committed.is_some()
+            && committed
+                == self
+                    .server_5xx_submitted
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get(id)
+                    .copied()
+    }
+
+    fn mark_server_5xx_committed(&self, operation: &ParkOperation, seq: u64) {
+        let ParkOperation::Row(row) = operation else {
+            return;
+        };
+        if row.2 != ParkReason::Server5xx {
+            return;
+        }
+        self.server_5xx_committed
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(row.0.clone(), seq);
     }
 
     fn auth_clear_pending(&self, key: &str) -> bool {
@@ -842,7 +1033,7 @@ impl ParkLane {
                     attempts: queued.attempts + 1,
                 };
                 if self.sender.try_send(retry).is_err() {
-                    self.untrack_auth_operation(&queued.operation);
+                    self.untrack_operation(&queued.operation);
                     self.report_loss(
                         path,
                         &id,
@@ -851,7 +1042,7 @@ impl ParkLane {
                     );
                 }
             } else {
-                self.untrack_auth_operation(&queued.operation);
+                self.untrack_operation(&queued.operation);
                 self.report_loss(
                     path,
                     &id,
@@ -888,7 +1079,8 @@ impl ParkLane {
             match writer.write_batch(&batch) {
                 Ok(()) => {
                     for queued in &batch {
-                        self.untrack_auth_operation(&queued.operation);
+                        self.mark_server_5xx_committed(&queued.operation, queued.seq);
+                        self.untrack_operation(&queued.operation);
                     }
                 }
                 Err(err) => self.requeue_or_report(&path, batch, &err),
@@ -1175,6 +1367,7 @@ struct UpstreamAccount<'a> {
     credential: &'a str,
     provider: &'a ProviderKind,
     base_url: &'a Uri,
+    headers: &'a http::HeaderMap,
     identity: Option<AccountIdentity>,
 }
 
@@ -1188,11 +1381,25 @@ fn same_identity(left: &Option<AccountIdentity>, right: &Option<AccountIdentity>
     }
 }
 
+/// All static headers as one ordering-independent comparison key. Headers can
+/// select the upstream account even when they are not credential material —
+/// an organization is the common case — and config maps do not promise a
+/// stable insertion order.
+fn headers_key(headers: &http::HeaderMap) -> Vec<(&str, &[u8])> {
+    let mut key: Vec<_> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    key.sort_unstable();
+    key
+}
+
 impl UpstreamAccount<'_> {
     fn same_as(&self, previous: &Self) -> bool {
         self.credential == previous.credential
             && self.provider == previous.provider
             && same_base_endpoint(self.base_url, previous.base_url)
+            && headers_key(self.headers) == headers_key(previous.headers)
             && same_identity(&self.identity, &previous.identity)
     }
 }
@@ -1202,6 +1409,7 @@ fn upstream_account<'a>(dep: &'a Deployment, binding: &Binding) -> UpstreamAccou
         credential: &dep.credential,
         provider: &dep.provider,
         base_url: &dep.base_url,
+        headers: &dep.headers,
         identity: account_identity(binding),
     }
 }
@@ -1589,7 +1797,10 @@ impl Executor {
                         },
                     ),
                     budget_parked_until: Arc::new(AtomicU64::new(0)),
-                    consecutive_5xx: AtomicU32::new(0),
+                    server_5xx_parked_until: Arc::new(AtomicU64::new(0)),
+                    server_5xx_park_version: Arc::new(AtomicU64::new(0)),
+                    server_5xx_park_write_lock: Arc::new(Mutex::new(())),
+                    consecutive_5xx: Arc::new(AtomicU32::new(0)),
                     resetless_402: (matches!(dep.billing, Billing::Free | Billing::Included)
                         && !is_restricted_opencode_free_route(
                             &dep.provider,
@@ -1828,28 +2039,62 @@ impl Executor {
         self.leg_state_path = Some(path);
     }
 
-    /// Carry the spent fixed-window budget of catalog-discovered legs from the
-    /// executor a reload replaces onto the one it builds. A catalog re-poll or
-    /// an operator reload rebuilds the windows from the config, and a
-    /// discovered leg has no ledger row to remember what it spent: without
-    /// this, a package that states a daily cap hands out a fresh allowance on
-    /// every rebuild. Only legs the new config marks as catalog-discovered
-    /// carry, so a written leg keeps today's behaviour; the windows themselves
-    /// decide whether the cap, anchor and window index still match.
+    /// Carry runtime usage from the executor a reload replaces onto the one
+    /// it builds: the spent fixed-window budget of catalog-discovered legs,
+    /// and the consecutive 5xx streak of free and included legs. A catalog
+    /// re-poll or an operator reload rebuilds both from the config, but the
+    /// rebuild itself is not an upstream outcome: without the carry, a
+    /// package that states a daily cap hands out a fresh allowance on every
+    /// rebuild, and a repeatedly failing free leg can escape its automatic
+    /// park whenever routing rebuilds before the streak reaches its
+    /// threshold. Only legs the new config marks as catalog-discovered carry
+    /// window usage, so a written leg keeps today's behaviour; the windows
+    /// themselves decide whether the cap, anchor and window index still
+    /// match.
     ///
     /// A discovered leg's id is built from the catalog prefix and alias, so it
     /// survives an account swap: an operator who points the same catalog at
     /// another credential reloads onto the same leg id, and the previous
-    /// account's spend belongs to it. The carry therefore also requires the
+    /// account's usage belongs to it. The carry therefore also requires the
     /// same upstream account — credential name, account identity, provider and
-    /// the endpoint the base URL reaches — and a leg that names a different
-    /// one starts fresh.
-    pub fn adopt_window_usage(&self, previous: &Executor) {
+    /// the endpoint the base URL reaches — and, for a 5xx streak, the same
+    /// upstream model; a leg that names a different one starts fresh.
+    pub fn adopt_runtime_usage(&mut self, previous: &Executor) {
         let now = Instant::now();
-        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter()) {
-            if !self.cfg.is_discovered_leg(&dep.id) {
-                continue;
+        // The rebuilt executor starts from the state file its build read.
+        // Before adopting the prior in-memory 5xx slot, confirm the file
+        // again under its writer lock: a row absent there was either never
+        // committed or dropped by hand. The lock also keeps a queued commit
+        // from landing between this read and the decision.
+        let has_server_5xx_park = previous
+            .bindings
+            .iter()
+            .any(|binding| binding.server_5xx_parked_until.load(Ordering::Relaxed) != 0);
+        // The automatic 5xx channel is handed off through one state file:
+        // the streak's park commits there, and that file's rows own its
+        // recovery. A reload pointing at another file must not inherit it —
+        // none of the first file's rows committed there, so the carried
+        // park could be neither owned nor released. Both executors having
+        // no state file is the memory-only channel this carry exists for.
+        let same_state_domain = self.leg_state_path == previous.leg_state_path;
+        let same_state_path =
+            has_server_5xx_park && self.leg_state_path.is_some() && same_state_domain;
+        let mut confirmed_file = None;
+        let _adopt_lock = if same_state_path {
+            let path = self.leg_state_path.as_deref().expect("checked above");
+            match llmux_types::leg_state::leg_state_read_lock(path) {
+                Ok(Some(lock)) => {
+                    if let Ok((fresh, _)) = LegStateFile::read_strict(path) {
+                        confirmed_file = Some(fresh);
+                    }
+                    Some(lock)
+                }
+                _ => None,
             }
+        } else {
+            None
+        };
+        for (dep, binding) in self.cfg.deployments.iter().zip(self.bindings.iter_mut()) {
             let Some(index) = previous
                 .cfg
                 .deployments
@@ -1867,9 +2112,44 @@ impl Executor {
             {
                 continue;
             }
-            binding
-                .limits
-                .adopt_fixed_usage(&previous_binding.limits, now);
+            if self.cfg.is_discovered_leg(&dep.id) {
+                binding
+                    .limits
+                    .adopt_fixed_usage(&previous_binding.limits, now);
+            }
+            if same_state_domain
+                && matches!(dep.billing, Billing::Free | Billing::Included)
+                && matches!(previous_dep.billing, Billing::Free | Billing::Included)
+                && dep.upstream_model == previous_dep.upstream_model
+            {
+                // The streak and the park it trips are facts of the upstream
+                // leg, not of one routing generation. Share only that outcome
+                // channel: a budget guard or free-ledger park belongs to the
+                // generation that measured it. Then a request already in
+                // flight through the rebuild still resets or extends the
+                // count — and parks the serving generation when it crosses
+                // the threshold — when it lands on the prior executor.
+                binding.consecutive_5xx = Arc::clone(&previous_binding.consecutive_5xx);
+                binding.server_5xx_parked_until =
+                    Arc::clone(&previous_binding.server_5xx_parked_until);
+                binding.server_5xx_park_version =
+                    Arc::clone(&previous_binding.server_5xx_park_version);
+                binding.server_5xx_park_write_lock =
+                    Arc::clone(&previous_binding.server_5xx_park_write_lock);
+                if let (Some(path), Some(file)) =
+                    (self.leg_state_path.as_deref(), confirmed_file.as_ref())
+                {
+                    let row = file.leg(dep.id.as_ref());
+                    // The shared slot is the handoff for outcomes not yet
+                    // represented in the file. Once the latest row has
+                    // committed the file is the authority: the slot
+                    // converges to a reasonless row's end, a legacy auth
+                    // row keeps it, and its absence is the recovery. Keep
+                    // the shared Arc either way so a later outcome on the
+                    // retired executor still parks this generation.
+                    reconcile_file_backed_server_5xx_park(path, dep.id.as_ref(), binding, row);
+                }
+            }
         }
     }
 
@@ -2181,9 +2461,9 @@ impl Executor {
     }
 
     /// Park one deployment until `until`, or until its recovery signal when
-    /// `until` is `None`. This is the same park slot and the same instant
-    /// `budget_parked_until` reports: one park representation, shared with
-    /// the budget guard and seeded from the leg state file on every build.
+    /// `until` is `None`. The reason chooses the owner's slot: auth, the
+    /// automatic free-leg 5xx park, or the shared budget slot. Every slot is
+    /// part of the instant `budget_parked_until` reports.
     /// A later call never shortens a park already set for longer. Returns
     /// false for an unknown deployment id, and for a candidate marker
     /// (`CorrectionToFree`, `OutOfSubstitutionRange`): a candidate is not a
@@ -2198,14 +2478,31 @@ impl Executor {
         let until = park_until(until);
         match self.binding_index(id) {
             Some(idx) => {
+                let binding = &self.bindings[idx];
+                if reason == ParkReason::Server5xx {
+                    // Publication and file-backed release share one critical
+                    // section. The version increments for every threshold
+                    // outcome, even when `fetch_max` leaves the deadline
+                    // unchanged because the prior park ends later.
+                    let _write = binding
+                        .server_5xx_park_write_lock
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    binding
+                        .server_5xx_park_version
+                        .fetch_add(1, Ordering::SeqCst);
+                    binding
+                        .server_5xx_parked_until
+                        .fetch_max(epoch_nanos(until), Ordering::Relaxed);
+                    return true;
+                }
                 // An auth park is about the credential and has its own
                 // slot: it ends when an admin re-enables the credential or
                 // its row leaves the file, and never shortens or extends a
                 // budget, balance or check-in park on the same leg.
-                let slot = if reason == ParkReason::Auth {
-                    &self.bindings[idx].auth_parked_until
-                } else {
-                    &self.bindings[idx].budget_parked_until
+                let slot = match reason {
+                    ParkReason::Auth => &binding.auth_parked_until,
+                    _ => &binding.budget_parked_until,
                 };
                 slot.fetch_max(epoch_nanos(until), Ordering::Relaxed);
                 true
@@ -2227,9 +2524,16 @@ impl Executor {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
+                let server_5xx = {
+                    let _write = binding
+                        .server_5xx_park_write_lock
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    binding.server_5xx_parked_until.swap(0, Ordering::Relaxed)
+                };
                 let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
                 let auth = binding.auth_parked_until.swap(0, Ordering::Relaxed);
-                (was > 0 || file > 0 || auth > 0) && !binding.closed()
+                (was > 0 || server_5xx > 0 || file > 0 || auth > 0) && !binding.closed()
             }
             None => false,
         }
@@ -2432,6 +2736,20 @@ impl Executor {
             if binding.file_parked_until.load(Ordering::Relaxed) != until {
                 Self::set_file_park(binding, until);
                 changed += 1;
+            }
+            // The automatic 5xx slot is the handoff until every generation
+            // sharing it has had a chance to apply the file-backed row. A
+            // reasonless row is that automatic park; a legacy auth row can
+            // also have merged it. Once the row has committed the file is
+            // the authority, so the slot converges to the row's end rather
+            // than being cleared — this executor may be retired, and its
+            // own file slot does not park the serving replacement. The
+            // committed row's absence is the recovery. A write still queued
+            // in this process is neither.
+            if let Some(path) = self.leg_state_path.as_deref() {
+                if reconcile_file_backed_server_5xx_park(path, id, binding, row) {
+                    changed += 1;
+                }
             }
         }
         // Park slots are only half of the file's routing input: its

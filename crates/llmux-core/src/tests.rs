@@ -9953,6 +9953,45 @@ async fn free_leg_fixture() -> (Executor, Arc<Adapter>, llmux_testkit::TestServe
     (executor, adapter, server)
 }
 
+/// Build the next routing generation over the same config, provider and
+/// upstream endpoint, the shape a reload or catalog-driven rebuild takes.
+fn rebuild_executor_with_leg_state(
+    executor: &Executor,
+    adapter: &Arc<Adapter>,
+    leg_state: Option<llmux_types::LegStateFile>,
+) -> Executor {
+    let mut registry = ProviderRegistry::default();
+    registry.register(adapter.clone());
+    let credentials: HashMap<Arc<str>, Arc<dyn CredentialSource>> = ["first", "second"]
+        .into_iter()
+        .map(|id| {
+            (
+                Arc::from(id),
+                Arc::new(Credential {
+                    refreshes: AtomicUsize::new(0),
+                    fail: false,
+                    stale: AtomicBool::new(false),
+                    dead: AtomicBool::new(false),
+                    label: std::sync::OnceLock::new(),
+                }) as Arc<dyn CredentialSource>,
+            )
+        })
+        .collect();
+    Executor::with_leg_state(
+        Arc::clone(&executor.cfg),
+        &registry,
+        &credentials,
+        None,
+        None,
+        leg_state,
+    )
+    .unwrap()
+}
+
+fn rebuild_free_leg_executor(executor: &Executor, adapter: &Arc<Adapter>) -> Executor {
+    rebuild_executor_with_leg_state(executor, adapter, None)
+}
+
 /// One request for "model" while `dep0` answers one 503. `dep0` is the
 /// only candidate, and a transient error moves a request on to the next
 /// candidate rather than retrying the same leg, so one request draws
@@ -10011,6 +10050,572 @@ async fn a_free_leg_is_parked_after_consecutive_5xx() {
     let before = adapter.calls.lock().unwrap().len();
     assert!(executor.execute(request()).await.is_err());
     assert_eq!(adapter.calls.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_consecutive_5xx_count_survives_an_executor_rebuild() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
+        one_503(&mut executor, &adapter).await;
+    }
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.adopt_runtime_usage(&executor);
+    one_503(&mut rebuilt, &adapter).await;
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a rebuild is not a success or another upstream outcome, so it must not reset the streak"
+    );
+}
+
+#[tokio::test]
+async fn a_success_after_rebuild_resets_the_carried_5xx_count() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
+        one_503(&mut executor, &adapter).await;
+    }
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.adopt_runtime_usage(&executor);
+    // A request already in flight through the rebuild succeeds on the prior
+    // routing generation. That upstream outcome is newer than the rebuild.
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+    one_503(&mut rebuilt, &adapter).await;
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "the success after the rebuild resets the streak before the later 5xx"
+    );
+}
+
+#[tokio::test]
+async fn a_late_threshold_5xx_parks_the_rebuilt_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
+        one_503(&mut executor, &adapter).await;
+    }
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.adopt_runtime_usage(&executor);
+    // The threshold-crossing answer belongs to a request that was already in
+    // flight through the rebuild, so it lands on the retired executor.
+    one_503(&mut executor, &adapter).await;
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the park is a fact of the upstream leg, not only of the retired routing generation"
+    );
+}
+
+#[tokio::test]
+async fn a_5xx_park_merged_into_a_legacy_auth_row_still_cools_the_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    let mut legacy_auth =
+        llmux_types::LegRow::parked("dep0", ParkReason::Auth, None, SystemTime::now());
+    legacy_auth.credential = Some("old-key".into());
+    llmux_types::LegStateFile::extend_park(&path, legacy_auth).unwrap();
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").unwrap();
+    assert_eq!(row.park_reason(), Some(ParkReason::Auth));
+    assert_eq!(row.credential.as_deref(), Some("old-key"));
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "an auth row for another credential must not swallow the automatic 5xx cooldown"
+    );
+}
+
+#[tokio::test]
+async fn an_unwritten_threshold_5xx_park_survives_a_rebuild() {
+    use std::os::unix::io::AsRawFd;
+
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    // Hold the state writer lock so the threshold crossing is a fact in
+    // memory and in the writer queue, but not yet a row in the file.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.path().join("llmux-leg-state.toml.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    all_503(&mut executor, &adapter).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!path.exists(), "the park row is still unwritten");
+    let leg_state = llmux_types::LegStateFile::load(&path).unwrap();
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(leg_state));
+    rebuilt.set_leg_state_path(path.clone());
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a threshold crossing already in flight through the rebuild must not wait for another streak"
+    );
+    drop(lock);
+    super::park_writes_idle(&path).await;
+    let written = llmux_types::LegStateFile::load(&path).unwrap();
+    rebuilt.sync_leg_state(&written);
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn deleting_a_persisted_5xx_park_recovers_without_a_rebuild() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "the state file owns the persisted park once its row has committed"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_persisted_5xx_park_and_rebuilding_recovers_the_leg() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let leg_state = llmux_types::LegStateFile::load(&path).unwrap();
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(leg_state));
+    rebuilt.set_leg_state_path(path);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "the empty runtime-state file builds the replacement active"
+    );
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "dropping the persisted park row is a manual recovery, not input to the streak carry"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_new_threshold_after_a_file_release_check_is_not_cleared() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+
+    // Start the threshold-crossing loopback request while the leg is active
+    // and hold it after the upstream answer, before the outcome is counted.
+    let parse_entered = Arc::new(std::sync::Barrier::new(2));
+    let parse_resume = Arc::new(std::sync::Barrier::new(2));
+    let hook_entered = Arc::clone(&parse_entered);
+    let hook_resume = Arc::clone(&parse_resume);
+    *adapter.on_parse.lock().unwrap() = Some(Box::new(move || {
+        tokio::task::block_in_place(|| {
+            hook_entered.wait();
+            hook_resume.wait();
+        });
+    }));
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(service_unavailable());
+    let executor = Arc::new(executor);
+    let inflight_executor = Arc::clone(&executor);
+    let inflight = tokio::spawn(async move { inflight_executor.execute(request()).await });
+    let wait_entered = Arc::clone(&parse_entered);
+    tokio::task::spawn_blocking(move || wait_entered.wait())
+        .await
+        .unwrap();
+
+    // While that request is in flight, an earlier automatic park commits and
+    // an operator removes its row. Other in-flight failures have already
+    // brought the new streak to one below the threshold.
+    let first_until = SystemTime::now() + Duration::from_secs(1800);
+    executor.record_5xx_park("dep0", "upstream", first_until);
+    assert!(executor.park_deployment("dep0", ParkReason::Server5xx, Some(first_until)));
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let recovered = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.bindings[0]
+        .consecutive_5xx
+        .store(FREE_5XX_PARK_AFTER - 1, Ordering::Relaxed);
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    super::SERVER_5XX_RELEASE_TEST_GATE.lock().unwrap().push((
+        path.clone(),
+        "dep0".to_owned(),
+        entered.clone(),
+        resume.clone(),
+    ));
+    let release_executor = Arc::clone(&executor);
+    let release_file = recovered.clone();
+    let release = std::thread::spawn(move || release_executor.sync_leg_state(&release_file));
+    let wait_release_entered = Arc::clone(&entered);
+    tokio::task::spawn_blocking(move || wait_release_entered.wait())
+        .await
+        .unwrap();
+
+    // Let the in-flight 5xx reach the threshold while the release decision
+    // is paused before its clear. Its row registers before the memory park.
+    let release_parse = Arc::clone(&parse_resume);
+    tokio::task::spawn_blocking(move || release_parse.wait())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !super::server_5xx_write_pending(&path, "dep0") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let resume_release = Arc::clone(&resume);
+    tokio::task::spawn_blocking(move || resume_release.wait())
+        .await
+        .unwrap();
+    release.join().unwrap();
+    assert!(inflight.await.unwrap().is_err());
+    super::park_writes_idle(&path).await;
+    super::SERVER_5XX_RELEASE_TEST_GATE
+        .lock()
+        .unwrap()
+        .retain(|(gate_path, gate_id, _, _)| !(*gate_path == path && gate_id == "dep0"));
+
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a release decision taken before the newer threshold crossing must not clear it"
+    );
+}
+
+#[tokio::test]
+async fn a_retired_generations_poll_cannot_unpark_the_replacement() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+
+    // A reload publishes the replacement while the server poller keeps the
+    // retired executor it captured. The replacement then reaches the 5xx
+    // threshold through the loopback upstream and its row commits.
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, None);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.set_leg_state_path(path.clone());
+    rebuilt.adopt_runtime_usage(&executor);
+    all_503(&mut rebuilt, &adapter).await;
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(file
+        .leg("dep0")
+        .is_some_and(|row| row.state == LegState::Parked));
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+
+    // Applying that committed file on the retired generation may park the
+    // retired generation itself, but it must not retract the shared outcome
+    // before the serving replacement has applied the file.
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a retired executor's poll must not unpark the serving replacement"
+    );
+}
+
+#[tokio::test]
+async fn a_shortened_committed_5xx_cooldown_ends_the_park_at_its_new_end() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+
+    // The operator shortens the committed cooldown: its new end has already
+    // passed when the poll applies it, while the original end has not.
+    let shortened = SystemTime::now() - Duration::from_secs(1);
+    llmux_types::LegStateFile::replace_locked(&path, |mut file| {
+        for row in &mut file.leg {
+            if row.id == "dep0" {
+                row.parked_until = Some(shortened);
+            }
+        }
+        (file, ())
+    })
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a shortened committed cooldown ends the automatic park at its new end"
+    );
+}
+
+#[tokio::test]
+async fn a_reload_pointing_at_a_new_state_file_starts_the_5xx_channel_fresh() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first-leg-state.toml");
+    executor.set_leg_state_path(first.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&first).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+
+    // The reload points at another state file. None of the first file's
+    // rows ever committed there, so that file can neither own nor release
+    // the carried park: the replacement starts the channel fresh instead.
+    let second = dir.path().join("second-leg-state.toml");
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, None);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.set_leg_state_path(second);
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "a state file the park never committed to cannot own or release it"
+    );
+}
+
+#[tokio::test]
+async fn a_retired_poll_applying_a_merged_manual_row_keeps_the_replacement_parked() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+
+    // The replacement crosses the threshold and its reasonless row commits.
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, None);
+    rebuilt.free_5xx_park = Duration::from_secs(3600);
+    rebuilt.set_leg_state_path(path.clone());
+    rebuilt.adopt_runtime_usage(&executor);
+    all_503(&mut rebuilt, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+
+    // A longer manual park then merges with the automatic outcome on disk:
+    // the row keeps the manual park's reason and later end.
+    let manual_end = SystemTime::now() + Duration::from_secs(7200);
+    llmux_types::LegStateFile::extend_park(
+        &path,
+        llmux_types::LegRow::parked(
+            "dep0",
+            ParkReason::Balance402,
+            Some(manual_end),
+            SystemTime::now(),
+        ),
+    )
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").unwrap();
+    assert_eq!(row.park_reason(), Some(ParkReason::Balance402));
+
+    // A poll captured on the retired executor applies that file. The manual
+    // row parks the retired executor's own file slot, but it must not retract
+    // the shared automatic outcome the serving replacement still uses.
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a merged manual row must not unpark the serving replacement"
+    );
+}
+
+#[tokio::test]
+async fn a_shortened_merged_row_ends_the_automatic_park_at_its_new_end() {
+    let (mut executor, adapter, _server) = free_leg_fixture().await;
+    executor.free_5xx_park = Duration::from_secs(3600);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+
+    // A longer manual park merges with the automatic outcome on disk, then
+    // the operator shortens the merged row's end below the original
+    // automatic deadline: its new end has already passed when the poll
+    // applies it.
+    let manual_end = SystemTime::now() + Duration::from_secs(7200);
+    llmux_types::LegStateFile::extend_park(
+        &path,
+        llmux_types::LegRow::parked(
+            "dep0",
+            ParkReason::Balance402,
+            Some(manual_end),
+            SystemTime::now(),
+        ),
+    )
+    .unwrap();
+    let shortened = SystemTime::now() - Duration::from_secs(1);
+    llmux_types::LegStateFile::replace_locked(&path, |mut file| {
+        for row in &mut file.leg {
+            if row.id == "dep0" {
+                row.parked_until = Some(shortened);
+            }
+        }
+        (file, ())
+    })
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a shortened merged row ends the automatic park at its new end"
+    );
+}
+
+#[tokio::test]
+async fn a_rebuilt_free_ledger_still_enforces_its_cap() {
+    let (executor, adapter, _server) = fixture_with_leg_state_full_billing_recheck(
+        ledger_file(1_000, llmux_types::LedgerUnit::Tokens, 899),
+        &[],
+        [None; 3],
+        [Billing::Free; 3],
+        Duration::from_secs(3600),
+    )
+    .await;
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let leg_state = executor.leg_state_file.load().as_ref().clone();
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(leg_state));
+    rebuilt.adopt_runtime_usage(&executor);
+    let routed = rebuilt.execute(request()).await.unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep0");
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the rebuilt executor's ledger must park the slot its own routing reads"
+    );
+}
+
+#[tokio::test]
+async fn a_budget_park_does_not_survive_an_executor_rebuild() {
+    let (executor, adapter, _server) = free_leg_fixture().await;
+    assert!(executor.park_deployment("dep0", ParkReason::Balance402, None));
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "budget parks belong to their guard or ledger generation, not to the automatic 5xx carry"
+    );
+}
+
+#[tokio::test]
+async fn upstream_accounts_distinguish_static_credential_headers() {
+    let (executor, _adapter, _server) = free_leg_fixture().await;
+    let first = route_leg(0, "", "Bearer account-one", 10);
+    let second = route_leg(0, "", "Bearer account-two", 10);
+    let first_account = upstream_account(&first, &executor.bindings[0]);
+    let second_account = upstream_account(&second, &executor.bindings[0]);
+    assert!(
+        !first_account.same_as(&second_account),
+        "rotating a static credential header changes the upstream account"
+    );
+}
+
+#[tokio::test]
+async fn upstream_accounts_distinguish_organization_headers() {
+    let (executor, _adapter, _server) = free_leg_fixture().await;
+    let first = route_leg(0, "named", "org-one", 10);
+    let second = route_leg(0, "named", "org-two", 10);
+    let first_account = upstream_account(&first, &executor.bindings[0]);
+    let second_account = upstream_account(&second, &executor.bindings[0]);
+    assert!(
+        !first_account.same_as(&second_account),
+        "changing an organization header changes the upstream account"
+    );
+}
+
+#[tokio::test]
+async fn a_billed_leg_that_becomes_free_starts_a_fresh_5xx_streak() {
+    let (mut billed, adapter, _credential, server) =
+        fixture_with_restricted_routes([Billing::Billed; 3], |cfg, _| {
+            cfg.models[0].deployments = vec![DeploymentIdx(0)].into();
+        })
+        .await;
+    billed.free_5xx_park = Duration::from_secs(3600);
+    let base_url = server.url();
+    let (free_cfg, _unused_adapter, _unused_credential, _unused_server) =
+        fixture_with_restricted_routes(
+            [Billing::Free, Billing::Free, Billing::Billed],
+            |cfg, _| {
+                cfg.models[0].deployments = vec![DeploymentIdx(0)].into();
+                for dep in cfg.deployments.iter_mut() {
+                    dep.base_url = base_url.parse().unwrap();
+                }
+            },
+        )
+        .await;
+    let mut free = rebuild_free_leg_executor(&free_cfg, &adapter);
+    free.free_5xx_park = Duration::from_secs(3600);
+    free.adopt_runtime_usage(&billed);
+    for _ in 0..FREE_5XX_PARK_AFTER - 1 {
+        one_503(&mut free, &adapter).await;
+    }
+    // A request already in flight through the reload fails on the retired,
+    // still-billed generation. That old-generation outcome must not erase the
+    // new free leg's own streak.
+    one_503(&mut billed, &adapter).await;
+    one_503(&mut free, &adapter).await;
+    assert_eq!(
+        free.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the billed-to-free reload starts a fresh streak rather than sharing one outcome stream"
+    );
 }
 
 #[tokio::test]
@@ -12541,6 +13146,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         identity: AccountIdentity::from_coordinates([label.to_owned()]),
         issued: Arc::clone(issued),
     };
+    let headers = http::HeaderMap::new();
     let counter = Arc::new(AtomicUsize::new(0));
     let first = account("account-a", &counter);
     let second = account("account-a", &counter);
@@ -12549,6 +13155,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key",
         provider: &provider,
         base_url: &plain,
+        headers: &headers,
         identity: first.account_identity(),
     };
 
@@ -12562,6 +13169,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key",
         provider: &provider,
         base_url: &slashed,
+        headers: &headers,
         identity: second.account_identity(),
     };
     assert!(subject.same_as(&rebuilt));
@@ -12571,6 +13179,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key",
         provider: &provider,
         base_url: &plain,
+        headers: &headers,
         identity: other.account_identity(),
     };
     assert!(
@@ -12581,6 +13190,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key-b",
         provider: &provider,
         base_url: &plain,
+        headers: &headers,
         identity: second.account_identity(),
     };
     assert!(
@@ -12591,6 +13201,7 @@ fn an_account_identity_decides_whether_a_rebuilt_leg_carries() {
         credential: "orca-key",
         provider: &provider,
         base_url: &other_endpoint,
+        headers: &headers,
         identity: second.account_identity(),
     };
     assert!(
