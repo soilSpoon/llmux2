@@ -12755,6 +12755,94 @@ async fn a_credential_refused_in_three_lapsed_windows_parks_until_recovery() {
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
 }
 
+/// With the poll turned off (`leg_state_poll_interval: None`) nothing re-reads
+/// the file after a start, so the only handoff from the written park to the
+/// running routes is the writer's own merge. A key refused in three windows
+/// is parked until its row's removal there too: not for one more re-check
+/// window, which would put the dead leg back in the buyer's list every six
+/// hours.
+#[tokio::test]
+async fn an_untimed_park_reaches_the_running_slot_with_polling_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let mut file = llmux_types::LegStateFile::default();
+    std::fs::write(&path, file.to_toml()).unwrap();
+    executor.set_leg_state_path(path.clone());
+    // The horizon the writer's merge will stamp for a row with no end. It is
+    // taken before the write, so the written instant is later than this one.
+    let horizon = epoch_nanos(llmux_types::leg_state::until_recovery_signal());
+    for attempt in 1..=3 {
+        assert_eq!(executor.park_credential_auth("first"), 2);
+        super::park_writes_idle(&path).await;
+        file = llmux_types::LegStateFile::load(&path).unwrap();
+        let row = file.auth("dep0").unwrap().clone();
+        if attempt < 3 {
+            assert!(
+                row.parked_until.is_some(),
+                "attempt {attempt} parks for its re-check window: {row:?}"
+            );
+            // The window lapses, the leg takes an attempt again, and the
+            // credential is refused again. No poll re-reads the file: the
+            // writer's merge on the next refusal is the whole handoff.
+            let mut lapsed = row;
+            lapsed.parked_until = Some(SystemTime::now() - Duration::from_secs(1));
+            file.upsert_auth(lapsed);
+            std::fs::write(&path, file.to_toml()).unwrap();
+        }
+    }
+    assert_eq!(
+        file.auth("dep0").unwrap().parked_until,
+        None,
+        "three refused windows wait for the row's removal: {:?}",
+        file.auth("dep0")
+    );
+    let slot = executor.bindings[0].auth_parked_until();
+    assert!(
+        slot >= horizon,
+        "the merged park reaches the running slot with polling off: \
+         slot {slot} is before the recovery horizon {horizon}"
+    );
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the leg is closed without a poll"
+    );
+    // The recovery signal is still the row's removal, and a late write must
+    // not park the leg again after the admin re-enable.
+    assert!(executor.set_credential_disabled("first", false));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .auth("dep0")
+        .is_some()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the credential's auth row remained after 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        executor.bindings[0].auth_parked_until(),
+        0,
+        "the admin re-enable stays in force"
+    );
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
 /// Auth and cooldown parks of one leg are independent rows. Recovering
 /// the credential must not erase the leg's own unexpired cooldown.
 #[tokio::test]
