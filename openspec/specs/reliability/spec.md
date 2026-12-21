@@ -409,13 +409,23 @@ in the separate `[[auth]]` table, with `id` (the deployment id),
 `observed_at`, and the optional `credential` (the credential whose key was
 refused), `upstream_model` and `parked_until`. An absent `parked_until`
 is a park until its recovery signal, and the recovery signal is the row's
-removal. An absent `credential` is a fail-closed wildcard: the row parks
-that deployment whatever credential it now runs, so the admin re-enable of
-a credential (the clear that names it) SHALL NOT remove it, and deleting
-the row is the only recovery. A row that names a credential SHALL park
-nothing on a leg that now runs another credential: a refused key does not
-follow a redeploy that installed a different one. Two `[[auth]]` rows with
-one `id` SHALL refuse the file, as two `[[leg]]` rows with one id do.
+removal. A `[[auth]]` row SHALL record `rechecks`, the number of its park
+windows that lapsed and were refused again, and an absent key SHALL mean
+zero. A refusal observed inside the row's open window SHALL repeat the
+park and SHALL NOT count a renewal; a refusal observed after that window
+ended SHALL count one renewal, because the credential was tried again
+after its park and refused again. At two renewals the gateway SHALL write
+the row with no `parked_until`, so the park stops ending by time and waits
+for its recovery signal, and a later refusal SHALL NOT put an end back on
+it. The count SHALL survive a rewrite, a poll and a reload; a row written
+without the key SHALL load as zero. An absent `credential` is a fail-closed
+wildcard: the row parks that deployment whatever credential it now runs,
+so the admin re-enable of a credential (the clear that names it) SHALL NOT
+remove it, and deleting the row is the only recovery. A row that names a
+credential SHALL park nothing on a leg that now runs another credential:
+a refused key does not follow a redeploy that installed a different one.
+Two `[[auth]]` rows with one `id` SHALL refuse the file, as two `[[leg]]`
+rows with one id do.
 An auth park occupies the leg's auth slot and not its own park row: an
 `[[auth]]` row's removal SHALL release only the auth park and SHALL leave
 a cooldown, a spent-balance park or an operator park of the same leg in
@@ -540,6 +550,20 @@ an admin re-enable of a named credential does not remove the row.
 WHEN a `[[auth]]` row names credential `old-key` and the deployment now
 runs credential `current-key`
 THEN the deployment is selected, because its own key was never refused.
+
+#### Scenario: A refusal inside the open window repeats the park
+
+WHEN a credential is refused while its `[[auth]]` row's `parked_until` is
+still in the future
+THEN the park end does not move earlier and the row's `rechecks` does not
+change.
+
+#### Scenario: A credential refused after its park lapsed stops ending by time
+
+WHEN an `[[auth]]` row's `parked_until` has passed, the credential is
+refused again after it, and that was the row's second such renewal
+THEN the row is written with no `parked_until`, the leg stays parked
+across polls and reloads, and only the row's removal recovers it.
 
 #### Scenario: Auth and leg parks of one leg are independent
 

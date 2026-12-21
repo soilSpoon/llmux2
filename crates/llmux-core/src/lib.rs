@@ -2848,10 +2848,12 @@ impl Executor {
     /// auth answer on one leg says the credential, not the leg, is closed.
     /// The park lives in the leg state file with reason `auth` and ends at a
     /// re-check (`ledger_recheck`, 6h by default), so a redeploy starts with
-    /// the credential still parked and one auth success ends the park. A
-    /// credential the config disables, which no admin re-enabled, gets no
-    /// row: it never runs, so there is nothing to record. Returns how many
-    /// legs the park covers.
+    /// the credential still parked. A refusal in later windows renews the
+    /// row (see `merge_auth_park`), and at the limit the row is written with
+    /// no end: only the admin re-enable of the credential, or an operator
+    /// removing the row, releases it then. A credential the config disables,
+    /// which no admin re-enabled, gets no row: it never runs, so there is
+    /// nothing to record. Returns how many legs the park covers.
     pub fn park_credential_auth(&self, credential: &str) -> usize {
         // Every nameless leg shares the empty credential id, whatever its
         // upstream: a park by that id would close them all. The caller

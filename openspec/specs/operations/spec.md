@@ -717,9 +717,10 @@ this process count as pending so an uncommitted removal of an auth row does
 not read as a recovery. A poll that read before a commit therefore SHALL
 NOT reinstall a park the commit cleared, and SHALL NOT erase a park the
 commit wrote. A `[[auth]]` row SHALL set that leg's auth park and its
-removal SHALL release it; a credentialless row keeps the leg closed
-whatever credential it now runs; an admin re-enable SHALL clear that
-credential's auth park in memory before its file write runs.
+removal SHALL release it, so a row with no `parked_until` keeps the leg
+closed across polls until the row is removed; a credentialless row keeps
+the leg closed whatever credential it now runs; an admin re-enable SHALL
+clear that credential's auth park in memory before its file write runs.
 
 #### Scenario: A park applies without a reload
 

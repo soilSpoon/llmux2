@@ -12720,8 +12720,17 @@ async fn a_credential_refused_in_three_lapsed_windows_parks_until_recovery() {
     }
     let row = file.auth("dep0").unwrap();
     assert_eq!(
+        row.rechecks,
+        llmux_types::leg_state::AUTH_PARK_RECHECK_LIMIT,
+        "three refused windows reach the limit: {row:?}"
+    );
+    assert_eq!(
         row.parked_until, None,
         "three refused windows wait for the row's removal: {row:?}"
+    );
+    assert!(
+        file.auth("dep1").unwrap().parked_until.is_some(),
+        "a leg whose window never lapsed keeps its timed park"
     );
     executor.sync_leg_state(&file);
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
