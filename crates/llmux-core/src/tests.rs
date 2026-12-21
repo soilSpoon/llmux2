@@ -12843,6 +12843,86 @@ async fn an_untimed_park_reaches_the_running_slot_with_polling_off() {
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
 }
 
+/// A refusal's window is decided by when the refusal was observed, not by
+/// when its queued row reached the file. A write the queue delayed past the
+/// window's end is still the same refusal inside the window: counting it a
+/// renewal would let queue load alone push the row to the limit, where it
+/// waits for a human although the credential was only ever tried once.
+#[tokio::test]
+async fn a_refusal_observed_inside_the_window_repeats_it_even_written_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, _adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1, 2])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    executor.set_leg_state_path(path.clone());
+    // A window short enough that the held write lands after its end.
+    executor.ledger_recheck = Duration::from_millis(500);
+    let end = SystemTime::now() + executor.ledger_recheck;
+    let seen = SystemTime::now();
+    let mut file = llmux_types::LegStateFile::default();
+    let mut row = llmux_types::leg_state::AuthRow::parked("dep0", Some(end), seen);
+    row.credential = Some("first".into());
+    row.upstream_model = Some("model".into());
+    row.rechecks = 1;
+    file.auth.push(row);
+    std::fs::write(&path, file.to_toml()).unwrap();
+    executor.sync_leg_state(&file);
+    // Hold the refusal's rows out of the writer: the queue is slow, the
+    // refusal was not. This is the instant the defect needs, without a
+    // timing race.
+    let lane = super::park_lanes().lane(&path);
+    *lane.draining.lock().unwrap_or_else(|err| err.into_inner()) = true;
+    let mut receiver = lane
+        .receiver
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+        .unwrap();
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    let mut rows = Vec::new();
+    while let Ok(queued) = receiver.try_recv() {
+        rows.push(queued);
+    }
+    assert_eq!(
+        rows.len(),
+        2,
+        "one auth row per leg of the refused credential"
+    );
+    // The refusal was observed now, inside the window; only its write is
+    // late, because the queue held it past the window's end.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let writer = executor.balance_spent_writer().expect("a state writer");
+    writer.write_batch(&rows).unwrap();
+    lane.drain(path.clone(), receiver);
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file
+        .auth("dep0")
+        .expect("the refusal's row reached the file");
+    assert!(
+        row.observed_at <= end,
+        "the row records when the refusal was observed, not when the write ran: {row:?}"
+    );
+    assert_eq!(
+        row.rechecks, 1,
+        "a refusal observed inside the window repeats it, however late its write ran: {row:?}"
+    );
+    assert!(
+        row.parked_until.is_some(),
+        "the repeated window keeps an end instead of waiting for a human: {row:?}"
+    );
+}
+
 /// Auth and cooldown parks of one leg are independent rows. Recovering
 /// the credential must not erase the leg's own unexpired cooldown.
 #[tokio::test]
