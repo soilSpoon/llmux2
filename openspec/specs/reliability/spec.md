@@ -427,7 +427,11 @@ instant. A successful request on the credential's key SHALL clear the
 credential's auth park and its renewal count, because the key works and
 the windows an earlier refusal opened are stale; the clear SHALL be
 decided at that success's instant, so a refusal observed after it SHALL
-park as a first window.
+park as a first window. An admin clear of a credential's auth rows SHALL
+take effect at the instant it is decided: a refusal decided before the
+clear SHALL neither write its row nor publish its park, even while the
+clear's removal still waits in the writer, because that removal deletes
+the row and the published park would outlast it.
 An absent `credential` is a fail-closed
 wildcard: the row parks that deployment whatever credential it now runs,
 so the admin re-enable of a credential (the clear that names it) SHALL NOT

@@ -814,6 +814,18 @@ struct ParkLane {
     /// row is submitted or read from the file, cleared when the recovery
     /// write removes the rows; a success on a key without it costs no write.
     auth_history: Mutex<HashSet<String>>,
+    /// The sequence of the latest clear of a credential this process
+    /// decided, whether its file removal has committed yet. A refusal row
+    /// decided before that clear is stale: the removal deletes it, so it
+    /// must not write or publish its park.
+    auth_clear_decided: Mutex<HashMap<String, u64>>,
+    /// Taken while a batch reads the clear fence and publishes a park, and
+    /// while a clear records that it was decided. An admin re-enable
+    /// releases the live slots after its clear is decided, so a batch on
+    /// either side of that release sees the other's decision: one that
+    /// published before is released by the re-enable, and one that runs
+    /// after is fenced by the clear.
+    slot_fence: Mutex<()>,
     /// Every row this lane reported lost, for tests: stderr cannot be
     /// read back under the test harness.
     #[cfg(test)]
@@ -837,6 +849,8 @@ impl ParkLanes {
                 next_seq: AtomicU64::new(1),
                 auth_cleared: Mutex::new(HashMap::new()),
                 auth_history: Mutex::new(HashSet::new()),
+                auth_clear_decided: Mutex::new(HashMap::new()),
+                slot_fence: Mutex::new(()),
                 #[cfg(test)]
                 lost: Mutex::new(Vec::new()),
             })
@@ -906,6 +920,14 @@ impl ParkLane {
                 .unwrap_or_else(|err| err.into_inner())
                 .insert(key.clone(), seq);
         }
+        // A clear that reaches the writer is decided now, not when its
+        // removal runs: its decision is recorded under the fence a batch
+        // takes to publish, so no park can land on the far side of the
+        // admin's re-enable. A clear the queue drops decided nothing, so
+        // its sequence is recorded only on a successful send.
+        let slot_fence = clear_key
+            .as_ref()
+            .map(|_| self.slot_fence.lock().unwrap_or_else(|err| err.into_inner()));
         if let Err(err) = self.sender.try_send(QueuedPark {
             operation,
             auth_slot,
@@ -934,6 +956,10 @@ impl ParkLane {
             self.report_loss(path, &id, &reason, None);
             return false;
         }
+        if let (Some(key), Some(_fence)) = (&clear_key, &slot_fence) {
+            self.mark_auth_clear_decided(key, seq);
+        }
+        drop(slot_fence);
         let mut draining = self.draining.lock().unwrap_or_else(|err| err.into_inner());
         if *draining {
             return true;
@@ -995,6 +1021,33 @@ impl ParkLane {
             .unwrap_or_else(|err| err.into_inner())
             .get(key)
             .copied()
+    }
+
+    fn mark_auth_clear_decided(&self, key: &str, seq: u64) {
+        let mut decided = self
+            .auth_clear_decided
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let previous = decided.get(key).copied().unwrap_or(0);
+        decided.insert(key.to_owned(), seq.max(previous));
+    }
+
+    fn auth_clear_decided(&self, key: &str) -> Option<u64> {
+        self.auth_clear_decided
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    /// The sequence of the latest clear of `key` this process decided:
+    /// committed, or still waiting in the writer. Every auth row decided
+    /// before it is stale, because the clear's removal deletes that row.
+    fn auth_clear_fence(&self, key: &str) -> Option<u64> {
+        match (self.auth_cleared_at(key), self.auth_clear_decided(key)) {
+            (Some(committed), Some(decided)) => Some(committed.max(decided)),
+            (committed, decided) => committed.or(decided),
+        }
     }
 
     fn mark_auth_cleared(&self, credential: &str, seq: u64) {
@@ -1404,8 +1457,12 @@ impl BalanceSpentWriter {
                 ParkOperation::Row(row) => {
                     if row.reason == ParkReason::Auth {
                         let key = auth_pending_key(&row.id, row.credential.as_deref());
+                        // A clear decided after this refusal deletes the row
+                        // this write would add, so the write is skipped: a
+                        // removal already queued is a decision, not a
+                        // snapshot the file has yet to take.
                         if lane
-                            .auth_cleared_at(&key)
+                            .auth_clear_fence(&key)
                             .is_some_and(|cleared| queued.seq < cleared)
                         {
                             continue;
@@ -1479,14 +1536,26 @@ impl BalanceSpentWriter {
         // after this row wins: the admin re-enable must not be undone by a
         // row that was queued before it.
         for (seq, slot, row) in slots {
+            // A row with a credential is fenced by that credential's latest
+            // clear. The fence is read and acted on under the lock an admin
+            // clear takes to record its decision, so the two cannot land on
+            // the far side of each other: a park published before the clear
+            // is released when the re-enable zeroes the slot, and one that
+            // runs after the decision is skipped here.
             if let Some(credential) = row.credential.as_deref() {
                 let key = auth_pending_key("", Some(credential));
+                let _fence = lane
+                    .slot_fence
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
                 if lane
-                    .auth_cleared_at(&key)
+                    .auth_clear_fence(&key)
                     .is_some_and(|cleared| seq < cleared)
                 {
                     continue;
                 }
+                slot.fetch_max(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
+                continue;
             }
             slot.fetch_max(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
         }
@@ -3220,6 +3289,15 @@ impl Executor {
     /// leave the leg state file too, so a redeploy does not park it again.
     /// Returns how many legs were released.
     fn clear_auth_park(&self, credential: &str) -> usize {
+        // Decide the clear before releasing the live slots. A refusal the
+        // writer is publishing right now either got its park in before this
+        // decision, and the release below undoes it, or it publishes after
+        // the decision and the fence skips it. Releasing first would leave
+        // a window in which a queued refusal could park the leg again after
+        // the admin opened it, and with polling off nothing reopens it.
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.clear_auth(credential);
+        }
         let mut released = 0;
         for (idx, binding) in self.bindings.iter().enumerate() {
             if self.cfg.deployments[idx].credential.as_ref() != credential {
@@ -3228,9 +3306,6 @@ impl Executor {
             if binding.auth_parked_until.swap(0, Ordering::Relaxed) > 0 {
                 released += 1;
             }
-        }
-        if let Some(writer) = self.balance_spent_writer() {
-            writer.clear_auth(credential);
         }
         released
     }

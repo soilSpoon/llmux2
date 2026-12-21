@@ -707,8 +707,10 @@ be reported on stderr; a missing file SHALL be an empty state. With polling
 disabled the server SHALL read the file at start and on reload only, and a
 park the gateway writes SHALL still close the leg when it is written: the
 writer applies the merged end to the running auth park instead of leaving
-the last re-check window there. A clear submitted after that write SHALL
-keep the admin re-enable in force, so a late write cannot park the leg again.
+the last re-check window there. A clear SHALL keep the admin re-enable in
+force from the instant it is decided, not from the instant its removal
+commits: a refusal decided before the clear SHALL NOT write its row or
+publish its park, even while that removal waits in the writer.
 The poll SHALL apply the state the file holds, not a snapshot the file has
 since replaced. A write commits under the file's writer lock, so an apply
 SHALL re-read the file under that lock and apply only the state confirmed
