@@ -585,9 +585,7 @@ impl ParkOperation {
         match self {
             Self::Row(row) => &row.id,
             Self::ClearAuth(credential) => credential,
-            Self::AuthRecovered { id, credential, .. } => {
-                credential.as_deref().unwrap_or(id)
-            }
+            Self::AuthRecovered { id, credential, .. } => credential.as_deref().unwrap_or(id),
         }
     }
 }
@@ -901,9 +899,7 @@ impl ParkLane {
         // An admin clear drops every row of its credential, so no success
         // has anything left to reset there.
         match &operation {
-            ParkOperation::Row(row)
-                if row.reason == ParkReason::Auth && row.until.is_some() =>
-            {
+            ParkOperation::Row(row) if row.reason == ParkReason::Auth && row.until.is_some() => {
                 if let Some(key) = auth_pending_key_for_row(row) {
                     self.mark_auth_history(&key);
                 }
@@ -925,9 +921,11 @@ impl ParkLane {
         // takes to publish, so no park can land on the far side of the
         // admin's re-enable. A clear the queue drops decided nothing, so
         // its sequence is recorded only on a successful send.
-        let slot_fence = clear_key
-            .as_ref()
-            .map(|_| self.slot_fence.lock().unwrap_or_else(|err| err.into_inner()));
+        let slot_fence = clear_key.as_ref().map(|_| {
+            self.slot_fence
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+        });
         if let Err(err) = self.sender.try_send(QueuedPark {
             operation,
             auth_slot,
@@ -2930,20 +2928,12 @@ impl Executor {
             let lane = park_lanes().lane(path);
             for row in &file.auth {
                 if row.parked_until.is_some() {
-                    lane.mark_auth_history(&auth_pending_key(
-                        &row.id,
-                        row.credential.as_deref(),
-                    ));
+                    lane.mark_auth_history(&auth_pending_key(&row.id, row.credential.as_deref()));
                 }
             }
             for row in &file.leg {
-                if row.parked_until.is_some()
-                    && row.park_reason() == Some(ParkReason::Auth)
-                {
-                    lane.mark_auth_history(&auth_pending_key(
-                        &row.id,
-                        row.credential.as_deref(),
-                    ));
+                if row.parked_until.is_some() && row.park_reason() == Some(ParkReason::Auth) {
+                    lane.mark_auth_history(&auth_pending_key(&row.id, row.credential.as_deref()));
                 }
             }
         }
@@ -3103,20 +3093,12 @@ impl Executor {
             let lane = park_lanes().lane(path);
             for row in &file.auth {
                 if row.parked_until.is_some() {
-                    lane.mark_auth_history(&auth_pending_key(
-                        &row.id,
-                        row.credential.as_deref(),
-                    ));
+                    lane.mark_auth_history(&auth_pending_key(&row.id, row.credential.as_deref()));
                 }
             }
             for row in &file.leg {
-                if row.parked_until.is_some()
-                    && row.park_reason() == Some(ParkReason::Auth)
-                {
-                    lane.mark_auth_history(&auth_pending_key(
-                        &row.id,
-                        row.credential.as_deref(),
-                    ));
+                if row.parked_until.is_some() && row.park_reason() == Some(ParkReason::Auth) {
+                    lane.mark_auth_history(&auth_pending_key(&row.id, row.credential.as_deref()));
                 }
             }
         }

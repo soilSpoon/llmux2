@@ -13059,7 +13059,9 @@ async fn a_queued_refusal_cannot_restore_a_park_an_admin_cleared() {
     }
     assert_eq!(clear.len(), 1, "the re-enable queues its file removal");
     let writer = executor.balance_spent_writer().expect("a state writer");
-    writer.write_batch(&refusal).expect("the refusal batch commits");
+    writer
+        .write_batch(&refusal)
+        .expect("the refusal batch commits");
     writer.write_batch(&clear).expect("the clear batch commits");
     // Put the lane back the way it was taken, so the test leaves no
     // half-drained task behind.
