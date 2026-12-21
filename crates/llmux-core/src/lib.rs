@@ -2335,7 +2335,8 @@ impl Executor {
 
     /// Carry runtime usage from the executor a reload replaces onto the one
     /// it builds: the spent fixed-window budget of catalog-discovered legs,
-    /// and the consecutive 5xx streak of free and included legs. A catalog
+    /// the consecutive 5xx streak of free and included legs, and the live
+    /// auth park of the same leg, credential and state file. A catalog
     /// re-poll or an operator reload rebuilds both from the config, but the
     /// rebuild itself is not an upstream outcome: without the carry, a
     /// package that states a daily cap hands out a fresh allowance on every
@@ -2410,6 +2411,24 @@ impl Executor {
                 binding
                     .limits
                     .adopt_fixed_usage(&previous_binding.limits, now);
+            }
+            if same_state_domain {
+                // The auth park is the credential's live outcome, not one
+                // routing generation's. A request already in flight through
+                // the rebuild can observe a fatal refusal after the reload's
+                // read and commit a row only this process's writer sees; with
+                // polling off nothing later reads the file. Sharing the slot
+                // lets that commit close the serving generation too, the way
+                // the 5xx slot is shared. The file stays the authority: the
+                // reload's own apply reconciles the shared slot with its rows,
+                // so a park the file no longer holds is released, and a write
+                // still queued in the lane is kept.
+                let shared = Arc::clone(&previous_binding.auth_parked_until);
+                shared.fetch_max(
+                    binding.auth_parked_until.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                binding.auth_parked_until = shared;
             }
             if same_state_domain
                 && matches!(dep.billing, Billing::Free | Billing::Included)

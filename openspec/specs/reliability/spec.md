@@ -210,9 +210,10 @@ endpoint, upstream model, or automatic-park billing class changed starts
 fresh. An upstream outcome from a request already in flight through the
 rebuild is newer than the rebuild and SHALL apply to the carried count. When
 that outcome reaches the automatic-park threshold, the timed park SHALL apply
-to the replacement executor as well. Only the consecutive-5xx count and that
-automatic park carry this way; budget-guard and free-ledger parks SHALL stay
-with the generation that measured them, so a rebuilt free ledger enforces the
+to the replacement executor as well. Only the consecutive-5xx count, that
+automatic park, and the credential's live auth park SHALL carry this way;
+budget-guard and free-ledger parks SHALL stay with the generation that
+measured them, so a rebuilt free ledger enforces the
 slot its own routing reads and a guard removed from the new config cannot keep
 the replacement executor closed.
 
@@ -431,7 +432,14 @@ park as a first window. An admin clear of a credential's auth rows SHALL
 take effect at the instant it is decided: a refusal decided before the
 clear SHALL neither write its row nor publish its park, even while the
 clear's removal still waits in the writer, because that removal deletes
-the row and the published park would outlast it.
+the row and the published park would outlast it. An auth park decided by a
+request already in flight through a routing rebuild SHALL close the
+replacement executor when the leg id, the credential and the state file are
+unchanged: the live auth slot SHALL be shared across those generations
+rather than rebuilt, so a commit the retired generation makes is seen by
+the serving one. The file SHALL remain the authority over that shared slot:
+an apply that finds no row and no write still queued SHALL release it, and
+one that finds the row SHALL keep the row's end.
 An absent `credential` is a fail-closed
 wildcard: the row parks that deployment whatever credential it now runs,
 so the admin re-enable of a credential (the clear that names it) SHALL NOT
