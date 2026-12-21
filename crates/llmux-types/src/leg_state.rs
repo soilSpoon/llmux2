@@ -727,21 +727,31 @@ impl LegStateFile {
 
     /// Record credential-auth park rows in the file at `path`, apart from
     /// the legs' own rows. One lock, one read and one write; a new row
-    /// never shortens the auth park already in the file.
-    pub fn extend_auth_park_all(path: &std::path::Path, rows: Vec<AuthRow>) -> std::io::Result<()> {
+    /// never shortens the auth park already in the file. Returns the row the
+    /// file now holds for each input row, in input order: a caller that
+    /// owns the leg's runtime auth slot applies the merged end from here,
+    /// so a park with no end closes the running leg without waiting for a
+    /// poll that may be turned off.
+    pub fn extend_auth_park_all(
+        path: &std::path::Path,
+        rows: Vec<AuthRow>,
+    ) -> std::io::Result<Vec<AuthRow>> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let _lock = park_lock(path)?;
         let mut file = Self::load(path)?;
         let mut changed = false;
+        let mut merged = Vec::with_capacity(rows.len());
         for row in rows {
-            changed |= Self::merge_auth_park(&mut file, row);
+            let id = row.id.clone();
+            changed |= Self::merge_auth_park(&mut file, row.clone());
+            merged.push(file.auth(&id).cloned().unwrap_or(row));
         }
         if changed {
             crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
         }
-        Ok(())
+        Ok(merged)
     }
 
     /// The merge `extend_auth_park_all` performs. The latest failure names
@@ -753,33 +763,53 @@ impl LegStateFile {
     /// [`AUTH_PARK_RECHECK_LIMIT`] renewals the row stops ending by itself
     /// and waits for its recovery signal, the row's removal (the admin
     /// re-enable that clears the credential, or an operator dropping it).
+    ///
+    /// The row's key is the deployment, not the credential, and a deployment
+    /// can be given another credential without any code change. When both
+    /// rows name a credential and they differ, the existing row is the
+    /// previous key's history: it is replaced by the new row as given (first
+    /// window, its own end), never merged into it. A row with no credential
+    /// keeps its meaning and is merged as before.
     fn merge_auth_park(file: &mut LegStateFile, mut row: AuthRow) -> bool {
         if let Some(existing) = file.auth(&row.id) {
-            match existing.parked_until {
-                // Already waiting on its recovery signal: a later refusal
-                // is the same state, never a new window to count, and the
-                // new park must not put an end back on it.
-                None => {
-                    row.rechecks = existing.rechecks;
-                    row.parked_until = None;
-                }
-                // The window is still open, so this refusal repeats it.
-                Some(end) if end > row.observed_at => {
-                    row.rechecks = existing.rechecks;
-                    row.parked_until = later_end(existing.parked_until, row.parked_until);
-                }
-                // The window had lapsed before this refusal: the key was
-                // tried again after the park, and refused again.
-                Some(_) => {
-                    row.rechecks = existing.rechecks.saturating_add(1);
-                    if row.rechecks >= AUTH_PARK_RECHECK_LIMIT {
+            // A deployment's id is the row's key, but a deployment can be
+            // given another credential without any code change. A row that
+            // names a different credential than the failure names is that
+            // key's history, not this key's: the new key starts its first
+            // window, with its own end, and inherits neither the count nor an
+            // end that was dropped. Rows without a credential (an older file,
+            // a nameless leg) keep their meaning and are merged as before.
+            let renamed = match (&existing.credential, &row.credential) {
+                (Some(old), Some(new)) => old != new,
+                _ => false,
+            };
+            if !renamed {
+                match existing.parked_until {
+                    // Already waiting on its recovery signal: a later refusal
+                    // is the same state, never a new window to count, and the
+                    // new park must not put an end back on it.
+                    None => {
+                        row.rechecks = existing.rechecks;
                         row.parked_until = None;
                     }
+                    // The window is still open, so this refusal repeats it.
+                    Some(end) if end > row.observed_at => {
+                        row.rechecks = existing.rechecks;
+                        row.parked_until = later_end(existing.parked_until, row.parked_until);
+                    }
+                    // The window had lapsed before this refusal: the key was
+                    // tried again after the park, and refused again.
+                    Some(_) => {
+                        row.rechecks = existing.rechecks.saturating_add(1);
+                        if row.rechecks >= AUTH_PARK_RECHECK_LIMIT {
+                            row.parked_until = None;
+                        }
+                    }
                 }
-            }
-            row.observed_at = existing.observed_at.max(row.observed_at);
-            if existing == &row {
-                return false;
+                row.observed_at = existing.observed_at.max(row.observed_at);
+                if existing == &row {
+                    return false;
+                }
             }
         }
         file.upsert_auth(row);

@@ -704,7 +704,11 @@ recovery, and a free leg's row `free_until` as an input to the expiry gate.
 A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
 only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
 be reported on stderr; a missing file SHALL be an empty state. With polling
-disabled the server SHALL read the file at start and on reload only.
+disabled the server SHALL read the file at start and on reload only, and a
+park the gateway writes SHALL still close the leg when it is written: the
+writer applies the merged end to the running auth park instead of leaving
+the last re-check window there. A clear submitted after that write SHALL
+keep the admin re-enable in force, so a late write cannot park the leg again.
 The poll SHALL apply the state the file holds, not a snapshot the file has
 since replaced. A write commits under the file's writer lock, so an apply
 SHALL re-read the file under that lock and apply only the state confirmed
@@ -721,6 +725,13 @@ removal SHALL release it, so a row with no `parked_until` keeps the leg
 closed across polls until the row is removed; a credentialless row keeps
 the leg closed whatever credential it now runs; an admin re-enable SHALL
 clear that credential's auth park in memory before its file write runs.
+
+#### Scenario: A park with no end holds with polling disabled
+
+WHEN polling is disabled and a credential is refused in the windows that
+reach the limit, so its `[[auth]]` row has no `parked_until`
+THEN the leg stays closed after the last re-check window would have ended,
+and only the row's removal (an admin re-enable) reopens it.
 
 #### Scenario: A park applies without a reload
 

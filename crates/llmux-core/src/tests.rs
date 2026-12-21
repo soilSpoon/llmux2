@@ -12958,6 +12958,7 @@ async fn an_auth_row_that_cannot_be_queued_leaves_no_pending_count() {
             Some(until),
             Some("first".into()),
         )),
+        None,
     );
     assert!(
         !queued,
@@ -12993,6 +12994,7 @@ async fn an_auth_row_is_counted_until_the_writer_commits_it() {
                 Some(until),
                 Some("first".into()),
             )),
+            None,
         ),
         "the row is queued"
     );
@@ -13049,6 +13051,7 @@ async fn a_queued_auth_write_does_not_recreate_a_cleared_park() {
         ParkReason::Auth,
         Some(until),
         Some("first".into()),
+        None,
     );
     writer.clear_auth("first");
     writer.record_credential(
@@ -13057,6 +13060,7 @@ async fn a_queued_auth_write_does_not_recreate_a_cleared_park() {
         ParkReason::Auth,
         Some(until),
         Some("first".into()),
+        None,
     );
     drop(lock);
     super::park_writes_idle(&path).await;
@@ -13092,7 +13096,7 @@ fn a_retried_auth_clear_does_not_erase_a_newer_auth_row() {
         lanes: park_lanes(),
     };
 
-    assert!(lane.submit(&path, ParkOperation::ClearAuth("first".into())));
+    assert!(lane.submit(&path, ParkOperation::ClearAuth("first".into()), None));
     let clear = receiver.try_recv().unwrap();
 
     // The newer row is queued while the clear is out of the queue and its
@@ -13108,6 +13112,7 @@ fn a_retried_auth_clear_does_not_erase_a_newer_auth_row() {
             Some(until),
             Some("first".into()),
         )),
+        None,
     ));
     let err = writer
         .write_batch(std::slice::from_ref(&clear))

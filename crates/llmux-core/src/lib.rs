@@ -701,6 +701,11 @@ fn observed_models_from(leg_state: Option<&std::path::Path>) -> Mutex<HashMap<Ar
 /// one retry: the second loss is reported.
 struct QueuedPark {
     operation: ParkOperation,
+    /// The auth slot of the leg this row parks, when the caller has one.
+    /// The writer applies the end the file's merge produced to this slot, so
+    /// a park that stops ending by time closes the running leg too, even
+    /// when the file poll is turned off (`leg_state_poll_interval_secs = 0`).
+    auth_slot: Option<Arc<AtomicU64>>,
     /// The lane sequence at submit time. A clear fences older auth rows,
     /// so a retry requeued behind it cannot recreate a cleared park.
     seq: u64,
@@ -797,7 +802,12 @@ impl ParkLane {
     /// a full queue drops the row and says so on stderr, since the request
     /// already has its answer and the next 402 for that leg records the
     /// park again. Returns whether the row was queued.
-    fn submit(self: &Arc<Self>, path: &std::path::Path, operation: ParkOperation) -> bool {
+    fn submit(
+        self: &Arc<Self>,
+        path: &std::path::Path,
+        operation: ParkOperation,
+        auth_slot: Option<Arc<AtomicU64>>,
+    ) -> bool {
         let pending_key = match &operation {
             ParkOperation::Row(row) => auth_pending_key_for_row(row),
             ParkOperation::ClearAuth(_) => None,
@@ -834,6 +844,7 @@ impl ParkLane {
         }
         if let Err(err) = self.sender.try_send(QueuedPark {
             operation,
+            auth_slot,
             seq,
             attempts: 0,
         }) {
@@ -1026,9 +1037,9 @@ impl ParkLane {
         for queued in batch {
             let id = queued.operation.loss_id().to_owned();
             if queued.attempts + 1 < PARK_WRITE_ATTEMPTS {
-                let operation = queued.operation.clone();
                 let retry = QueuedPark {
-                    operation,
+                    operation: queued.operation.clone(),
+                    auth_slot: queued.auth_slot.clone(),
                     seq: queued.seq,
                     attempts: queued.attempts + 1,
                 };
@@ -1165,10 +1176,11 @@ impl BalanceSpentWriter {
         reason: ParkReason,
         until: Option<SystemTime>,
     ) {
-        self.record_credential(id, upstream_model, reason, until, None);
+        self.record_credential(id, upstream_model, reason, until, None, None);
     }
 
-    /// [`record`](Self::record) with the credential an auth park names.
+    /// [`record`](Self::record) with the credential an auth park names and
+    /// the leg's auth slot when the caller has one.
     fn record_credential(
         &self,
         id: &str,
@@ -1176,6 +1188,7 @@ impl BalanceSpentWriter {
         reason: ParkReason,
         until: Option<SystemTime>,
         credential: Option<String>,
+        auth_slot: Option<Arc<AtomicU64>>,
     ) {
         self.lanes.lane(&self.path).submit(
             &self.path,
@@ -1186,15 +1199,18 @@ impl BalanceSpentWriter {
                 until,
                 credential,
             )),
+            auth_slot,
         );
     }
 
     /// Queue the removal of a credential's auth rows behind every park
     /// row already queued for the same file.
     fn clear_auth(&self, credential: &str) {
-        self.lanes
-            .lane(&self.path)
-            .submit(&self.path, ParkOperation::ClearAuth(credential.to_owned()));
+        self.lanes.lane(&self.path).submit(
+            &self.path,
+            ParkOperation::ClearAuth(credential.to_owned()),
+            None,
+        );
     }
 
     /// The file work of [`record`](Self::record), on a blocking thread:
@@ -1210,16 +1226,30 @@ impl BalanceSpentWriter {
     /// of after it, where it would erase that row. On a failure the caller
     /// retries the batch once; every operation is idempotent.
     fn write_batch(&self, batch: &[QueuedPark]) -> std::io::Result<()> {
+        // One auth row on its way to the file: the merged row it becomes,
+        // the leg's slot when the caller has one, and its sequence.
+        type PendingAuth = (llmux_types::leg_state::AuthRow, Option<Arc<AtomicU64>>, u64);
+
         fn flush(
             path: &std::path::Path,
             leg_rows: &mut Vec<llmux_types::LegRow>,
-            auth_rows: &mut Vec<llmux_types::leg_state::AuthRow>,
+            auth_rows: &mut Vec<PendingAuth>,
+            slots: &mut Vec<(u64, Arc<AtomicU64>, llmux_types::leg_state::AuthRow)>,
         ) -> std::io::Result<()> {
             if !leg_rows.is_empty() {
                 llmux_types::LegStateFile::extend_park_all(path, std::mem::take(leg_rows))?;
             }
             if !auth_rows.is_empty() {
-                llmux_types::LegStateFile::extend_auth_park_all(path, std::mem::take(auth_rows))?;
+                let pending = std::mem::take(auth_rows);
+                let merged = llmux_types::LegStateFile::extend_auth_park_all(
+                    path,
+                    pending.iter().map(|(row, _, _)| row.clone()).collect(),
+                )?;
+                for ((_, slot, seq), row) in pending.into_iter().zip(merged) {
+                    if let Some(slot) = slot {
+                        slots.push((seq, slot, row));
+                    }
+                }
             }
             Ok(())
         }
@@ -1228,7 +1258,8 @@ impl BalanceSpentWriter {
         let mut ordered: Vec<&QueuedPark> = batch.iter().collect();
         ordered.sort_by_key(|queued| queued.seq);
         let mut leg_rows = Vec::new();
-        let mut auth_rows = Vec::new();
+        let mut auth_rows: Vec<PendingAuth> = Vec::new();
+        let mut slots: Vec<(u64, Arc<AtomicU64>, llmux_types::leg_state::AuthRow)> = Vec::new();
         for queued in ordered {
             match &queued.operation {
                 ParkOperation::Row((id, upstream_model, reason, until, credential)) => {
@@ -1244,7 +1275,7 @@ impl BalanceSpentWriter {
                             llmux_types::leg_state::AuthRow::parked(id, *until, SystemTime::now());
                         row.credential = credential.clone();
                         row.upstream_model = Some(upstream_model.clone());
-                        auth_rows.push(row);
+                        auth_rows.push((row, queued.auth_slot.clone(), queued.seq));
                     } else {
                         let mut row =
                             llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
@@ -1264,13 +1295,32 @@ impl BalanceSpentWriter {
                     }
                 }
                 ParkOperation::ClearAuth(credential) => {
-                    flush(&self.path, &mut leg_rows, &mut auth_rows)?;
+                    flush(&self.path, &mut leg_rows, &mut auth_rows, &mut slots)?;
                     llmux_types::LegStateFile::drop_auth_rows_of(&self.path, credential)?;
                     lane.mark_auth_cleared(credential, queued.seq);
                 }
             }
         }
-        flush(&self.path, &mut leg_rows, &mut auth_rows)
+        flush(&self.path, &mut leg_rows, &mut auth_rows, &mut slots)?;
+        // Every park above is in the file. The running process honors the
+        // merged end now, without waiting for a poll that may be turned off:
+        // a row with no end closes the leg until its removal instead of
+        // leaving the last re-check window in the slot. A clear submitted
+        // after this row wins: the admin re-enable must not be undone by a
+        // row that was queued before it.
+        for (seq, slot, row) in slots {
+            if let Some(credential) = row.credential.as_deref() {
+                let key = auth_pending_key("", Some(credential));
+                if lane
+                    .auth_cleared_at(&key)
+                    .is_some_and(|cleared| seq < cleared)
+                {
+                    continue;
+                }
+            }
+            slot.fetch_max(epoch_nanos(park_until(row.parked_until)), Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -2869,7 +2919,7 @@ impl Executor {
         let until = SystemTime::now() + self.ledger_recheck;
         let writer = self.balance_spent_writer();
         let mut parked = 0;
-        for dep in self.cfg.deployments.iter() {
+        for (idx, dep) in self.cfg.deployments.iter().enumerate() {
             if dep.credential.as_ref() != credential {
                 continue;
             }
@@ -2890,6 +2940,10 @@ impl Executor {
                     ParkReason::Auth,
                     Some(until),
                     Some(credential.to_owned()),
+                    // The writer applies the merged end to this slot, so a
+                    // park with no end closes the running leg even when the
+                    // file poll is turned off.
+                    Some(Arc::clone(&self.bindings[idx].auth_parked_until)),
                 );
             }
             parked += 1;
@@ -2910,7 +2964,15 @@ impl Executor {
                 "*" => "",
                 model => model,
             };
-            writer.record(&dep.id, model, ParkReason::Auth, Some(until));
+            writer.record_credential(
+                &dep.id,
+                model,
+                ParkReason::Auth,
+                Some(until),
+                None,
+                self.binding_index(&dep.id)
+                    .map(|idx| Arc::clone(&self.bindings[idx].auth_parked_until)),
+            );
         }
     }
 
@@ -4670,6 +4732,7 @@ mod balance_spent_writer_tests {
                     Some(until),
                     None,
                 )),
+                auth_slot: None,
                 seq: 1,
                 attempts: 0,
             }])
@@ -4699,6 +4762,7 @@ mod balance_spent_writer_tests {
                     None,
                     None,
                 )),
+                auth_slot: None,
                 seq: 1,
                 attempts: 0,
             }])
@@ -4759,6 +4823,7 @@ mod balance_spent_writer_tests {
                     Some(until),
                     None,
                 )),
+                None,
             ) {
                 queued += 1;
             } else {

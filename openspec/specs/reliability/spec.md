@@ -424,10 +424,20 @@ so the admin re-enable of a credential (the clear that names it) SHALL NOT
 remove it, and deleting the row is the only recovery. A row that names a
 credential SHALL park nothing on a leg that now runs another credential:
 a refused key does not follow a redeploy that installed a different one.
+The merge that records a refusal SHALL scope the history the same way: a
+deployment may be given another credential without a code change, so when
+the row the file holds names a credential and the failure names a different
+one, the gateway SHALL write the failure's row as that credential's first
+window, with no inherited renewal count and its own end, and SHALL NOT carry
+over an absent `parked_until`. A row without a credential SHALL be merged as
+before, because it parks that deployment whatever it runs.
 Two `[[auth]]` rows with one `id` SHALL refuse the file, as two `[[leg]]`
 rows with one id do.
-An auth park occupies the leg's auth slot and not its own park row: an
-`[[auth]]` row's removal SHALL release only the auth park and SHALL leave
+An auth park occupies the leg's auth slot and not its own park row: the
+write that records the row SHALL apply the end its merge produced to that
+slot, so a row with no end closes the running leg when it is written and
+does not wait for a poll. An `[[auth]]` row's removal SHALL release only the
+auth park and SHALL leave
 a cooldown, a spent-balance park or an operator park of the same leg in
 force, and an auth park SHALL NOT replace or shorten those rows' end. A
 `[[leg]]` row with `reason = "auth"` SHALL be read as the older spelling of
@@ -550,6 +560,14 @@ an admin re-enable of a named credential does not remove the row.
 WHEN a `[[auth]]` row names credential `old-key` and the deployment now
 runs credential `current-key`
 THEN the deployment is selected, because its own key was never refused.
+
+#### Scenario: A replaced credential starts its own window
+
+WHEN the `[[auth]]` row in the file names the deployment's previous
+credential, with renewals or with no `parked_until`, and a failure names the
+credential the deployment runs now
+THEN the row written names the new credential, counts no renewals and keeps
+its own end, so the new key is parked for one window and not until removal.
 
 #### Scenario: A refusal inside the open window repeats the park
 
