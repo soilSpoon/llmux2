@@ -13036,12 +13036,13 @@ async fn an_auth_row_that_cannot_be_queued_leaves_no_pending_count() {
     let key = auth_pending_key("dep0", Some("first"));
     let queued = lane.submit(
         &path,
-        ParkOperation::Row((
-            "dep0".into(),
-            "model".into(),
+        ParkOperation::Row(ParkRow::new(
+            "dep0",
+            "model",
             ParkReason::Auth,
             Some(until),
             Some("first".into()),
+            SystemTime::now(),
         )),
         None,
     );
@@ -13072,12 +13073,13 @@ async fn an_auth_row_is_counted_until_the_writer_commits_it() {
     assert!(
         lane.submit(
             &path,
-            ParkOperation::Row((
-                "dep0".into(),
-                "model".into(),
+            ParkOperation::Row(ParkRow::new(
+                "dep0",
+                "model",
                 ParkReason::Auth,
                 Some(until),
                 Some("first".into()),
+                SystemTime::now(),
             )),
             None,
         ),
@@ -13190,12 +13192,13 @@ fn a_retried_auth_clear_does_not_erase_a_newer_auth_row() {
     let until = SystemTime::now() + Duration::from_secs(3_600);
     assert!(lane.submit(
         &path,
-        ParkOperation::Row((
-            "dep0".into(),
-            "model".into(),
+        ParkOperation::Row(ParkRow::new(
+            "dep0",
+            "model",
             ParkReason::Auth,
             Some(until),
             Some("first".into()),
+            SystemTime::now(),
         )),
         None,
     ));

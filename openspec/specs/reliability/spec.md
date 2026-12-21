@@ -418,7 +418,17 @@ after its park and refused again. At two renewals the gateway SHALL write
 the row with no `parked_until`, so the park stops ending by time and waits
 for its recovery signal, and a later refusal SHALL NOT put an end back on
 it. The count SHALL survive a rewrite, a poll and a reload; a row written
-without the key SHALL load as zero. An absent `credential` is a fail-closed
+without the key SHALL load as zero. The instant a refusal is observed
+SHALL be the instant its upstream answer arrived, not the instant the
+blocking writer reached the file: a row the queue holds past the end of
+the window it belongs to SHALL be merged as the refusal that was observed
+inside it, and the park's deadline SHALL be derived from that same
+instant. A successful request on the credential's key SHALL clear the
+credential's auth park and its renewal count, because the key works and
+the windows an earlier refusal opened are stale; the clear SHALL be
+decided at that success's instant, so a refusal observed after it SHALL
+park as a first window.
+An absent `credential` is a fail-closed
 wildcard: the row parks that deployment whatever credential it now runs,
 so the admin re-enable of a credential (the clear that names it) SHALL NOT
 remove it, and deleting the row is the only recovery. A row that names a

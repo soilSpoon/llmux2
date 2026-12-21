@@ -517,17 +517,44 @@ pub const FREE_5XX_PARK_AFTER: u32 = 3;
 pub const FREE_5XX_PARK_FOR: Duration = Duration::from_secs(2 * 3600);
 
 /// One park row on its way to the leg state file: the deployment id, the
-/// upstream model sent, why the leg is parked, and when the park ends.
-/// A queued park row: the leg id, the upstream model id, the reason, the
-/// end, and the credential an auth park names (`None` for every other
-/// reason and for a nameless leg).
-type ParkRow = (
-    String,
-    String,
-    ParkReason,
-    Option<SystemTime>,
-    Option<String>,
-);
+/// upstream model sent, why the leg is parked, when the park ends, and the
+/// credential an auth park names (`None` for every other reason and for a
+/// nameless leg).
+#[derive(Clone)]
+struct ParkRow {
+    id: String,
+    upstream_model: String,
+    reason: ParkReason,
+    until: Option<SystemTime>,
+    credential: Option<String>,
+    /// When the upstream answer that caused this park was observed. An auth
+    /// park decides its window from this instant, not from when the blocking
+    /// writer reaches the file: a refusal queued behind other work can be
+    /// written after a deadline it preceded, and that delay must not be
+    /// counted as a renewal. Every other reason's row is written at the
+    /// instant the blocking writer reaches it; nothing reads that instant.
+    observed_at: SystemTime,
+}
+
+impl ParkRow {
+    fn new(
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+        credential: Option<String>,
+        observed_at: SystemTime,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            upstream_model: upstream_model.to_owned(),
+            reason,
+            until,
+            credential,
+            observed_at,
+        }
+    }
+}
 
 /// Writes a park row spends on its lock before it gives up. A row that
 /// loses its first write is queued once more; the second loss is final.
@@ -545,7 +572,7 @@ enum ParkOperation {
 impl ParkOperation {
     fn loss_id(&self) -> &str {
         match self {
-            Self::Row(row) => &row.0,
+            Self::Row(row) => &row.id,
             Self::ClearAuth(credential) => credential,
         }
     }
@@ -561,7 +588,7 @@ fn auth_pending_key(id: &str, credential: Option<&str>) -> String {
 }
 
 fn auth_pending_key_for_row(row: &ParkRow) -> Option<String> {
-    (row.2 == ParkReason::Auth).then(|| auth_pending_key(&row.0, row.4.as_deref()))
+    (row.reason == ParkReason::Auth).then(|| auth_pending_key(&row.id, row.credential.as_deref()))
 }
 
 /// Whether an auth row for this leg state file is waiting to be written.
@@ -817,7 +844,7 @@ impl ParkLane {
             ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
         };
         let server_5xx_key = match &operation {
-            ParkOperation::Row(row) if row.2 == ParkReason::Server5xx => Some(row.0.clone()),
+            ParkOperation::Row(row) if row.reason == ParkReason::Server5xx => Some(row.id.clone()),
             _ => None,
         };
         // Count each auth operation before it can be written. The drain task
@@ -913,8 +940,8 @@ impl ParkLane {
                 if let Some(key) = auth_pending_key_for_row(row) {
                     Self::untrack_pending(&self.auth_pending, &key);
                 }
-                if row.2 == ParkReason::Server5xx {
-                    Self::untrack_pending(&self.server_5xx_pending, &row.0);
+                if row.reason == ParkReason::Server5xx {
+                    Self::untrack_pending(&self.server_5xx_pending, &row.id);
                 }
             }
             ParkOperation::ClearAuth(credential) => {
@@ -979,13 +1006,13 @@ impl ParkLane {
         let ParkOperation::Row(row) = operation else {
             return;
         };
-        if row.2 != ParkReason::Server5xx {
+        if row.reason != ParkReason::Server5xx {
             return;
         }
         self.server_5xx_committed
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(row.0.clone(), seq);
+            .insert(row.id.clone(), seq);
     }
 
     fn auth_clear_pending(&self, key: &str) -> bool {
@@ -1190,14 +1217,43 @@ impl BalanceSpentWriter {
         credential: Option<String>,
         auth_slot: Option<Arc<AtomicU64>>,
     ) {
+        self.record_credential_at(
+            id,
+            upstream_model,
+            reason,
+            until,
+            credential,
+            auth_slot,
+            SystemTime::now(),
+        );
+    }
+
+    /// [`record_credential`](Self::record_credential) with the instant the
+    /// refusal was observed. The auth park's deadline is derived from that
+    /// same instant by the caller, so the row's window and its recorded
+    /// observation can never straddle the deadline: the queue may hold the
+    /// write past the end of the window, and the merge must not take that
+    /// delay for a fresh refusal.
+    #[allow(clippy::too_many_arguments)]
+    fn record_credential_at(
+        &self,
+        id: &str,
+        upstream_model: &str,
+        reason: ParkReason,
+        until: Option<SystemTime>,
+        credential: Option<String>,
+        auth_slot: Option<Arc<AtomicU64>>,
+        observed_at: SystemTime,
+    ) {
         self.lanes.lane(&self.path).submit(
             &self.path,
-            ParkOperation::Row((
-                id.to_owned(),
-                upstream_model.to_owned(),
+            ParkOperation::Row(ParkRow::new(
+                id,
+                upstream_model,
                 reason,
                 until,
                 credential,
+                observed_at,
             )),
             auth_slot,
         );
@@ -1262,24 +1318,37 @@ impl BalanceSpentWriter {
         let mut slots: Vec<(u64, Arc<AtomicU64>, llmux_types::leg_state::AuthRow)> = Vec::new();
         for queued in ordered {
             match &queued.operation {
-                ParkOperation::Row((id, upstream_model, reason, until, credential)) => {
-                    if *reason == ParkReason::Auth {
-                        let key = auth_pending_key(id, credential.as_deref());
+                ParkOperation::Row(row) => {
+                    if row.reason == ParkReason::Auth {
+                        let key = auth_pending_key(&row.id, row.credential.as_deref());
                         if lane
                             .auth_cleared_at(&key)
                             .is_some_and(|cleared| queued.seq < cleared)
                         {
                             continue;
                         }
-                        let mut row =
-                            llmux_types::leg_state::AuthRow::parked(id, *until, SystemTime::now());
-                        row.credential = credential.clone();
-                        row.upstream_model = Some(upstream_model.clone());
-                        auth_rows.push((row, queued.auth_slot.clone(), queued.seq));
+                        // The auth row carries the refusal's own instant. The
+                        // merge counts a renewal from when the refusal was
+                        // observed, so a write the queue delayed past the
+                        // window's end still repeats that window instead of
+                        // renewing it. A leg row keeps the write instant: no
+                        // merge reads it.
+                        let mut park = llmux_types::leg_state::AuthRow::parked(
+                            &row.id,
+                            row.until,
+                            row.observed_at,
+                        );
+                        park.credential = row.credential.clone();
+                        park.upstream_model = Some(row.upstream_model.clone());
+                        auth_rows.push((park, queued.auth_slot.clone(), queued.seq));
                     } else {
-                        let mut row =
-                            llmux_types::LegRow::parked(id, *reason, *until, SystemTime::now());
-                        row.credential = credential.clone();
+                        let mut park = llmux_types::LegRow::parked(
+                            &row.id,
+                            row.reason,
+                            row.until,
+                            SystemTime::now(),
+                        );
+                        park.credential = row.credential.clone();
                         // A 5xx park is written without a reason. The row's
                         // `state` and `parked_until` alone park the leg until the
                         // same instant in every build: an older binary, whose
@@ -1287,11 +1356,11 @@ impl BalanceSpentWriter {
                         // file on a value it cannot parse and fail to start after
                         // a rollback. An absent reason is a park that ends by
                         // itself; nothing else revives it.
-                        if *reason == ParkReason::Server5xx {
-                            row.reason = None;
+                        if row.reason == ParkReason::Server5xx {
+                            park.reason = None;
                         }
-                        row.upstream_model = Some(upstream_model.clone());
-                        leg_rows.push(row);
+                        park.upstream_model = Some(row.upstream_model.clone());
+                        leg_rows.push(park);
                     }
                 }
                 ParkOperation::ClearAuth(credential) => {
@@ -2916,7 +2985,10 @@ impl Executor {
         {
             return 0;
         }
-        let until = SystemTime::now() + self.ledger_recheck;
+        // One instant for the deadline and for the row: the window a
+        // refusal belongs to is decided by when it was observed.
+        let now = SystemTime::now();
+        let until = now + self.ledger_recheck;
         let writer = self.balance_spent_writer();
         let mut parked = 0;
         for (idx, dep) in self.cfg.deployments.iter().enumerate() {
@@ -2934,7 +3006,7 @@ impl Executor {
                     "*" => "",
                     model => model,
                 };
-                writer.record_credential(
+                writer.record_credential_at(
                     &dep.id,
                     model,
                     ParkReason::Auth,
@@ -2944,6 +3016,7 @@ impl Executor {
                     // park with no end closes the running leg even when the
                     // file poll is turned off.
                     Some(Arc::clone(&self.bindings[idx].auth_parked_until)),
+                    now,
                 );
             }
             parked += 1;
@@ -2955,7 +3028,9 @@ impl Executor {
     /// credential, which has no credential to close. The park ends at a
     /// re-check like a credential's, and its row names no credential.
     fn park_auth_leg(&self, dep: &Deployment) {
-        let until = SystemTime::now() + self.ledger_recheck;
+        // One instant for the deadline and for the row, as for a credential.
+        let now = SystemTime::now();
+        let until = now + self.ledger_recheck;
         self.park_deployment(&dep.id, ParkReason::Auth, Some(until));
         if let Some(writer) = self.balance_spent_writer() {
             // The configured model when it names one; a catch-all leg
@@ -2964,7 +3039,7 @@ impl Executor {
                 "*" => "",
                 model => model,
             };
-            writer.record_credential(
+            writer.record_credential_at(
                 &dep.id,
                 model,
                 ParkReason::Auth,
@@ -2972,6 +3047,7 @@ impl Executor {
                 None,
                 self.binding_index(&dep.id)
                     .map(|idx| Arc::clone(&self.bindings[idx].auth_parked_until)),
+                now,
             );
         }
     }
@@ -4684,6 +4760,7 @@ mod balance_spent_writer_tests {
     use super::park_lanes;
     use super::BalanceSpentWriter;
     use super::ParkOperation;
+    use super::ParkRow;
     use super::QueuedPark;
     use llmux_types::leg_state::PARK_LOCK_WAIT;
     use llmux_types::{LegStateFile, ParkReason};
@@ -4725,12 +4802,13 @@ mod balance_spent_writer_tests {
         let until = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         writer
             .write_batch(&[QueuedPark {
-                operation: ParkOperation::Row((
-                    "cantrust-tencent-hy3".into(),
-                    "tencent/hy3".into(),
+                operation: ParkOperation::Row(ParkRow::new(
+                    "cantrust-tencent-hy3",
+                    "tencent/hy3",
                     ParkReason::Balance402,
                     Some(until),
                     None,
+                    SystemTime::now(),
                 )),
                 auth_slot: None,
                 seq: 1,
@@ -4755,12 +4833,13 @@ mod balance_spent_writer_tests {
         let started = Instant::now();
         writer
             .write_batch(&[QueuedPark {
-                operation: ParkOperation::Row((
-                    "cantrust-tencent-hy3".into(),
-                    "tencent/hy3".into(),
+                operation: ParkOperation::Row(ParkRow::new(
+                    "cantrust-tencent-hy3",
+                    "tencent/hy3",
                     ParkReason::Balance402,
                     None,
                     None,
+                    SystemTime::now(),
                 )),
                 auth_slot: None,
                 seq: 1,
@@ -4816,12 +4895,13 @@ mod balance_spent_writer_tests {
             let id = format!("leg-{i}");
             if lane.submit(
                 &path,
-                ParkOperation::Row((
-                    id,
-                    "model".into(),
+                ParkOperation::Row(ParkRow::new(
+                    &id,
+                    "model",
                     ParkReason::Balance402,
                     Some(until),
                     None,
+                    SystemTime::now(),
                 )),
                 None,
             ) {
