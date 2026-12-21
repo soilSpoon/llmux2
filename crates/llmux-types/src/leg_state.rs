@@ -1909,6 +1909,80 @@ observed_at = 2026-12-04T00:00:00Z
         assert_eq!(parsed.auth("dep"), Some(&counted));
     }
 
+    /// A deployment can be given another credential without any code
+    /// change. A row the previous credential left untimed is that key's
+    /// history: the new key's first refusal must not become a park until
+    /// the row's removal.
+    #[test]
+    fn a_credential_change_does_not_inherit_an_untimed_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        let mut dead = auth_row("dep", "old-key", None, seen);
+        dead.rechecks = AUTH_PARK_RECHECK_LIMIT;
+        LegStateFile::extend_auth_park_all(&path, vec![dead]).unwrap();
+        // The operator replaces the key on the same deployment; the new
+        // key is refused once, inside its first window.
+        let observed = seen + window;
+        let end = observed + window;
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "new-key", Some(end), observed)],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.auth("dep").unwrap();
+        assert_eq!(row.credential.as_deref(), Some("new-key"));
+        assert_eq!(
+            row.rechecks, 0,
+            "a new key starts with its first window: {row:?}"
+        );
+        assert_eq!(
+            row.parked_until,
+            Some(end),
+            "a new key keeps its own end: {row:?}"
+        );
+    }
+
+    /// A lapsed row of the previous key counts that key's renewals, not the
+    /// new key's first refusal: replacing a dead key must not hand the new
+    /// key a park until the row's removal.
+    #[test]
+    fn a_credential_change_does_not_inherit_the_previous_renewal_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        // The previous key had one renewal and its window lapsed.
+        let mut lapsed = auth_row(
+            "dep",
+            "old-key",
+            Some(seen - Duration::from_secs(3_600)),
+            seen - window,
+        );
+        lapsed.rechecks = 1;
+        LegStateFile::extend_auth_park_all(&path, vec![lapsed]).unwrap();
+        let observed = seen;
+        let end = observed + window;
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "new-key", Some(end), observed)],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.auth("dep").unwrap();
+        assert_eq!(
+            row.rechecks, 0,
+            "the new key has no renewals of its own: {row:?}"
+        );
+        assert_eq!(
+            row.parked_until,
+            Some(end),
+            "the new key keeps its own timed end: {row:?}"
+        );
+    }
+
     #[test]
     fn an_empty_or_missing_file_is_no_park() {
         assert_eq!(LegStateFile::parse("").unwrap().0, LegStateFile::default());
