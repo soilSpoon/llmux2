@@ -13145,6 +13145,253 @@ async fn a_successful_recheck_starts_a_fresh_refusal_streak() {
     );
 }
 
+/// The lane's auth history marker and every live auth slot must match the
+/// rows the file holds after a transition: a row that still ends by time
+/// is history a later success resets, and the slot is the later end of the
+/// rows that remain. Call it after `park_writes_idle`, so no write is
+/// still queued.
+fn assert_auth_state_matches_file(executor: &Executor, path: &std::path::Path) {
+    let file = llmux_types::LegStateFile::load(path).unwrap();
+    let lane = super::park_lanes().lane(path);
+    for row in &file.auth {
+        if row.parked_until.is_some() {
+            let key = super::auth_pending_key(&row.id, row.credential.as_deref());
+            assert!(
+                lane.auth_history(&key),
+                "a timed row lost its history marker: {row:?}"
+            );
+        }
+    }
+    for row in &file.leg {
+        if row.park_reason() == Some(ParkReason::Auth) && row.parked_until.is_some() {
+            let key = super::auth_pending_key(&row.id, row.credential.as_deref());
+            assert!(
+                lane.auth_history(&key),
+                "a timed row lost its history marker: {row:?}"
+            );
+        }
+    }
+    for (idx, dep) in executor.cfg.deployments.iter().enumerate() {
+        let Some(credential) = dep.credential.as_deref() else {
+            continue;
+        };
+        // A row belongs to its leg and to a credential it names: a row that
+        // names another credential parks nothing here, and a row with none
+        // (an older file) parks the leg as before.
+        let owned = |row_credential: Option<&str>| row_credential.is_none_or(|id| id == credential);
+        let mut target = 0;
+        for row in file
+            .auth
+            .iter()
+            .filter(|row| row.id.as_str() == dep.id.as_ref() && owned(row.credential.as_deref()))
+        {
+            target = target.max(super::epoch_nanos(super::park_until(row.parked_until)));
+        }
+        for row in file.leg.iter().filter(|row| {
+            row.id.as_str() == dep.id.as_ref()
+                && row.park_reason() == Some(ParkReason::Auth)
+                && owned(row.credential.as_deref())
+        }) {
+            target = target.max(super::epoch_nanos(super::park_until(row.parked_until)));
+        }
+        let live = executor.bindings[idx]
+            .auth_parked_until
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            live,
+            target,
+            "the slot of {} disagrees with the rows the file holds: {file:?}",
+            dep.id.as_ref()
+        );
+    }
+}
+
+/// A restart on the default state path must not renew a lapsed row. The
+/// server reads the file and builds its executor before it names the path
+/// it writes to, so the build's own seed has no path: a success before the
+/// first poll still has the key's timed rows as history to reset.
+#[tokio::test]
+async fn a_restart_on_the_default_state_path_never_renews_a_lapsed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    // One renewal behind each leg of "first" and a window that has lapsed,
+    // so one more refusal would wait for a person instead of ending by time.
+    let seen = SystemTime::now() - Duration::from_secs(2 * 3_600);
+    let end = SystemTime::now() - Duration::from_secs(3_600);
+    let mut file = llmux_types::LegStateFile::default();
+    for id in ["dep0", "dep1"] {
+        let mut row = llmux_types::leg_state::AuthRow::parked(id, Some(end), seen);
+        row.credential = Some("first".into());
+        row.upstream_model = Some("model".into());
+        row.rechecks = llmux_types::leg_state::AUTH_PARK_RECHECK_LIMIT - 1;
+        file.auth.push(row);
+    }
+    std::fs::write(&path, file.to_toml()).unwrap();
+    // The server's shape on its default path: the rows were read before
+    // the build, the config names no path, and the path is set after it.
+    let (mut executor, adapter, _server) = fixture_with_leg_state(file, &[]).await;
+    assert!(
+        executor.cfg.server.leg_state_path.is_none(),
+        "the fixture must build the way the server does on its default path"
+    );
+    executor.set_leg_state_path(path.clone());
+    // No poll has run: `sync_leg_state` is the poll, and it is not called.
+
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    super::park_writes_idle(&path).await;
+
+    // A later re-check is refused again.
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::Auth { refreshable: false });
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep2",
+        "the refused credential falls back to another one"
+    );
+    super::park_writes_idle(&path).await;
+
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.auth("dep0").expect("the later refusal is recorded");
+    assert_eq!(
+        row.rechecks, 0,
+        "a success before the first poll starts a fresh streak: {row:?}"
+    );
+    assert!(
+        row.parked_until.is_some(),
+        "the new streak ends at its own re-check: {row:?}"
+    );
+    assert_auth_state_matches_file(&executor, &path);
+}
+
+/// A success and a refusal that commit in one batch: the recovery must
+/// keep the history of the refusal the routing observed after it. The row
+/// the refusal writes is still in the file, so a later success has a
+/// streak to reset instead of renewing the window it already closed.
+#[tokio::test]
+async fn a_success_and_a_newer_refusal_in_one_batch_keep_the_refusal_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    // A re-check window short enough to wait out inside the test.
+    let (mut executor, adapter, _server) =
+        fixture_with_leg_state_recheck(Default::default(), &[], Duration::from_millis(500)).await;
+    executor.set_leg_state_path(path.clone());
+    // One lapsed timed row per leg of "first": the lane knows the key has
+    // history, so the success below submits a recovery.
+    let seen = SystemTime::now() - Duration::from_secs(2 * 3_600);
+    let end = SystemTime::now() - Duration::from_secs(3_600);
+    let mut file = llmux_types::LegStateFile::default();
+    for id in ["dep0", "dep1"] {
+        let mut row = llmux_types::leg_state::AuthRow::parked(id, Some(end), seen);
+        row.credential = Some("first".into());
+        row.upstream_model = Some("model".into());
+        file.auth.push(row);
+    }
+    std::fs::write(&path, file.to_toml()).unwrap();
+    executor.sync_leg_state(&file);
+    // Hold the lane so the success's recovery and the refusal it is
+    // followed by land in one batch.
+    let lane = super::park_lanes().lane(&path);
+    *lane.draining.lock().unwrap_or_else(|err| err.into_inner()) = true;
+    let mut receiver = lane
+        .receiver
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+        .unwrap();
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    let mut batch = Vec::new();
+    while let Ok(queued) = receiver.try_recv() {
+        batch.push(queued);
+    }
+    assert!(
+        matches!(&batch[0].operation, ParkOperation::AuthRecovered { .. }),
+        "the success is submitted before the refusal"
+    );
+    let refusal_rows = batch
+        .iter()
+        .filter(|queued| {
+            matches!(&queued.operation, ParkOperation::Row(row) if row.reason == ParkReason::Auth)
+        })
+        .count();
+    assert_eq!(
+        refusal_rows, 2,
+        "one refusal row per leg of the refused credential"
+    );
+    let writer = executor.balance_spent_writer().expect("a state writer");
+    writer.write_batch(&batch).expect("the batch commits");
+    // The drain task's own bookkeeping after a batch commits.
+    for queued in &batch {
+        lane.untrack_operation(&queued.operation);
+    }
+    *lane.receiver.lock().unwrap_or_else(|err| err.into_inner()) = Some(receiver);
+    *lane.draining.lock().unwrap_or_else(|err| err.into_inner()) = false;
+
+    // The refusal's window lapses; no poll runs.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    // A re-check succeeds, then a later one is refused.
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    super::park_writes_idle(&path).await;
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::Auth { refreshable: false });
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep2");
+    super::park_writes_idle(&path).await;
+
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.auth("dep0").expect("the later refusal is recorded");
+    assert_eq!(
+        row.rechecks, 0,
+        "a success after the batched refusal starts a fresh streak: {row:?}"
+    );
+    assert_auth_state_matches_file(&executor, &path);
+}
+
+/// A recovered credential routes again without a poll: the row left the
+/// file, so the live auth slot it parked must leave with it instead of
+/// holding the leg until a re-read that may be turned off.
+#[tokio::test]
+async fn a_recovered_credential_routes_again_without_a_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_file(&dir);
+    let (mut executor, _adapter, _server) = fixture_with_leg_state(Default::default(), &[]).await;
+    executor.set_leg_state_path(path.clone());
+    assert_eq!(executor.park_credential_auth("first"), 2);
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+
+    let writer = executor.balance_spent_writer().expect("a state writer");
+    assert!(
+        writer.record_auth_recovery_if_historic("dep0", "first"),
+        "the park row the writer just wrote is history"
+    );
+    super::park_writes_idle(&path).await;
+
+    // No poll runs: the file and the slot alone decide the routing.
+    assert!(
+        executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "the recovered credential is in the buyer's list again"
+    );
+    assert!(
+        !super::park_lanes()
+            .lane(&path)
+            .auth_history("credential:first"),
+        "a key with no row left is no longer history"
+    );
+    assert_auth_state_matches_file(&executor, &path);
+}
+
 /// Auth and cooldown parks of one leg are independent rows. Recovering
 /// the credential must not erase the leg's own unexpired cooldown.
 #[tokio::test]
