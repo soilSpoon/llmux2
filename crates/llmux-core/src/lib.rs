@@ -3216,7 +3216,7 @@ impl Executor {
         // file's, so this covers a restart and a poll, and a row still
         // waiting in this process's writer is marked at submit instead.
         if let Some(path) = self.leg_state_path.as_deref() {
-            Self::seed_auth_history(file, path);
+            Self::seed_auth_history(&file, path);
         }
         // Park slots are only half of the file's routing input: its
         // `free_until` rows gate expiry too. Keep the rows the expiry
