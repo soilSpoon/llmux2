@@ -441,6 +441,30 @@ pub struct AuthRow {
     pub parked_until: Option<SystemTime>,
     #[serde(with = "rfc3339")]
     pub observed_at: SystemTime,
+    /// How many of this credential's auth park windows were renewed after
+    /// their previous end had already lapsed. A refusal inside an open
+    /// window repeats it and does not count; each lapsed-window refusal
+    /// proves the key was tried again and refused again. Zero for a first
+    /// refusal and for a row written by a build that has no such field.
+    /// Reaching [`AUTH_PARK_RECHECK_LIMIT`] leaves the row with no
+    /// `parked_until`, so it waits for its recovery signal instead of
+    /// ending by time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rechecks: u32,
+}
+
+/// How many auth park windows a credential may be refused in before the
+/// park stops ending by itself: the first refusal, then this many renewals
+/// after a lapsed window. Two renewals mean three consecutive windows
+/// refused, a key that has been dead across at least two full re-check
+/// intervals. One renewal is not enough (a window can lapse while a slow
+/// re-check is still in flight) and more would keep a dead free leg in the
+/// buyer's list for weeks, because the weekly sweep is the only thing that
+/// tries it.
+pub const AUTH_PARK_RECHECK_LIMIT: u32 = 2;
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl AuthRow {
@@ -455,6 +479,7 @@ impl AuthRow {
             upstream_model: None,
             parked_until: until,
             observed_at,
+            rechecks: 0,
         }
     }
 }
@@ -700,33 +725,134 @@ impl LegStateFile {
         Ok(dropped)
     }
 
+    /// Drop the auth history a request at `served_at` proved stale: the
+    /// credential served a request, so every row naming it that still ended
+    /// by time was a refusal before that success, and its renewal count
+    /// belongs to a window that is over. Rows waiting for their recovery
+    /// signal (no `parked_until`) stay: only a person ends those. A row
+    /// observed after the success is a newer refusal and stays too, so a
+    /// refusal the routing saw after this write cannot be erased by it.
+    /// `credential` names the key; `None` is a nameless leg, whose own row
+    /// is the only one the success proves. One lock, one read and one
+    /// write; nothing is written when no row matches, and a file that does
+    /// not parse is an error, never overwritten.
+    pub fn drop_lapsed_auth_rows_of(
+        path: &std::path::Path,
+        id: &str,
+        credential: Option<&str>,
+        served_at: SystemTime,
+    ) -> std::io::Result<usize> {
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        let before = file.auth.len() + file.leg.len();
+        let same_key = |row_credential: Option<&str>, row_id: &str| match credential {
+            Some(credential) => row_credential == Some(credential),
+            None => row_credential.is_none() && row_id == id,
+        };
+        file.auth.retain(|row| {
+            !(same_key(row.credential.as_deref(), &row.id)
+                && row.parked_until.is_some()
+                && row.observed_at <= served_at)
+        });
+        file.leg.retain(|row| {
+            !(row.state == LegState::Parked
+                && row.park_reason() == Some(ParkReason::Auth)
+                && same_key(row.credential.as_deref(), &row.id)
+                && row.parked_until.is_some()
+                && row.observed_at <= served_at)
+        });
+        let dropped = before - (file.auth.len() + file.leg.len());
+        if dropped > 0 {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(dropped)
+    }
+
     /// Record credential-auth park rows in the file at `path`, apart from
     /// the legs' own rows. One lock, one read and one write; a new row
-    /// never shortens the auth park already in the file.
-    pub fn extend_auth_park_all(path: &std::path::Path, rows: Vec<AuthRow>) -> std::io::Result<()> {
+    /// never shortens the auth park already in the file. Returns the row the
+    /// file now holds for each input row, in input order: a caller that
+    /// owns the leg's runtime auth slot applies the merged end from here,
+    /// so a park with no end closes the running leg without waiting for a
+    /// poll that may be turned off.
+    pub fn extend_auth_park_all(
+        path: &std::path::Path,
+        rows: Vec<AuthRow>,
+    ) -> std::io::Result<Vec<AuthRow>> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let _lock = park_lock(path)?;
         let mut file = Self::load(path)?;
         let mut changed = false;
+        let mut merged = Vec::with_capacity(rows.len());
         for row in rows {
-            changed |= Self::merge_auth_park(&mut file, row);
+            let id = row.id.clone();
+            changed |= Self::merge_auth_park(&mut file, row.clone());
+            merged.push(file.auth(&id).cloned().unwrap_or(row));
         }
         if changed {
             crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
         }
-        Ok(())
+        Ok(merged)
     }
 
     /// The merge `extend_auth_park_all` performs. The latest failure names
-    /// the credential and model, while the park end itself only moves later.
+    /// the credential and model, and while the window is open the park end
+    /// only moves later. A refusal that arrives while the previous window is
+    /// still open repeats the park and is not a new window. A refusal that
+    /// arrives after the window lapsed proves the credential was tried again
+    /// and refused again, so it counts a renewal; at
+    /// [`AUTH_PARK_RECHECK_LIMIT`] renewals the row stops ending by itself
+    /// and waits for its recovery signal, the row's removal (the admin
+    /// re-enable that clears the credential, or an operator dropping it).
+    ///
+    /// The row's key is the deployment, not the credential, and a deployment
+    /// can be given another credential without any code change. When both
+    /// rows name a credential and they differ, the existing row is the
+    /// previous key's history: it is replaced by the new row as given (first
+    /// window, its own end), never merged into it. A row with no credential
+    /// keeps its meaning and is merged as before.
     fn merge_auth_park(file: &mut LegStateFile, mut row: AuthRow) -> bool {
         if let Some(existing) = file.auth(&row.id) {
-            row.parked_until = later_end(existing.parked_until, row.parked_until);
-            row.observed_at = existing.observed_at.max(row.observed_at);
-            if existing == &row {
-                return false;
+            // A deployment's id is the row's key, but a deployment can be
+            // given another credential without any code change. A row that
+            // names a different credential than the failure names is that
+            // key's history, not this key's: the new key starts its first
+            // window, with its own end, and inherits neither the count nor an
+            // end that was dropped. Rows without a credential (an older file,
+            // a nameless leg) keep their meaning and are merged as before.
+            let renamed = match (&existing.credential, &row.credential) {
+                (Some(old), Some(new)) => old != new,
+                _ => false,
+            };
+            if !renamed {
+                match existing.parked_until {
+                    // Already waiting on its recovery signal: a later refusal
+                    // is the same state, never a new window to count, and the
+                    // new park must not put an end back on it.
+                    None => {
+                        row.rechecks = existing.rechecks;
+                        row.parked_until = None;
+                    }
+                    // The window is still open, so this refusal repeats it.
+                    Some(end) if end > row.observed_at => {
+                        row.rechecks = existing.rechecks;
+                        row.parked_until = later_end(existing.parked_until, row.parked_until);
+                    }
+                    // The window had lapsed before this refusal: the key was
+                    // tried again after the park, and refused again.
+                    Some(_) => {
+                        row.rechecks = existing.rechecks.saturating_add(1);
+                        if row.rechecks >= AUTH_PARK_RECHECK_LIMIT {
+                            row.parked_until = None;
+                        }
+                    }
+                }
+                row.observed_at = existing.observed_at.max(row.observed_at);
+                if existing == &row {
+                    return false;
+                }
             }
         }
         file.upsert_auth(row);
@@ -1155,6 +1281,7 @@ const AUTH_ROW_KEYS: &[&str] = &[
     "upstream_model",
     "parked_until",
     "observed_at",
+    "rechecks",
 ];
 /// The top-level keys of the file this version reads.
 const FILE_KEYS: &[&str] = &["leg", "auth", "ledger"];
@@ -1657,6 +1784,275 @@ observed_at = 2026-12-04T00:00:00Z
         assert_eq!(
             row.park_reason().unwrap().recovery_signal(),
             RecoverySignal::AuthSucceeded
+        );
+    }
+
+    fn auth_row(
+        id: &str,
+        credential: &str,
+        until: Option<SystemTime>,
+        observed_at: SystemTime,
+    ) -> AuthRow {
+        let mut row = AuthRow::parked(id, until, observed_at);
+        row.credential = Some(credential.to_owned());
+        row
+    }
+
+    /// Each refusal in a window that had already ended is a renewal: a
+    /// credential refused in three consecutive windows stops ending its
+    /// park by time and waits for its removal.
+    #[test]
+    fn a_credential_refused_in_lapsed_windows_stops_parking_by_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        // The first refusal parks the leg for one re-check window.
+        let end = seen + window;
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "dead-key", Some(end), seen)],
+        )
+        .unwrap();
+        // Two more refusals, each at least one full window after the
+        // previous end: the key was tried again after its park and refused
+        // again both times.
+        let refusals = [
+            end + Duration::from_secs(1),
+            end + window + Duration::from_secs(2),
+        ];
+        for (renewal, observed) in refusals.into_iter().enumerate() {
+            LegStateFile::extend_auth_park_all(
+                &path,
+                vec![auth_row(
+                    "dep",
+                    "dead-key",
+                    Some(observed + window),
+                    observed,
+                )],
+            )
+            .unwrap();
+            let file = LegStateFile::load(&path).unwrap();
+            let row = file.auth("dep").unwrap();
+            let expected = renewal as u32 + 1;
+            assert_eq!(row.rechecks, expected);
+            assert_eq!(
+                row.parked_until.is_some(),
+                expected < AUTH_PARK_RECHECK_LIMIT,
+                "renewal {expected}: {row:?}"
+            );
+        }
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.auth("dep").unwrap();
+        assert_eq!(row.rechecks, AUTH_PARK_RECHECK_LIMIT);
+        assert_eq!(
+            row.parked_until, None,
+            "a key refused in three windows waits for its recovery signal"
+        );
+    }
+
+    /// A refusal inside the open window repeats the park; it is not a
+    /// renewal, so it must not bring the untimed park one refusal closer.
+    #[test]
+    fn a_refusal_inside_the_open_auth_window_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "dead-key", Some(seen + window), seen)],
+        )
+        .unwrap();
+        // While the window is open, the credential is refused again, and
+        // the park extends from that refusal.
+        let repeat = seen + Duration::from_secs(600);
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "dead-key", Some(repeat + window), repeat)],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(
+            file.auth("dep").unwrap().rechecks,
+            0,
+            "a refusal inside the open window is the same window"
+        );
+        // One refusal after the window ended: still timed.
+        let lapsed = repeat + window + Duration::from_secs(1);
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "dead-key", Some(lapsed + window), lapsed)],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.auth("dep").unwrap().rechecks, 1);
+        assert!(
+            file.auth("dep").unwrap().parked_until.is_some(),
+            "one lapsed-window refusal is below the limit, so the park still ends by time: {:?}",
+            file.auth("dep").unwrap()
+        );
+        // The second refusal after a lapsed window is the limit.
+        let lapsed_again = lapsed + window + Duration::from_secs(1);
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row(
+                "dep",
+                "dead-key",
+                Some(lapsed_again + window),
+                lapsed_again,
+            )],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.auth("dep").unwrap().rechecks, AUTH_PARK_RECHECK_LIMIT);
+        assert_eq!(
+            file.auth("dep").unwrap().parked_until,
+            None,
+            "two lapsed-window refusals reach the limit"
+        );
+    }
+
+    /// The recovery signal of an untimed auth park is the row's removal,
+    /// and a credential's clear removes no other credential's rows.
+    #[test]
+    fn only_the_removal_of_an_untimed_auth_row_recovers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        let mut dead = auth_row("dep", "dead-key", None, seen);
+        dead.rechecks = AUTH_PARK_RECHECK_LIMIT;
+        let live = auth_row("dep2", "live-key", None, seen);
+        LegStateFile::extend_auth_park_all(&path, vec![dead.clone(), live.clone()]).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.auth("dep"), Some(&dead));
+        // A later refusal is the same state: no end comes back.
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row(
+                "dep",
+                "dead-key",
+                Some(seen + window),
+                seen + Duration::from_secs(3_600),
+            )],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.auth("dep").unwrap().parked_until, None);
+        assert_eq!(file.auth("dep").unwrap().rechecks, AUTH_PARK_RECHECK_LIMIT);
+        // An admin re-enable of the dead key drops its rows only.
+        assert_eq!(
+            LegStateFile::drop_auth_rows_of(&path, "dead-key").unwrap(),
+            1
+        );
+        let file = LegStateFile::load(&path).unwrap();
+        assert_eq!(file.auth("dep"), None);
+        assert_eq!(file.auth("dep2"), Some(&live));
+    }
+
+    /// A row written before the field existed loads with no renewals, and
+    /// a row with none writes no key: the file an older build reads stays
+    /// the file that build wrote.
+    #[test]
+    fn an_auth_row_without_rechecks_loads_as_zero_and_the_count_round_trips() {
+        let old = r#"
+[[auth]]
+id = "dep"
+credential = "dead-key"
+observed_at = 2026-12-04T00:00:00Z
+"#;
+        let (parsed, warnings) = LegStateFile::parse(old).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let row = parsed.auth("dep").unwrap();
+        assert_eq!(row.rechecks, 0);
+        assert_eq!(row.parked_until, None, "no end means until recovery");
+        assert!(!parsed.to_toml().contains("rechecks"));
+        let mut counted = row.clone();
+        counted.rechecks = AUTH_PARK_RECHECK_LIMIT + 1;
+        let file = LegStateFile {
+            leg: Vec::new(),
+            auth: vec![counted.clone()],
+            ledger: Vec::new(),
+        };
+        let text = file.to_toml();
+        assert!(text.contains("rechecks = 3"), "{text}");
+        let (parsed, warnings) = LegStateFile::parse(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed.auth("dep"), Some(&counted));
+    }
+
+    /// A deployment can be given another credential without any code
+    /// change. A row the previous credential left untimed is that key's
+    /// history: the new key's first refusal must not become a park until
+    /// the row's removal.
+    #[test]
+    fn a_credential_change_does_not_inherit_an_untimed_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        let mut dead = auth_row("dep", "old-key", None, seen);
+        dead.rechecks = AUTH_PARK_RECHECK_LIMIT;
+        LegStateFile::extend_auth_park_all(&path, vec![dead]).unwrap();
+        // The operator replaces the key on the same deployment; the new
+        // key is refused once, inside its first window.
+        let observed = seen + window;
+        let end = observed + window;
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "new-key", Some(end), observed)],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.auth("dep").unwrap();
+        assert_eq!(row.credential.as_deref(), Some("new-key"));
+        assert_eq!(
+            row.rechecks, 0,
+            "a new key starts with its first window: {row:?}"
+        );
+        assert_eq!(
+            row.parked_until,
+            Some(end),
+            "a new key keeps its own end: {row:?}"
+        );
+    }
+
+    /// A lapsed row of the previous key counts that key's renewals, not the
+    /// new key's first refusal: replacing a dead key must not hand the new
+    /// key a park until the row's removal.
+    #[test]
+    fn a_credential_change_does_not_inherit_the_previous_renewal_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let seen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let window = Duration::from_secs(6 * 3_600);
+        // The previous key had one renewal and its window lapsed.
+        let mut lapsed = auth_row(
+            "dep",
+            "old-key",
+            Some(seen - Duration::from_secs(3_600)),
+            seen - window,
+        );
+        lapsed.rechecks = 1;
+        LegStateFile::extend_auth_park_all(&path, vec![lapsed]).unwrap();
+        let observed = seen;
+        let end = observed + window;
+        LegStateFile::extend_auth_park_all(
+            &path,
+            vec![auth_row("dep", "new-key", Some(end), observed)],
+        )
+        .unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.auth("dep").unwrap();
+        assert_eq!(
+            row.rechecks, 0,
+            "the new key has no renewals of its own: {row:?}"
+        );
+        assert_eq!(
+            row.parked_until,
+            Some(end),
+            "the new key keeps its own timed end: {row:?}"
         );
     }
 

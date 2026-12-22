@@ -717,6 +717,17 @@ impl Executor {
                     // `apply_step`, where every other outcome is counted or
                     // reset, so it is reset here.
                     attempt.binding.consecutive_5xx.store(0, Ordering::Relaxed);
+                    // A success also proves the credential's key works: the
+                    // auth history an earlier park left is stale, and a
+                    // refusal after this instant must start a first window
+                    // instead of renewing one. Only a key with a timed row
+                    // pays for the write.
+                    if !attempt.dep.credential.is_empty() {
+                        self.record_auth_recovery_if_historic(
+                            attempt.dep.id.as_ref(),
+                            attempt.dep.credential.as_ref(),
+                        );
+                    }
                     // A catch-all response counts for the requested name.
                     if self.cfg.catch_all == Some(plan.model_idx) {
                         if let Some(stats) = &self.catch_all_stats {

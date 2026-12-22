@@ -704,7 +704,13 @@ recovery, and a free leg's row `free_until` as an input to the expiry gate.
 A `[[ledger]]` row SHALL be read at start and on `POST /admin/reload`
 only. A malformed or unreadable file SHALL change nothing on a poll and SHALL
 be reported on stderr; a missing file SHALL be an empty state. With polling
-disabled the server SHALL read the file at start and on reload only.
+disabled the server SHALL read the file at start and on reload only, and a
+park the gateway writes SHALL still close the leg when it is written: the
+writer applies the merged end to the running auth park instead of leaving
+the last re-check window there. A clear SHALL keep the admin re-enable in
+force from the instant it is decided, not from the instant its removal
+commits: a refusal decided before the clear SHALL NOT write its row or
+publish its park, even while that removal waits in the writer.
 The poll SHALL apply the state the file holds, not a snapshot the file has
 since replaced. A write commits under the file's writer lock, so an apply
 SHALL re-read the file under that lock and apply only the state confirmed
@@ -717,9 +723,17 @@ this process count as pending so an uncommitted removal of an auth row does
 not read as a recovery. A poll that read before a commit therefore SHALL
 NOT reinstall a park the commit cleared, and SHALL NOT erase a park the
 commit wrote. A `[[auth]]` row SHALL set that leg's auth park and its
-removal SHALL release it; a credentialless row keeps the leg closed
-whatever credential it now runs; an admin re-enable SHALL clear that
-credential's auth park in memory before its file write runs.
+removal SHALL release it, so a row with no `parked_until` keeps the leg
+closed across polls until the row is removed; a credentialless row keeps
+the leg closed whatever credential it now runs; an admin re-enable SHALL
+clear that credential's auth park in memory before its file write runs.
+
+#### Scenario: A park with no end holds with polling disabled
+
+WHEN polling is disabled and a credential is refused in the windows that
+reach the limit, so its `[[auth]]` row has no `parked_until`
+THEN the leg stays closed after the last re-check window would have ended,
+and only the row's removal (an admin re-enable) reopens it.
 
 #### Scenario: A park applies without a reload
 

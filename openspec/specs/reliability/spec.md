@@ -210,9 +210,10 @@ endpoint, upstream model, or automatic-park billing class changed starts
 fresh. An upstream outcome from a request already in flight through the
 rebuild is newer than the rebuild and SHALL apply to the carried count. When
 that outcome reaches the automatic-park threshold, the timed park SHALL apply
-to the replacement executor as well. Only the consecutive-5xx count and that
-automatic park carry this way; budget-guard and free-ledger parks SHALL stay
-with the generation that measured them, so a rebuilt free ledger enforces the
+to the replacement executor as well. Only the consecutive-5xx count, that
+automatic park, and the credential's live auth park SHALL carry this way;
+budget-guard and free-ledger parks SHALL stay with the generation that
+measured them, so a rebuilt free ledger enforces the
 slot its own routing reads and a guard removed from the new config cannot keep
 the replacement executor closed.
 
@@ -409,15 +410,56 @@ in the separate `[[auth]]` table, with `id` (the deployment id),
 `observed_at`, and the optional `credential` (the credential whose key was
 refused), `upstream_model` and `parked_until`. An absent `parked_until`
 is a park until its recovery signal, and the recovery signal is the row's
-removal. An absent `credential` is a fail-closed wildcard: the row parks
-that deployment whatever credential it now runs, so the admin re-enable of
-a credential (the clear that names it) SHALL NOT remove it, and deleting
-the row is the only recovery. A row that names a credential SHALL park
-nothing on a leg that now runs another credential: a refused key does not
-follow a redeploy that installed a different one. Two `[[auth]]` rows with
-one `id` SHALL refuse the file, as two `[[leg]]` rows with one id do.
-An auth park occupies the leg's auth slot and not its own park row: an
-`[[auth]]` row's removal SHALL release only the auth park and SHALL leave
+removal. A `[[auth]]` row SHALL record `rechecks`, the number of its park
+windows that lapsed and were refused again, and an absent key SHALL mean
+zero. A refusal observed inside the row's open window SHALL repeat the
+park and SHALL NOT count a renewal; a refusal observed after that window
+ended SHALL count one renewal, because the credential was tried again
+after its park and refused again. At two renewals the gateway SHALL write
+the row with no `parked_until`, so the park stops ending by time and waits
+for its recovery signal, and a later refusal SHALL NOT put an end back on
+it. The count SHALL survive a rewrite, a poll and a reload; a row written
+without the key SHALL load as zero. The instant a refusal is observed
+SHALL be the instant its upstream answer arrived, not the instant the
+blocking writer reached the file: a row the queue holds past the end of
+the window it belongs to SHALL be merged as the refusal that was observed
+inside it, and the park's deadline SHALL be derived from that same
+instant. A successful request on the credential's key SHALL clear the
+credential's auth park and its renewal count, because the key works and
+the windows an earlier refusal opened are stale; the clear SHALL be
+decided at that success's instant, so a refusal observed after it SHALL
+park as a first window. An admin clear of a credential's auth rows SHALL
+take effect at the instant it is decided: a refusal decided before the
+clear SHALL neither write its row nor publish its park, even while the
+clear's removal still waits in the writer, because that removal deletes
+the row and the published park would outlast it. An auth park decided by a
+request already in flight through a routing rebuild SHALL close the
+replacement executor when the leg id, the credential and the state file are
+unchanged: the live auth slot SHALL be shared across those generations
+rather than rebuilt, so a commit the retired generation makes is seen by
+the serving one. The file SHALL remain the authority over that shared slot:
+an apply that finds no row and no write still queued SHALL release it, and
+one that finds the row SHALL keep the row's end.
+An absent `credential` is a fail-closed
+wildcard: the row parks that deployment whatever credential it now runs,
+so the admin re-enable of a credential (the clear that names it) SHALL NOT
+remove it, and deleting the row is the only recovery. A row that names a
+credential SHALL park nothing on a leg that now runs another credential:
+a refused key does not follow a redeploy that installed a different one.
+The merge that records a refusal SHALL scope the history the same way: a
+deployment may be given another credential without a code change, so when
+the row the file holds names a credential and the failure names a different
+one, the gateway SHALL write the failure's row as that credential's first
+window, with no inherited renewal count and its own end, and SHALL NOT carry
+over an absent `parked_until`. A row without a credential SHALL be merged as
+before, because it parks that deployment whatever it runs.
+Two `[[auth]]` rows with one `id` SHALL refuse the file, as two `[[leg]]`
+rows with one id do.
+An auth park occupies the leg's auth slot and not its own park row: the
+write that records the row SHALL apply the end its merge produced to that
+slot, so a row with no end closes the running leg when it is written and
+does not wait for a poll. An `[[auth]]` row's removal SHALL release only the
+auth park and SHALL leave
 a cooldown, a spent-balance park or an operator park of the same leg in
 force, and an auth park SHALL NOT replace or shorten those rows' end. A
 `[[leg]]` row with `reason = "auth"` SHALL be read as the older spelling of
@@ -540,6 +582,28 @@ an admin re-enable of a named credential does not remove the row.
 WHEN a `[[auth]]` row names credential `old-key` and the deployment now
 runs credential `current-key`
 THEN the deployment is selected, because its own key was never refused.
+
+#### Scenario: A replaced credential starts its own window
+
+WHEN the `[[auth]]` row in the file names the deployment's previous
+credential, with renewals or with no `parked_until`, and a failure names the
+credential the deployment runs now
+THEN the row written names the new credential, counts no renewals and keeps
+its own end, so the new key is parked for one window and not until removal.
+
+#### Scenario: A refusal inside the open window repeats the park
+
+WHEN a credential is refused while its `[[auth]]` row's `parked_until` is
+still in the future
+THEN the park end does not move earlier and the row's `rechecks` does not
+change.
+
+#### Scenario: A credential refused after its park lapsed stops ending by time
+
+WHEN an `[[auth]]` row's `parked_until` has passed, the credential is
+refused again after it, and that was the row's second such renewal
+THEN the row is written with no `parked_until`, the leg stays parked
+across polls and reloads, and only the row's removal recovers it.
 
 #### Scenario: Auth and leg parks of one leg are independent
 
