@@ -723,12 +723,10 @@ impl Executor {
                     // instead of renewing one. Only a key with a timed row
                     // pays for the write.
                     if !attempt.dep.credential.is_empty() {
-                        if let Some(writer) = self.balance_spent_writer() {
-                            writer.record_auth_recovery_if_historic(
-                                attempt.dep.id.as_ref(),
-                                attempt.dep.credential.as_ref(),
-                            );
-                        }
+                        self.record_auth_recovery_if_historic(
+                            attempt.dep.id.as_ref(),
+                            attempt.dep.credential.as_ref(),
+                        );
                     }
                     // A catch-all response counts for the requested name.
                     if self.cfg.catch_all == Some(plan.model_idx) {

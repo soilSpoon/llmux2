@@ -13371,9 +13371,8 @@ async fn a_recovered_credential_routes_again_without_a_poll() {
     super::park_writes_idle(&path).await;
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
 
-    let writer = executor.balance_spent_writer().expect("a state writer");
     assert!(
-        writer.record_auth_recovery_if_historic("dep0", "first"),
+        executor.record_auth_recovery_if_historic("dep0", "first"),
         "the park row the writer just wrote is history"
     );
     super::park_writes_idle(&path).await;
