@@ -13172,9 +13172,12 @@ fn assert_auth_state_matches_file(executor: &Executor, path: &std::path::Path) {
         }
     }
     for (idx, dep) in executor.cfg.deployments.iter().enumerate() {
-        let Some(credential) = dep.credential.as_deref() else {
+        // A leg states its credential as a string, with the empty one for
+        // no credential, so such a leg has no auth rows of its own.
+        let credential = dep.credential.as_ref();
+        if credential.is_empty() {
             continue;
-        };
+        }
         // A row belongs to its leg and to a credential it names: a row that
         // names another credential parks nothing here, and a row with none
         // (an older file) parks the leg as before.
