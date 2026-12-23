@@ -787,6 +787,13 @@ fn socket_address_of(listen: &str) -> Result<SocketAddr> {
     Ok(socket_address(host, port, scope)?)
 }
 
+/// Whether the readiness probe speaks as a free-only request: only the free
+/// probe does. A billed probe chats without the free-only header so the
+/// gateway may route it to metered or balance-backed supply.
+fn probe_free_only(probes: ProbeModels<'_>) -> bool {
+    matches!(probes, ProbeModels::Free(_))
+}
+
 pub(super) fn inference(
     root: &Path,
     listen: &str,
@@ -795,7 +802,7 @@ pub(super) fn inference(
     live_config: &[u8],
     probes: ProbeModels<'_>,
 ) -> Result<()> {
-    let free_only = matches!(probes, ProbeModels::Free(_));
+    let free_only = probe_free_only(probes);
     let candidate = Candidate::new(listen, pid)?;
     let keys = KeyReferences::new(root, &candidate.proc);
     let key = probe_key(&keys, config)?;
@@ -1210,6 +1217,15 @@ billing = 'billed'
         ]));
         let targets = billed_probe_targets("truly-free", &listed, &spendable);
         assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn only_a_free_probe_speaks_as_a_free_only_request() {
+        // The billed probe must not claim free-only supply: a flip here
+        // would send the metered chat as a free-only request.
+        let pinned = ["truly-free".to_owned()];
+        assert!(probe_free_only(ProbeModels::Free(&pinned)));
+        assert!(!probe_free_only(ProbeModels::Billed("metered-chat")));
     }
 
     #[test]
