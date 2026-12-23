@@ -1120,6 +1120,37 @@ balance_consuming = true
         );
     }
 
+    /// The probe speaks for free-only requests, so it must select models by
+    /// the same gate the router and the catalog ask: a leg billed `included`
+    /// is flat-rate capacity free-only requests may use. A model whose only
+    /// leg is `included` therefore keeps its free-only route instead of
+    /// being dropped on a lone `free` label.
+    #[test]
+    fn free_probe_routes_keep_an_included_only_model() {
+        const CONFIG: &str = "\
+[server]
+client_keys = ['env:LLMUX_SYNTHETIC_PROBE_UNUSED']
+
+[[models]]
+name = 'included-only'
+[[models.deployments]]
+id = 'included-plan'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://plan.example.invalid/v1'
+upstream_model = 'up-plan'
+billing = 'included'
+";
+        let keys = KeyReferences::new(Path::new("."), Path::new("/proc/self"));
+        let routes =
+            free_probe_upstreams(&keys, CONFIG.as_bytes(), CONFIG.as_bytes(), "probe").unwrap();
+        let hosts = match routes.get("included-only") {
+            Some(FreeRoute::Standard(hosts)) => hosts.clone(),
+            _ => panic!("an included-only model is no free-only route"),
+        };
+        assert_eq!(hosts, BTreeSet::from(["plan.example.invalid".to_owned()]));
+    }
+
     #[test]
     fn accepted_socket_inode_belongs_to_the_server_and_not_another_pid() {
         let mut other = Command::new("sh")
