@@ -490,10 +490,13 @@ fn free_probe_upstreams(
             routes.insert(model.name.to_string(), FreeRoute::Workers(workers));
             continue;
         }
+        // A model earns a free-only route only when a leg passes the same
+        // gate the router and the catalog ask, so an `included` leg counts
+        // exactly as it does there.
         if !model
             .deployments
             .iter()
-            .any(|leg| leg.billing == Billing::Free)
+            .any(|leg| free_only_eligible(leg.billing, leg.balance_consuming, false))
         {
             continue;
         }
@@ -787,6 +790,13 @@ fn socket_address_of(listen: &str) -> Result<SocketAddr> {
     Ok(socket_address(host, port, scope)?)
 }
 
+/// Whether the readiness probe speaks as a free-only request: only the free
+/// probe does. A billed probe chats without the free-only header so the
+/// gateway may route it to metered or balance-backed supply.
+fn probe_free_only(probes: ProbeModels<'_>) -> bool {
+    matches!(probes, ProbeModels::Free(_))
+}
+
 pub(super) fn inference(
     root: &Path,
     listen: &str,
@@ -795,7 +805,7 @@ pub(super) fn inference(
     live_config: &[u8],
     probes: ProbeModels<'_>,
 ) -> Result<()> {
-    let free_only = matches!(probes, ProbeModels::Free(_));
+    let free_only = probe_free_only(probes);
     let candidate = Candidate::new(listen, pid)?;
     let keys = KeyReferences::new(root, &candidate.proc);
     let key = probe_key(&keys, config)?;
@@ -1113,6 +1123,37 @@ balance_consuming = true
         );
     }
 
+    /// The probe speaks for free-only requests, so it must select models by
+    /// the same gate the router and the catalog ask: a leg billed `included`
+    /// is flat-rate capacity free-only requests may use. A model whose only
+    /// leg is `included` therefore keeps its free-only route instead of
+    /// being dropped on a lone `free` label.
+    #[test]
+    fn free_probe_routes_keep_an_included_only_model() {
+        const CONFIG: &str = "\
+[server]
+client_keys = ['env:LLMUX_SYNTHETIC_PROBE_UNUSED']
+
+[[models]]
+name = 'included-only'
+[[models.deployments]]
+id = 'included-plan'
+auth = 'none'
+provider = 'openai_compat'
+base_url = 'https://plan.example.invalid/v1'
+upstream_model = 'up-plan'
+billing = 'included'
+";
+        let keys = KeyReferences::new(Path::new("."), Path::new("/proc/self"));
+        let routes =
+            free_probe_upstreams(&keys, CONFIG.as_bytes(), CONFIG.as_bytes(), "probe").unwrap();
+        let hosts = match routes.get("included-only") {
+            Some(FreeRoute::Standard(hosts)) => hosts.clone(),
+            _ => panic!("an included-only model is no free-only route"),
+        };
+        assert_eq!(hosts, BTreeSet::from(["plan.example.invalid".to_owned()]));
+    }
+
     #[test]
     fn accepted_socket_inode_belongs_to_the_server_and_not_another_pid() {
         let mut other = Command::new("sh")
@@ -1213,13 +1254,28 @@ billing = 'billed'
     }
 
     #[test]
+    fn only_a_free_probe_speaks_as_a_free_only_request() {
+        // The billed probe must not claim free-only supply: a flip here
+        // would send the metered chat as a free-only request.
+        let pinned = ["truly-free".to_owned()];
+        assert!(probe_free_only(ProbeModels::Free(&pinned)));
+        assert!(!probe_free_only(ProbeModels::Billed("metered-chat")));
+    }
+
+    #[test]
     fn a_billed_label_stays_proof_without_an_inventory_match() {
+        // The label alone must authorize the chat: this model appears in no
+        // candidate inventory entry, so the `spendable` side of the OR is
+        // false and only the catalog's `billed` label can keep it. A fixture
+        // whose model also spends money would pass with either side deleted.
         let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
+        assert!(!spendable.contains("label-only-chat"));
         let listed = catalog(json!([
-            {"id": "paid-chat", "root": "paid-chat", "billing": "billed"}
+            {"id": "label-only-chat", "root": "label-only-chat", "billing": "billed"},
+            {"id": "label-only-chat-alias", "root": "label-only-chat", "billing": "billed"}
         ]));
-        let targets = billed_probe_targets("paid-chat", &listed, &spendable);
-        assert_eq!(targets, ["paid-chat"]);
+        let targets = billed_probe_targets("label-only-chat", &listed, &spendable);
+        assert_eq!(targets, ["label-only-chat"]);
     }
 
     #[test]

@@ -1287,4 +1287,53 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), live);
         drop(dead);
     }
+
+    #[test]
+    fn only_a_free_only_request_carries_the_free_only_header() {
+        // The gateway decides free supply by this header, so the billed
+        // readiness chat must never carry it: a flip here would hand the
+        // probe to metered supply.
+        for free_only in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+                head
+            });
+            let stream = TcpStream::connect(addr).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let response = request_on(
+                stream,
+                "127.0.0.1",
+                "GET",
+                "/v1/models",
+                None,
+                None,
+                free_only,
+                false,
+                deadline,
+            )
+            .unwrap();
+            assert_eq!(response.status, 200);
+            let head = server.join().unwrap().to_ascii_lowercase();
+            assert_eq!(
+                head.contains("x-llmux-free-only"),
+                free_only,
+                "free_only={free_only}\n{head}"
+            );
+        }
+    }
 }

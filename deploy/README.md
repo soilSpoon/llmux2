@@ -115,10 +115,14 @@ routing configuration.
 
 For a billed-only configuration, pass `--probe-billed-model MODEL` to
 authorize one potentially billed chat request to that exact canonical model
-per probe window. The probe key must have access. The tool refuses a selected
-model with an upgrade substitution before starting the candidate. With a
-canary there are two probe windows. No eligible model, or failure of all
-selected chats, aborts the handoff.
+per probe window. The model qualifies when the catalog labels it `billed` or
+when a non-fallback leg of it spends money, including a leg whose prepaid
+balance (`balance_consuming`) pays the meter while the catalog still says
+`free`; the tool reads the candidate config inventory to decide that. The
+probe key must have access. The tool refuses a selected model with an
+upgrade substitution before starting the candidate. With a canary there are
+two probe windows. No eligible model, or failure of all selected chats,
+aborts the handoff.
 When a slot is already serving and the probe is free-only, the tool first
 reads the active slot's `/v1/models` with the same probe key and free-only
 header and counts its canonical free models (an entry whose `root` is absent
