@@ -490,10 +490,13 @@ fn free_probe_upstreams(
             routes.insert(model.name.to_string(), FreeRoute::Workers(workers));
             continue;
         }
+        // A model earns a free-only route only when a leg passes the same
+        // gate the router and the catalog ask, so an `included` leg counts
+        // exactly as it does there.
         if !model
             .deployments
             .iter()
-            .any(|leg| leg.billing == Billing::Free)
+            .any(|leg| free_only_eligible(leg.billing, leg.balance_consuming, false))
         {
             continue;
         }
