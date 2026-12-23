@@ -47,9 +47,10 @@ The default probe
 SHALL only send free-only requests and SHALL try up to three canonical free
 models in catalog order, excluding Claude, models with upgrade substitutions,
 and models whose configured `allowed_keys` exclude the probe key. A candidate
-model SHALL have a free-only probe route only when the free gate accepts its
-leg, so a `free` leg whose meter draws a prepaid balance
-(`balance_consuming`) SHALL receive zero free-only probe chats.
+model SHALL have a free-only probe route only when its leg passes the
+free-only eligibility gate: billing `free` or `included`, and no
+`balance_consuming` marker, so a `free` leg whose meter draws a prepaid
+balance SHALL receive zero free-only probe chats.
 Selected models SHALL have disjoint sets of configured free
 upstream hostnames. Repeated `--probe-free-model MODEL` arguments SHALL
 restrict eligibility and set preference within ordinary and Workers AI selections, without bypassing the
@@ -65,15 +66,20 @@ is draining. An explicit
 `--probe-billed-model MODEL` SHALL instead allow one potentially billed chat
 request per window to the selected canonical model when its catalog entry is
 labelled `billed`, or when a non-fallback leg of it spends money: a leg
-labelled `billed`, or a `free` leg whose meter draws a prepaid balance
-(`balance_consuming`). The tool SHALL read the candidate config inventory to
-decide that second condition, so a balance-backed model the catalog still
-labels `free` is accepted, and a fallback leg SHALL NOT count as spending
-supply. The billed chat SHALL NOT carry the free-only header, so the
-gateway may route it to a metered or balance-backed leg. The tool SHALL refuse
-to stage a candidate if its selected billed probe model has an upgrade
-substitution. The tool SHALL require HTTP 200 with nonempty chat message
-content except for the Workers AI probe described below.
+labelled `billed`, or any leg whose meter draws a prepaid balance
+(`balance_consuming`), whatever its billing label. The tool SHALL read the
+candidate config inventory to decide that second condition, so a
+balance-backed model the catalog still labels `free` is accepted, and a
+fallback leg SHALL NOT count as spending supply. A leg marked
+`balance_consuming` SHALL count as spending whatever its billing label,
+including `included` or `owned_subscription`; such a configuration SHALL
+stay loadable and `doctor` SHALL report it as a billing disagreement
+instead of refusing the config. The billed chat SHALL NOT carry the
+free-only header, so the gateway may route it to a metered or
+balance-backed leg. The tool SHALL refuse to stage a candidate if its
+selected billed probe model has an upgrade substitution. The tool SHALL
+require HTTP 200 with nonempty chat message content except for the Workers
+AI probe described below.
 When an active slot is being replaced and the probe is free-only, the tool
 SHALL read the active slot's `/v1/models` with the same probe key and
 free-only header before the candidate's readiness chat and count the
@@ -979,7 +985,9 @@ importer SHALL mark each emitted deployment `billing = "free"`,
 flat-rate capacity already paid for (a plan, a subscription, or a benefit
 allowance: one more request adds no cost, and the plan's own limits and
 expiry still apply), billed is metered spend; a free-only request may use
-free and included legs and never a billed one, and `/v1/models` SHALL list a
+free and included legs, never a billed one, and never a leg whose meter
+draws a prepaid balance (`balance_consuming`) even when its label says
+`free`, and `/v1/models` SHALL list a
 model to a free-only key only when it has at least one open free or included
 leg (verified-free legs are free; custom provider legs bill unless
 `--free-providers` lists the provider id or host with recorded evidence — an
