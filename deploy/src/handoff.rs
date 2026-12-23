@@ -1214,12 +1214,18 @@ billing = 'billed'
 
     #[test]
     fn a_billed_label_stays_proof_without_an_inventory_match() {
+        // The label alone must authorize the chat: this model appears in no
+        // candidate inventory entry, so the `spendable` side of the OR is
+        // false and only the catalog's `billed` label can keep it. A fixture
+        // whose model also spends money would pass with either side deleted.
         let spendable = billed_spendable_models(BILLED_PROBE_CONFIG.as_bytes()).unwrap();
+        assert!(!spendable.contains("label-only-chat"));
         let listed = catalog(json!([
-            {"id": "paid-chat", "root": "paid-chat", "billing": "billed"}
+            {"id": "label-only-chat", "root": "label-only-chat", "billing": "billed"},
+            {"id": "label-only-chat-alias", "root": "label-only-chat", "billing": "billed"}
         ]));
-        let targets = billed_probe_targets("paid-chat", &listed, &spendable);
-        assert_eq!(targets, ["paid-chat"]);
+        let targets = billed_probe_targets("label-only-chat", &listed, &spendable);
+        assert_eq!(targets, ["label-only-chat"]);
     }
 
     #[test]
