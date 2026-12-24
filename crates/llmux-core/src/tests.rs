@@ -11095,6 +11095,63 @@ async fn a_model_not_here_park_writes_a_reasonless_parked_row_with_an_end() {
     );
 }
 
+/// A reload onto the same leg id with another `upstream_model` is another
+/// upstream target: the retired target's automatic park must not follow it,
+/// in the build that reads the file or in a poll of the same file.
+#[tokio::test]
+async fn a_corrected_upstream_model_does_not_inherit_the_old_targets_park() {
+    let (mut old, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    old.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut old, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let parked_file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        parked_file
+            .leg("dep0")
+            .is_some_and(|row| row.state == LegState::Parked),
+        "the retired model's park is in the file: {parked_file:?}"
+    );
+
+    // The operator corrects the leg's upstream model and reloads the server:
+    // the same leg id and the same runtime leg state file, another target.
+    let (mut corrected, corrected_adapter, _server) = free_leg_model_not_here_fixture().await;
+    {
+        let cfg = Arc::get_mut(&mut corrected.cfg).expect("the replacement owns its config");
+        cfg.deployments[0].upstream_model = Arc::from("corrected-model");
+    }
+    let mut rebuilt =
+        rebuild_executor_with_leg_state(&corrected, &corrected_adapter, Some(parked_file.clone()));
+    rebuilt.set_leg_state_path(path.clone());
+    rebuilt.adopt_runtime_usage(&old);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "a park that names the retired model is not the corrected leg's park"
+    );
+    assert!(rebuilt.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // A poll of the same file reaches the same decision as the build.
+    rebuilt.sync_leg_state(&parked_file);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "a poll must not park the corrected leg from the retired target's row"
+    );
+    // And the corrected leg serves the next request.
+    assert_eq!(
+        rebuilt
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+}
+
 #[tokio::test]
 async fn a_model_not_here_count_survives_an_executor_rebuild() {
     let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
