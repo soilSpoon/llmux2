@@ -3105,7 +3105,12 @@ impl Executor {
     /// row carries its own reason (operator, auth, balance, drift, free-tier)
     /// and is matched by leg id alone, as before.
     fn automatic_park_applies(row: &llmux_types::LegRow, dep: &Deployment) -> bool {
+        // A row with no end parks until its recovery signal. That is an
+        // operator's decision about the leg, not an outcome of one upstream
+        // target, so a model change cannot read it as the retired target's
+        // timed park and resume routing.
         row.park_reason().is_some()
+            || row.parked_until.is_none()
             || row
                 .upstream_model
                 .as_deref()
