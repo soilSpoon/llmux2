@@ -2876,6 +2876,38 @@ observed_at = 2026-12-04T00:00:00Z
     }
 
     #[test]
+    fn an_automatic_park_of_another_model_does_not_extend_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let six_hours = t0 + Duration::from_secs(6 * 3_600);
+        let two_hours = t0 + Duration::from_secs(2 * 3_600);
+        // The retired model's six-hour automatic park is on disk when the leg
+        // is switched to another model and earns a shorter automatic park.
+        let mut retired = LegRow::parked("dep", ParkReason::ModelMissing, Some(six_hours), t0);
+        retired.reason = None;
+        retired.upstream_model = Some("retired-model".into());
+        LegStateFile::extend_park(&path, retired).unwrap();
+        let mut corrected = LegRow::parked(
+            "dep",
+            ParkReason::Server5xx,
+            Some(two_hours),
+            t0 + Duration::from_secs(120),
+        );
+        corrected.reason = None;
+        corrected.upstream_model = Some("corrected-model".into());
+        LegStateFile::extend_park(&path, corrected).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until,
+            Some(two_hours),
+            "a retired model's longer park is not the corrected model's park"
+        );
+        assert_eq!(row.upstream_model.as_deref(), Some("corrected-model"));
+    }
+
+    #[test]
     fn free_until_source_and_weekly_reset_round_trip() {
         let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         let mut row = LegRow::parked("runcrate", ParkReason::Allowance, None, observed);

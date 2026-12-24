@@ -10989,6 +10989,37 @@ async fn a_fatal_answer_between_model_not_here_404s_breaks_the_streak() {
 }
 
 #[tokio::test]
+async fn a_build_that_never_reached_the_leg_does_not_break_the_streak() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER - 1 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    // A request this leg never received — its build fails here, before the
+    // upstream is called — is not an upstream answer: the two 404s are still
+    // consecutive upstream answers.
+    adapter
+        .build_errors
+        .lock()
+        .unwrap()
+        .push_back(BuildError::InvalidRequest(
+            http::Request::builder()
+                .uri("http://[::1")
+                .body(())
+                .unwrap_err(),
+        ));
+    assert!(matches!(
+        executor.execute(request()).await,
+        Err(GatewayError::Internal)
+    ));
+    one_refusal(&mut executor, &adapter, model_not_here()).await;
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "an unsent build failure is no reason to forget the refusals the leg answered"
+    );
+}
+
+#[tokio::test]
 async fn a_422_refusal_never_parks_a_free_leg() {
     let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
     let dir = tempfile::tempdir().unwrap();
@@ -11194,6 +11225,80 @@ async fn dropping_a_persisted_missing_model_park_and_rebuilding_recovers_the_leg
             .as_ref(),
         "dep0"
     );
+}
+
+/// A reload that confirms the state file because another leg holds an
+/// automatic park must reach the same decision as the build: the retired
+/// model's row is not the corrected leg's park, even on the second reload.
+#[tokio::test]
+async fn a_later_reload_does_not_repark_a_corrected_leg() {
+    let (mut old, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    old.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut old, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let parked_file = llmux_types::LegStateFile::load(&path).unwrap();
+
+    // The first reload onto the corrected model keeps the retired row on
+    // disk and parks nothing with it.
+    let (mut corrected, corrected_adapter, _server) = free_leg_model_not_here_fixture().await;
+    {
+        let cfg = Arc::get_mut(&mut corrected.cfg).expect("the replacement owns its config");
+        cfg.deployments[0].upstream_model = Arc::from("corrected-model");
+    }
+    let mut first =
+        rebuild_executor_with_leg_state(&corrected, &corrected_adapter, Some(parked_file));
+    first.set_leg_state_path(path.clone());
+    first.adopt_runtime_usage(&old);
+    assert_eq!(first.leg_state("dep0"), Some(LegState::Active));
+
+    // Another leg earns a live automatic park, so the next reload confirms
+    // the file again; the retired row is still there and still parks nothing.
+    let until = SystemTime::now() + Duration::from_secs(3_600);
+    first.record_5xx_park("dep1", "upstream", until);
+    assert!(first.park_deployment("dep1", ParkReason::Server5xx, Some(until)));
+    super::park_writes_idle(&path).await;
+    let confirmed_file = llmux_types::LegStateFile::load(&path).unwrap();
+    let mut second =
+        rebuild_executor_with_leg_state(&first, &corrected_adapter, Some(confirmed_file));
+    second.set_leg_state_path(path);
+    second.adopt_runtime_usage(&first);
+    assert_eq!(
+        second.leg_state("dep0"),
+        Some(LegState::Active),
+        "a reload that confirms the file must not install a row that names the retired model"
+    );
+    assert!(second.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+/// A reasonless row with no end parks until its recovery signal, so a model
+/// change must not read it as the retired target's timed park.
+#[tokio::test]
+async fn a_reasonless_park_without_an_end_survives_a_model_change() {
+    let (mut corrected, adapter, _server) = free_leg_model_not_here_fixture().await;
+    {
+        let cfg = Arc::get_mut(&mut corrected.cfg).expect("the replacement owns its config");
+        cfg.deployments[0].upstream_model = Arc::from("corrected-model");
+    }
+    let mut row =
+        llmux_types::LegRow::parked("dep0", ParkReason::ModelMissing, None, SystemTime::now());
+    row.reason = None;
+    row.upstream_model = Some("retired-model".into());
+    let file = llmux_types::LegStateFile {
+        leg: vec![row],
+        auth: Vec::new(),
+        ledger: Vec::new(),
+    };
+    let rebuilt = rebuild_executor_with_leg_state(&corrected, &adapter, Some(file));
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a reasonless row without an end is an indefinite park, not another model's timed one"
+    );
+    assert!(!rebuilt.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
 }
 
 #[tokio::test]
