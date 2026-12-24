@@ -10845,6 +10845,32 @@ async fn one_refusal(executor: &mut Executor, adapter: &Arc<Adapter>, error: Ups
     );
 }
 
+/// A request-level refusal the classifier files as `BadRequest`: terminal,
+/// so the machine aborts the request instead of trying the next leg.
+fn fatal_request_refusal() -> UpstreamError {
+    UpstreamError::BadRequest {
+        status: StatusCode::BAD_REQUEST,
+        body: Bytes::from_static(br#"{"error":{"message":"bad input"}}"#),
+    }
+}
+
+/// One request `dep0` ends with a fatal upstream answer (an HTTP 400 the
+/// classifier calls `BadRequest`, or a context-length refusal): the request
+/// stops there instead of failing over, so only the leg's own bookkeeping
+/// changes.
+async fn one_abort(executor: &mut Executor, adapter: &Arc<Adapter>, error: UpstreamError) {
+    adapter.errors.lock().unwrap().push_back(error);
+    let result = executor.execute(request()).await;
+    assert!(
+        matches!(result, Err(GatewayError::Client(_))),
+        "a fatal upstream answer ends the request instead of failing over"
+    );
+    assert!(
+        adapter.errors.lock().unwrap().is_empty(),
+        "dep0 answered the fatal refusal"
+    );
+}
+
 #[tokio::test]
 async fn a_free_leg_is_parked_after_consecutive_model_not_here_404s() {
     let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
@@ -10927,6 +10953,36 @@ async fn a_success_resets_the_model_not_here_count_of_a_free_leg() {
     }
     // The threshold reached without a success in between does park it.
     for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn a_fatal_answer_between_model_not_here_404s_breaks_the_streak() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..2 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    // A 400 that ends the request is an answered attempt like a 404: it
+    // breaks the run, so the 404 after it starts the streak again at one.
+    one_abort(&mut executor, &adapter, fatal_request_refusal()).await;
+    one_refusal(&mut executor, &adapter, model_not_here()).await;
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "two 404s, a fatal 400 and one more 404 are not three consecutive 404s"
+    );
+    super::park_writes_idle(&path).await;
+    assert!(
+        !path.exists(),
+        "a streak broken by a fatal answer writes no park row"
+    );
+    // The counter is broken, not gone: a fresh run of 404s still parks it.
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER - 1 {
         one_refusal(&mut executor, &adapter, model_not_here()).await;
     }
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
