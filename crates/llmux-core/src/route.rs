@@ -743,6 +743,17 @@ impl Executor {
                     return Ok(Flow::Return(Self::respond(state, &mut attempt)));
                 }
                 Effect::Abort => {
+                    // A fatal upstream answer (an HTTP 400 the classifier
+                    // calls `BadRequest`, a context-length refusal) ends the
+                    // request here instead of reaching `apply_step`, where
+                    // every other outcome is counted or reset. It is still an
+                    // answered attempt, so it breaks a run of missing-model
+                    // refusals: without this reset two 404s, a fatal answer
+                    // and one more 404 would park the leg although the
+                    // refusals were never consecutive.
+                    binding
+                        .consecutive_model_missing
+                        .store(0, Ordering::Relaxed);
                     // A request-level refusal can still carry an account
                     // warning on an owned subscription.
                     if let Some(trip) = &binding.trip {
