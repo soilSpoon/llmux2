@@ -2609,7 +2609,13 @@ impl Executor {
                 if let (Some(path), Some(file)) =
                     (self.leg_state_path.as_deref(), confirmed_file.as_ref())
                 {
-                    let row = file.leg(dep.id.as_ref());
+                    // A reasonless row that names another upstream model is
+                    // the retired target's park, exactly as it is for the
+                    // build and for a poll: this confirmation must not resign
+                    // it onto the corrected leg.
+                    let row = file
+                        .leg(dep.id.as_ref())
+                        .filter(|row| Self::automatic_park_applies(row, dep));
                     // The shared slot is the handoff for outcomes not yet
                     // represented in the file. Once the latest row has
                     // committed the file is the authority: the slot
