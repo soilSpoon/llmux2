@@ -217,6 +217,16 @@ struct Binding {
     /// Consecutive upstream 5xx this leg answered, for the automatic 5xx
     /// park of a free leg. Reset by a success or any other outcome.
     consecutive_5xx: Arc<AtomicU32>,
+    /// End of the automatic free-leg missing-model park as nanoseconds since
+    /// the Unix epoch; 0 is none. Kept apart from the 5xx slot: an upstream
+    /// that does not know this model and a server that is failing are
+    /// different facts, so one park never stands in for the other.
+    model_missing_parked_until: Arc<AtomicU64>,
+    /// Consecutive upstream "this model is not here" refusals this free leg
+    /// answered: a plain HTTP 404 with no `model_not_found` code, which the
+    /// classifier files as `provider_rejected`. Reset by a success or any
+    /// other outcome.
+    consecutive_model_missing: Arc<AtomicU32>,
     resetless_402: Option<Arc<Resetless402>>,
     /// The park the runtime leg state file installed, as nanoseconds since
     /// the Unix epoch; 0 is none. The runtime also writes it for a cause
@@ -340,15 +350,17 @@ impl Binding {
     }
 
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
-        // Three slots, three owners: the budget guard, a spent balance and
+        // Four slots, four owners: the budget guard, a spent balance and
         // the free ledger write `budget_parked_until`; the automatic free-leg
-        // 5xx path writes `server_5xx_parked_until`; the runtime leg state
-        // file writes `file_parked_until`. A leg is parked until the latest
-        // of them, so dropping one park never ends another's.
+        // 5xx path writes `server_5xx_parked_until`; the automatic free-leg
+        // missing-model path writes `model_missing_parked_until`; the runtime
+        // leg state file writes `file_parked_until`. A leg is parked until
+        // the latest of them, so dropping one park never ends another's.
         let until = self
             .budget_parked_until
             .load(Ordering::Relaxed)
             .max(self.server_5xx_parked_until.load(Ordering::Relaxed))
+            .max(self.model_missing_parked_until.load(Ordering::Relaxed))
             .max(self.file_parked_until.load(Ordering::Relaxed));
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
@@ -495,6 +507,10 @@ pub struct Executor {
     /// How long a free leg stays parked after [`FREE_5XX_PARK_AFTER`]
     /// consecutive 5xx ([`FREE_5XX_PARK_FOR`]; a test may shorten it).
     pub free_5xx_park: Duration,
+    /// How long a free leg stays parked after
+    /// [`FREE_MODEL_MISSING_PARK_AFTER`] consecutive missing-model refusals
+    /// ([`FREE_MODEL_MISSING_PARK_FOR`]; a test may shorten it).
+    pub free_model_missing_park: Duration,
 }
 
 /// Park rows one leg state file accepts while its writer is busy, before
@@ -515,6 +531,22 @@ pub const FREE_5XX_PARK_AFTER: u32 = 3;
 /// outage lasted about 79 hours and would have been parked for 11 of
 /// these windows.
 pub const FREE_5XX_PARK_FOR: Duration = Duration::from_secs(2 * 3600);
+
+/// How many consecutive "the upstream does not know this model" refusals a
+/// free leg may answer before it is parked. Three, for the reason the 5xx
+/// threshold is three: one request already gives a transient failure two
+/// tries, so one bad request never parks a leg. The refusal counted is a
+/// plain HTTP 404 without the explicit `model_not_found` code, which the
+/// classifier files as `provider_rejected`; the explicit code and 410 keep
+/// their own permanent `gone` park. A success or any other outcome resets
+/// the count.
+pub const FREE_MODEL_MISSING_PARK_AFTER: u32 = 3;
+
+/// How long a free leg stays parked after consecutive missing-model
+/// refusals. Longer than the 5xx park because "the catalog does not serve
+/// this model" changes by the hour, not by the minute; still short enough
+/// that a re-listed model is tried again the same day without a human.
+pub const FREE_MODEL_MISSING_PARK_FOR: Duration = Duration::from_secs(6 * 3600);
 
 /// One park row on its way to the leg state file: the deployment id, the
 /// upstream model sent, why the leg is parked, when the park ends, and the
@@ -675,10 +707,12 @@ type Server5xxReleaseTestGate = (
 static SERVER_5XX_RELEASE_TEST_GATE: std::sync::Mutex<Vec<Server5xxReleaseTestGate>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Apply the state file's authority over the automatic 5xx park inside its
-/// write critical section, as one decision with the outcome version: a
-/// threshold crossing is a newer outcome even when its deadline does not
-/// change the atomic because an equal or longer park is already present.
+/// Apply the state file's authority over the automatic free-leg parks (a run
+/// of 5xx and a run of missing-model refusals, which share one reasonless row
+/// per leg id) inside the write critical section, as one decision with the
+/// outcome version: a threshold crossing is a newer outcome even when its
+/// deadline does not change the atomic because an equal or longer park is
+/// already present.
 /// Once the leg's latest row has committed, the file is the authority. A
 /// reasonless row is that automatic park itself, so the shared slot
 /// converges to the row's end: an operator shortening it is a partial
@@ -721,8 +755,7 @@ fn reconcile_file_backed_server_5xx_park(
     if binding.server_5xx_park_version.load(Ordering::SeqCst) != version {
         return false;
     }
-    let current = binding.server_5xx_parked_until.load(Ordering::Relaxed);
-    let target = match row {
+    let target_for = |current: u64| match row {
         // A reasonless row is the automatic park itself: converge to its end.
         Some(row) if row.state == LegState::Parked && row.park_reason().is_none() => {
             epoch_nanos(park_until(row.parked_until))
@@ -743,10 +776,23 @@ fn reconcile_file_backed_server_5xx_park(
         }
         _ => 0,
     };
-    binding
+    // Both automatic free-leg parks hold one reasonless row per leg id, so the
+    // file decides both slots: each converges from its own deadline, and the
+    // row's absence releases both. Convergence never raises a slot, so one
+    // park's outcome cannot be read as the other's.
+    let current = binding.server_5xx_parked_until.load(Ordering::Relaxed);
+    let target = target_for(current);
+    let current_missing = binding.model_missing_parked_until.load(Ordering::Relaxed);
+    let target_missing = target_for(current_missing);
+    let five = binding
         .server_5xx_parked_until
         .swap(target, Ordering::Relaxed)
-        != target
+        != target;
+    let missing_changed = binding
+        .model_missing_parked_until
+        .swap(target_missing, Ordering::Relaxed)
+        != target_missing;
+    five || missing_changed
 }
 
 /// Whether an auth clear for this credential is waiting to be written.
@@ -911,7 +957,15 @@ impl ParkLane {
             ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
         };
         let server_5xx_key = match &operation {
-            ParkOperation::Row(row) if row.reason == ParkReason::Server5xx => Some(row.id.clone()),
+            // The automatic free-leg parks — a run of 5xx and a run of
+            // missing-model refusals — share one handoff per leg id: the row
+            // they write is reasonless the same way, and the file owns
+            // whichever end it holds once it has committed.
+            ParkOperation::Row(row)
+                if matches!(row.reason, ParkReason::Server5xx | ParkReason::ModelMissing) =>
+            {
+                Some(row.id.clone())
+            }
             _ => None,
         };
         // Count each auth operation before it can be written. The drain task
@@ -1036,7 +1090,7 @@ impl ParkLane {
                 if let Some(key) = auth_pending_key_for_row(row) {
                     Self::untrack_pending(&self.auth_pending, &key);
                 }
-                if row.reason == ParkReason::Server5xx {
+                if matches!(row.reason, ParkReason::Server5xx | ParkReason::ModelMissing) {
                     Self::untrack_pending(&self.server_5xx_pending, &row.id);
                 }
             }
@@ -1151,7 +1205,7 @@ impl ParkLane {
         let ParkOperation::Row(row) = operation else {
             return;
         };
-        if row.reason != ParkReason::Server5xx {
+        if !matches!(row.reason, ParkReason::Server5xx | ParkReason::ModelMissing) {
             return;
         }
         self.server_5xx_committed
@@ -1535,14 +1589,15 @@ impl BalanceSpentWriter {
                             SystemTime::now(),
                         );
                         park.credential = row.credential.clone();
-                        // A 5xx park is written without a reason. The row's
-                        // `state` and `parked_until` alone park the leg until the
-                        // same instant in every build: an older binary, whose
-                        // `ParkReason` has no `server_5xx`, would refuse the whole
-                        // file on a value it cannot parse and fail to start after
-                        // a rollback. An absent reason is a park that ends by
-                        // itself; nothing else revives it.
-                        if row.reason == ParkReason::Server5xx {
+                        // A 5xx or missing-model park is written without a
+                        // reason. The row's `state` and `parked_until` alone
+                        // park the leg until the same instant in every build:
+                        // an older binary, whose `ParkReason` has neither
+                        // `server_5xx` nor `model_missing`, would refuse the
+                        // whole file on a value it cannot parse and fail to
+                        // start after a rollback. An absent reason is a park
+                        // that ends by itself; nothing else revives it.
+                        if matches!(row.reason, ParkReason::Server5xx | ParkReason::ModelMissing) {
                             park.reason = None;
                         }
                         park.upstream_model = Some(row.upstream_model.clone());
@@ -2175,6 +2230,8 @@ impl Executor {
                     server_5xx_park_version: Arc::new(AtomicU64::new(0)),
                     server_5xx_park_write_lock: Arc::new(Mutex::new(())),
                     consecutive_5xx: Arc::new(AtomicU32::new(0)),
+                    model_missing_parked_until: Arc::new(AtomicU64::new(0)),
+                    consecutive_model_missing: Arc::new(AtomicU32::new(0)),
                     resetless_402: (matches!(dep.billing, Billing::Free | Billing::Included)
                         && !is_restricted_opencode_free_route(
                             &dep.provider,
@@ -2400,6 +2457,7 @@ impl Executor {
             ledger_index: ledger_of,
             ledger_recheck,
             free_5xx_park: FREE_5XX_PARK_FOR,
+            free_model_missing_park: FREE_MODEL_MISSING_PARK_FOR,
         })
     }
 
@@ -2537,6 +2595,10 @@ impl Executor {
                 binding.consecutive_5xx = Arc::clone(&previous_binding.consecutive_5xx);
                 binding.server_5xx_parked_until =
                     Arc::clone(&previous_binding.server_5xx_parked_until);
+                binding.consecutive_model_missing =
+                    Arc::clone(&previous_binding.consecutive_model_missing);
+                binding.model_missing_parked_until =
+                    Arc::clone(&previous_binding.model_missing_parked_until);
                 binding.server_5xx_park_version =
                     Arc::clone(&previous_binding.server_5xx_park_version);
                 binding.server_5xx_park_write_lock =
@@ -2612,6 +2674,19 @@ impl Executor {
     fn record_5xx_park(&self, id: &str, upstream_model: &str, until: SystemTime) {
         if let Some(writer) = self.balance_spent_writer() {
             writer.record(id, upstream_model, ParkReason::Server5xx, Some(until));
+        }
+    }
+
+    /// Record a missing-model park of a free leg in the runtime leg state
+    /// file: a `parked` row ending when the park ends, written without the
+    /// reason like the 5xx row (see `write_batch`), so its `state` and
+    /// `parked_until` alone park the leg until the same instant in every
+    /// build. Same writer and same merge rule as the
+    /// spent-balance row: a shorter park never replaces a longer one already
+    /// in the file.
+    fn record_model_missing_park(&self, id: &str, upstream_model: &str, until: SystemTime) {
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record(id, upstream_model, ParkReason::ModelMissing, Some(until));
         }
     }
 
@@ -2926,6 +3001,24 @@ impl Executor {
                         .fetch_max(epoch_nanos(until), Ordering::Relaxed);
                     return true;
                 }
+                if reason == ParkReason::ModelMissing {
+                    // The missing-model park shares the automatic parks'
+                    // write critical section and outcome version with the 5xx
+                    // path: a file-backed release must never clear an outcome
+                    // it has not seen, and the file holds one reasonless row
+                    // per leg whichever automatic park wrote it last.
+                    let _write = binding
+                        .server_5xx_park_write_lock
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    binding
+                        .server_5xx_park_version
+                        .fetch_add(1, Ordering::SeqCst);
+                    binding
+                        .model_missing_parked_until
+                        .fetch_max(epoch_nanos(until), Ordering::Relaxed);
+                    return true;
+                }
                 // An auth park is about the credential and has its own
                 // slot: it ends when an admin re-enables the credential or
                 // its row leaves the file, and never shortens or extends a
@@ -2954,16 +3047,25 @@ impl Executor {
             Some(idx) => {
                 let binding = &self.bindings[idx];
                 let was = binding.budget_parked_until.swap(0, Ordering::Relaxed);
-                let server_5xx = {
+                // The two automatic free-leg parks share one write critical
+                // section with their file-backed release, so one recovery
+                // clears both outcomes as one decision.
+                let (server_5xx, model_missing) = {
                     let _write = binding
                         .server_5xx_park_write_lock
                         .lock()
                         .unwrap_or_else(|err| err.into_inner());
-                    binding.server_5xx_parked_until.swap(0, Ordering::Relaxed)
+                    (
+                        binding.server_5xx_parked_until.swap(0, Ordering::Relaxed),
+                        binding
+                            .model_missing_parked_until
+                            .swap(0, Ordering::Relaxed),
+                    )
                 };
                 let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
                 let auth = binding.auth_parked_until.swap(0, Ordering::Relaxed);
-                (was > 0 || server_5xx > 0 || file > 0 || auth > 0) && !binding.closed()
+                (was > 0 || server_5xx > 0 || model_missing > 0 || file > 0 || auth > 0)
+                    && !binding.closed()
             }
             None => false,
         }

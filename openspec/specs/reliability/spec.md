@@ -201,6 +201,22 @@ the configured free-5xx park interval and the runtime leg state file SHALL
 carry the same timed park. A billed or owned-subscription leg keeps ordinary
 failover and cooldown behavior without this automatic park.
 
+The gateway SHALL count, the same way and on its own consecutive count, the
+answers in which a free or included-capacity leg's upstream says it does not
+know the model: a plain HTTP 404 without the provider's explicit
+`model_not_found` code (the classifier's `provider_rejected`). A success,
+a 422, a 5xx, or any other outcome resets that count. An answer the provider
+states is `model_not_found`, and an HTTP 410, keep the permanent `gone` park
+and SHALL NOT be counted here: the two parks must not raise, shorten, or
+stand in for each other. A catch-all leg (`upstream_model = "*"`) SHALL NOT
+be parked by this count, because one unservable model is not proof that a
+leg serving many models is dead. When the count reaches its own threshold the
+leg SHALL park for the configured missing-model park interval, in its own
+in-memory slot, and the runtime leg state file SHALL carry the same timed
+park as a reasonless row the way the automatic 5xx park is written, so a
+build that does not know the reason reads the same park until the same
+instant.
+
 A reload or catalog-driven routing rebuild is not an upstream outcome, so it
 SHALL NOT reset the count. The replacement executor SHALL carry the count
 onto the same leg only when the leg id and upstream account still match
@@ -210,8 +226,9 @@ endpoint, upstream model, or automatic-park billing class changed starts
 fresh. An upstream outcome from a request already in flight through the
 rebuild is newer than the rebuild and SHALL apply to the carried count. When
 that outcome reaches the automatic-park threshold, the timed park SHALL apply
-to the replacement executor as well. Only the consecutive-5xx count, that
-automatic park, and the credential's live auth park SHALL carry this way;
+to the replacement executor as well. Only the consecutive-5xx and missing-model
+counts, those automatic parks, and the credential's live auth park SHALL carry
+this way;
 budget-guard and free-ledger parks SHALL stay with the generation that
 measured them, so a rebuilt free ledger enforces the
 slot its own routing reads and a guard removed from the new config cannot keep
@@ -342,6 +359,39 @@ WHEN a budget guard or free ledger parks a free leg, routing is rebuilt, and
 the replacement config no longer republishes that park
 THEN the replacement leg starts without it while the automatic 5xx streak and
 its own park still carry.
+
+#### Scenario: Repeated missing-model refusals park a free leg
+
+WHEN a free or included-capacity, non-catch-all leg answers the
+missing-model threshold in consecutive plain HTTP 404 refusals without an
+intervening success
+THEN it parks for the configured missing-model park interval, leaves the
+candidate set at once, and its reasonless timed row is written to the runtime
+leg state file.
+
+#### Scenario: One missing-model refusal or a success in between parks nothing
+
+WHEN a free leg answers one plain HTTP 404 refusal, or reaches fewer than the
+threshold and then succeeds
+THEN it stays a candidate and no park row is written.
+
+#### Scenario: A refused request shape, a billed leg, and a catch-all are not parked
+
+WHEN a leg answers consecutive 422 refusals, or a billed leg answers
+consecutive missing-model 404 refusals, or a catch-all leg answers them
+THEN no missing-model park is written and no slot is closed by that count.
+
+#### Scenario: A missing-model park ends by itself
+
+WHEN a missing-model park's end passes with no operator action
+THEN the leg is a candidate again and takes the next request, and a success
+resets the count for a fresh streak.
+
+#### Scenario: Dropping a committed missing-model park recovers the leg
+
+WHEN a missing-model park has committed to the runtime leg state file, that
+row is dropped, and the file is applied
+THEN the leg is a candidate again without waiting for the park's end.
 
 ### Requirement: Unprovisioned deployments park until reload
 

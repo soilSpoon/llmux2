@@ -13,7 +13,7 @@ use super::{
     cache_seed_for_request, cool_credential, cool_deployment, deny_reason, draining_before_expiry,
     effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
     rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
-    FREE_5XX_PARK_AFTER,
+    FREE_5XX_PARK_AFTER, FREE_MODEL_MISSING_PARK_AFTER,
 };
 use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -717,6 +717,12 @@ impl Executor {
                     // `apply_step`, where every other outcome is counted or
                     // reset, so it is reset here.
                     attempt.binding.consecutive_5xx.store(0, Ordering::Relaxed);
+                    // A success likewise ends a run of missing-model
+                    // refusals: the leg served the request, so it is alive.
+                    attempt
+                        .binding
+                        .consecutive_model_missing
+                        .store(0, Ordering::Relaxed);
                     // A success also proves the credential's key works: the
                     // auth history an earlier park left is stale, and a
                     // refusal after this instant must start a first window
@@ -1114,6 +1120,7 @@ impl Executor {
         // The outcome owns the result from here: nothing reads it again.
         let result = std::mem::replace(&mut attempt.result, Err(GatewayError::Internal));
         self.count_5xx(attempt.dep, attempt.binding, &result);
+        self.count_model_missing(attempt.dep, attempt.binding, &result);
         match (outcome, result) {
             (Outcome::AuthFatal, _) => {
                 // An expired deployment must not poison the credential's
@@ -1299,6 +1306,61 @@ impl Executor {
         // than clear the newly published deadline as an older recovery.
         self.record_5xx_park(dep.id.as_ref(), dep.upstream_model.as_ref(), until);
         self.park_deployment(&dep.id, ParkReason::Server5xx, Some(until));
+    }
+
+    /// Count one upstream answer towards the automatic missing-model park of
+    /// a free leg. The evidence is a plain HTTP 404 with no
+    /// `model_not_found` code, which the classifier files as
+    /// `provider_rejected`: the upstream does not know this model, as in the
+    /// incident this unit answers, where the gateway answered
+    /// `{"status":404,"title":"Not Found","detail":"Function '…': Not found
+    /// for account '…'"}` for a listed free model. Only a leg billed `free`
+    /// or `included` is counted, and never a catch-all leg: one model the
+    /// upstream cannot serve is not proof that a leg serving many models is
+    /// dead. A success or any other outcome resets the count. An explicit
+    /// `model_not_found` and a 410 keep their permanent `gone` park
+    /// (`record_gone`); this counter never touches them. When the count
+    /// reaches [`FREE_MODEL_MISSING_PARK_AFTER`] the leg is parked for
+    /// `free_model_missing_park` and the park is queued for the leg state
+    /// file, through the writer and the merge rule the spent-balance row
+    /// uses, so a shorter automatic park never replaces a longer one already
+    /// in the file.
+    fn count_model_missing(
+        &self,
+        dep: &Deployment,
+        binding: &Binding,
+        result: &Result<GatewayResponse, GatewayError>,
+    ) {
+        let is_missing = matches!(
+            result,
+            Err(GatewayError::Client(UpstreamError::ProviderRejected { status, .. }))
+                if *status == http::StatusCode::NOT_FOUND
+        );
+        if !matches!(dep.billing, Billing::Free | Billing::Included)
+            || dep.upstream_model.as_ref() == "*"
+            || !is_missing
+        {
+            binding
+                .consecutive_model_missing
+                .store(0, Ordering::Relaxed);
+            return;
+        }
+        let count = binding
+            .consecutive_model_missing
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if count < FREE_MODEL_MISSING_PARK_AFTER {
+            return;
+        }
+        binding
+            .consecutive_model_missing
+            .store(0, Ordering::Relaxed);
+        let until = SystemTime::now() + self.free_model_missing_park;
+        // Register the state-file write before publishing the in-memory park,
+        // as the 5xx path does: a reload must see the write as pending rather
+        // than clear the newly published deadline as an older recovery.
+        self.record_model_missing_park(dep.id.as_ref(), dep.upstream_model.as_ref(), until);
+        self.park_deployment(&dep.id, ParkReason::ModelMissing, Some(until));
     }
 
     /// `Effect::Respond`: a complete response settles the leg's limits; a

@@ -209,6 +209,15 @@ pub enum ParkReason {
     /// then a candidate again.
     #[serde(rename = "server_5xx")]
     Server5xx,
+    /// A free leg answered "this model is not here" again and again: a
+    /// plain HTTP 404 without the explicit `model_not_found` code, which
+    /// the classifier files as `provider_rejected`. Parked for a fixed
+    /// time, then a candidate again. The runtime writes this park without
+    /// a `reason`, the way it writes the 5xx park: the row's `state` and
+    /// `parked_until` alone park the leg until the same instant in every
+    /// build, so no older reader meets a value it cannot parse.
+    #[serde(rename = "model_missing")]
+    ModelMissing,
     /// The credential's key answered a fatal auth error (401, or a 403 that
     /// speaks about the key). Parked in this file, not switched off in
     /// config: a redeploy keeps the park, and one auth success ends it.
@@ -299,6 +308,7 @@ impl ParkReason {
             Self::Auth => RecoverySignal::AuthSucceeded,
             Self::SubscriptionOnly => RecoverySignal::Operator,
             Self::Server5xx => RecoverySignal::ParkExpired,
+            Self::ModelMissing => RecoverySignal::ParkExpired,
             Self::CheckinRequired => RecoverySignal::CheckinConfirmed,
             Self::CanonicalDrift => RecoverySignal::Operator,
             Self::Allowance => RecoverySignal::Operator,
@@ -1477,6 +1487,7 @@ mod tests {
             (ParkReason::Auth, RecoverySignal::AuthSucceeded),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
             (ParkReason::Server5xx, RecoverySignal::ParkExpired),
+            (ParkReason::ModelMissing, RecoverySignal::ParkExpired),
             (
                 ParkReason::CheckinRequired,
                 RecoverySignal::CheckinConfirmed,

@@ -10926,7 +10926,7 @@ async fn a_success_resets_the_model_not_here_count_of_a_free_leg() {
         assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
     }
     // The threshold reached without a success in between does park it.
-    for _ in 0..3 {
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
         one_refusal(&mut executor, &adapter, model_not_here()).await;
     }
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
@@ -11009,7 +11009,7 @@ async fn a_model_not_here_park_writes_a_reasonless_parked_row_with_an_end() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux-leg-state.toml");
     executor.set_leg_state_path(path.clone());
-    for _ in 0..3 {
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
         one_refusal(&mut executor, &adapter, model_not_here()).await;
     }
     super::park_writes_idle(&path).await;
@@ -11061,7 +11061,7 @@ async fn deleting_a_persisted_model_not_here_park_recovers_without_a_rebuild() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("llmux-leg-state.toml");
     executor.set_leg_state_path(path.clone());
-    for _ in 0..3 {
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
         one_refusal(&mut executor, &adapter, model_not_here()).await;
     }
     super::park_writes_idle(&path).await;
@@ -11076,6 +11076,31 @@ async fn deleting_a_persisted_model_not_here_park_recovers_without_a_rebuild() {
         executor.leg_state("dep0"),
         Some(LegState::Active),
         "the state file owns the persisted park once its row has committed"
+    );
+}
+
+#[tokio::test]
+async fn a_model_not_here_park_expires_and_the_leg_is_a_candidate_again() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // Past the park the leg is a candidate again, by itself: nobody has to
+    // delete a row or reload a config for the upstream to be tried again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
     );
 }
 
@@ -11095,7 +11120,7 @@ async fn a_catalog_overlay_free_leg_is_parked_and_the_rebuild_keeps_it_parked() 
         let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
         cfg.discovered_legs = Box::new([Arc::from("dep0")]);
     }
-    for _ in 0..3 {
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
         one_refusal(&mut executor, &adapter, model_not_here()).await;
     }
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
