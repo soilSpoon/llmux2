@@ -209,6 +209,15 @@ pub enum ParkReason {
     /// then a candidate again.
     #[serde(rename = "server_5xx")]
     Server5xx,
+    /// A free leg answered "this model is not here" again and again: a
+    /// plain HTTP 404 without the explicit `model_not_found` code, which
+    /// the classifier files as `provider_rejected`. Parked for a fixed
+    /// time, then a candidate again. The runtime writes this park without
+    /// a `reason`, the way it writes the 5xx park: the row's `state` and
+    /// `parked_until` alone park the leg until the same instant in every
+    /// build, so no older reader meets a value it cannot parse.
+    #[serde(rename = "model_missing")]
+    ModelMissing,
     /// The credential's key answered a fatal auth error (401, or a 403 that
     /// speaks about the key). Parked in this file, not switched off in
     /// config: a redeploy keeps the park, and one auth success ends it.
@@ -299,6 +308,7 @@ impl ParkReason {
             Self::Auth => RecoverySignal::AuthSucceeded,
             Self::SubscriptionOnly => RecoverySignal::Operator,
             Self::Server5xx => RecoverySignal::ParkExpired,
+            Self::ModelMissing => RecoverySignal::ParkExpired,
             Self::CheckinRequired => RecoverySignal::CheckinConfirmed,
             Self::CanonicalDrift => RecoverySignal::Operator,
             Self::Allowance => RecoverySignal::Operator,
@@ -937,7 +947,24 @@ impl LegStateFile {
             if row.park_reason() != Some(ParkReason::Auth) {
                 row.credential = None;
             }
-            if existing_is_parked {
+            // An automatic park (a reasonless row) is an outcome of the
+            // upstream target that produced it, not of the leg id: a timed row
+            // that names another model than this one is a retired target's
+            // park, and its later end must not be written under the new
+            // model's name. Only two timed, reasonless parks for two named
+            // models are outcomes of different targets: a row that carries its
+            // own reason, or one without an end, is a decision about the leg
+            // and keeps the longer end (no end being the longest), as it did.
+            let another_automatic_target = existing_is_parked
+                && existing.park_reason().is_none()
+                && row.park_reason().is_none()
+                && existing.parked_until.is_some()
+                && row.parked_until.is_some()
+                && matches!(
+                    (&existing.upstream_model, &row.upstream_model),
+                    (Some(retired), Some(current)) if retired != current
+                );
+            if existing_is_parked && !another_automatic_target {
                 row.parked_until = later_end(existing.parked_until, row.parked_until);
             }
             if row.free_until.is_none() {
@@ -1477,6 +1504,7 @@ mod tests {
             (ParkReason::Auth, RecoverySignal::AuthSucceeded),
             (ParkReason::SubscriptionOnly, RecoverySignal::Operator),
             (ParkReason::Server5xx, RecoverySignal::ParkExpired),
+            (ParkReason::ModelMissing, RecoverySignal::ParkExpired),
             (
                 ParkReason::CheckinRequired,
                 RecoverySignal::CheckinConfirmed,
@@ -2861,6 +2889,69 @@ observed_at = 2026-12-04T00:00:00Z
         assert_eq!(
             std::fs::read_to_string(&broken).unwrap(),
             "[[leg]]\nid = 1\n"
+        );
+    }
+
+    #[test]
+    fn an_automatic_park_of_another_model_does_not_extend_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let six_hours = t0 + Duration::from_secs(6 * 3_600);
+        let two_hours = t0 + Duration::from_secs(2 * 3_600);
+        // The retired model's six-hour automatic park is on disk when the leg
+        // is switched to another model and earns a shorter automatic park.
+        let mut retired = LegRow::parked("dep", ParkReason::ModelMissing, Some(six_hours), t0);
+        retired.reason = None;
+        retired.upstream_model = Some("retired-model".into());
+        LegStateFile::extend_park(&path, retired).unwrap();
+        let mut corrected = LegRow::parked(
+            "dep",
+            ParkReason::Server5xx,
+            Some(two_hours),
+            t0 + Duration::from_secs(120),
+        );
+        corrected.reason = None;
+        corrected.upstream_model = Some("corrected-model".into());
+        LegStateFile::extend_park(&path, corrected).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until,
+            Some(two_hours),
+            "a retired model's longer park is not the corrected model's park"
+        );
+        assert_eq!(row.upstream_model.as_deref(), Some("corrected-model"));
+    }
+
+    #[test]
+    fn an_untimed_park_of_the_leg_survives_an_automatic_park_for_a_new_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let six_hours = t0 + Duration::from_secs(6 * 3_600);
+        // The operator parks the leg indefinitely: the retired model's
+        // reasonless row loses its end, which parks until the recovery
+        // signal instead of until a deadline.
+        let mut retired = LegRow::parked("dep", ParkReason::ModelMissing, None, t0);
+        retired.reason = None;
+        retired.upstream_model = Some("retired-model".into());
+        LegStateFile::extend_park(&path, retired).unwrap();
+        // Before the next poll, the new model earns a timed automatic park.
+        let mut corrected = LegRow::parked(
+            "dep",
+            ParkReason::Server5xx,
+            Some(six_hours),
+            t0 + Duration::from_secs(120),
+        );
+        corrected.reason = None;
+        corrected.upstream_model = Some("corrected-model".into());
+        LegStateFile::extend_park(&path, corrected).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until, None,
+            "an untimed park is the operator's decision about the leg, not a retired target's timed park"
         );
     }
 

@@ -2445,6 +2445,35 @@ mod tests {
         ));
     }
 
+    /// The incident this unit answers: the kilo.ai gateway answered a listed
+    /// free model with a plain HTTP 404 whose `code` is the number 404, not
+    /// the `model_not_found` string. The classifier must keep it the
+    /// deployment refusing the request (`provider_rejected`), never a
+    /// `model_not_found`: a `model_not_found` writes the permanent `gone`
+    /// park, and the leg is only provisionally unable to serve this id.
+    #[test]
+    fn the_kilo_gateway_function_not_found_404_is_a_refused_request() {
+        let now = SystemTime::UNIX_EPOCH;
+        let classified = classify_error(
+            StatusCode::NOT_FOUND,
+            &HeaderMap::new(),
+            Bytes::from_static(
+                br#"{"status":404,"title":"Not Found","detail":"Function '8c5526a6-8d5f-4f1e-9c2a-7b3e5d1f0a24': Not found for account 'sxpm0VR-9d2e-4c1b'","code":404}"#,
+            ),
+            now,
+        );
+        assert!(
+            matches!(
+                classified,
+                UpstreamError::ProviderRejected {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }
+            ),
+            "a numeric 404 code is not a model lookup: {classified:?}"
+        );
+    }
+
     /// A provider that retired a model answers HTTP 410 with an RFC 7807
     /// problem body ("has reached its end of life"); NVIDIA answered exactly
     /// this for `mistralai/mistral-large-4-1t-a52b` on 2026-12-16. The
