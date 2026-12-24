@@ -2507,23 +2507,26 @@ impl Executor {
     pub fn adopt_runtime_usage(&mut self, previous: &Executor) {
         let now = Instant::now();
         // The rebuilt executor starts from the state file its build read.
-        // Before adopting the prior in-memory 5xx slot, confirm the file
-        // again under its writer lock: a row absent there was either never
-        // committed or dropped by hand. The lock also keeps a queued commit
-        // from landing between this read and the decision.
-        let has_server_5xx_park = previous
-            .bindings
-            .iter()
-            .any(|binding| binding.server_5xx_parked_until.load(Ordering::Relaxed) != 0);
-        // The automatic 5xx channel is handed off through one state file:
-        // the streak's park commits there, and that file's rows own its
-        // recovery. A reload pointing at another file must not inherit it —
-        // none of the first file's rows committed there, so the carried
-        // park could be neither owned nor released. Both executors having
-        // no state file is the memory-only channel this carry exists for.
+        // Before adopting the prior in-memory automatic slots, confirm the
+        // file again under its writer lock: a row absent there was either
+        // never committed or dropped by hand. The lock also keeps a queued
+        // commit from landing between this read and the decision.
+        // Both automatic free-leg parks (a run of 5xx and a run of
+        // missing-model refusals) commit through the file, so a live deadline
+        // in either slot owes the file the same confirmation before the carry.
+        let has_automatic_park = previous.bindings.iter().any(|binding| {
+            binding.server_5xx_parked_until.load(Ordering::Relaxed) != 0
+                || binding.model_missing_parked_until.load(Ordering::Relaxed) != 0
+        });
+        // The automatic channels are handed off through one state file: the
+        // streak's park commits there, and that file's rows own its recovery.
+        // A reload pointing at another file must not inherit it — none of the
+        // first file's rows committed there, so the carried park could be
+        // neither owned nor released. Both executors having no state file is
+        // the memory-only channel this carry exists for.
         let same_state_domain = self.leg_state_path == previous.leg_state_path;
         let same_state_path =
-            has_server_5xx_park && self.leg_state_path.is_some() && same_state_domain;
+            has_automatic_park && self.leg_state_path.is_some() && same_state_domain;
         let mut confirmed_file = None;
         let _adopt_lock = if same_state_path {
             let path = self.leg_state_path.as_deref().expect("checked above");
