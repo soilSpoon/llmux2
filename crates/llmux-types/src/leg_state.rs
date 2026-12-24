@@ -948,15 +948,22 @@ impl LegStateFile {
                 row.credential = None;
             }
             // An automatic park (a reasonless row) is an outcome of the
-            // upstream target that produced it, not of the leg id: a row that
-            // names another model than this one is a retired target's park,
-            // and its later end must not be written under the new model's
-            // name. A row that carries its own reason is a decision about the
-            // leg and keeps the longer end, as it did.
+            // upstream target that produced it, not of the leg id: a timed row
+            // that names another model than this one is a retired target's
+            // park, and its later end must not be written under the new
+            // model's name. Only two timed, reasonless parks for two named
+            // models are outcomes of different targets: a row that carries its
+            // own reason, or one without an end, is a decision about the leg
+            // and keeps the longer end (no end being the longest), as it did.
             let another_automatic_target = existing_is_parked
                 && existing.park_reason().is_none()
                 && row.park_reason().is_none()
-                && existing.upstream_model != row.upstream_model;
+                && existing.parked_until.is_some()
+                && row.parked_until.is_some()
+                && matches!(
+                    (&existing.upstream_model, &row.upstream_model),
+                    (Some(retired), Some(current)) if retired != current
+                );
             if existing_is_parked && !another_automatic_target {
                 row.parked_until = later_end(existing.parked_until, row.parked_until);
             }
