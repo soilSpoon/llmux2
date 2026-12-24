@@ -10758,6 +10758,362 @@ async fn a_5xx_park_row_loads_in_a_build_without_the_server_5xx_reason() {
         .is_some_and(|until| until > SystemTime::now()));
 }
 
+// --- A free leg whose model the upstream does not know is parked after
+// --- three consecutive 404s --------------------------------------------
+//
+// Some providers answer a model they cannot serve with a plain HTTP 404
+// and no `model_not_found` code, so the classifier files it as
+// `ProviderRejected` and the leg keeps its place in routing while every
+// request fails over from it. The incident this unit answers: the kilo.ai
+// gateway answered the nemotron free id with
+// `{"status":404,"title":"Not Found","detail":"Function '…': Not found for
+// account '…'"}` from two unrelated accounts, while three other free
+// models on the same key answered 200 at cost 0.
+//
+// The rule is the automatic 5xx park's shape with a different piece of
+// evidence: consecutive 404 refusals on one free or included-capacity,
+// non-catch-all leg park it (timed, self-healing). One 404, a 422, a
+// billed leg, or a success in between parks nothing.
+
+/// The 404 the kilo.ai gateway answered, as the classifier hands it to the
+/// router: no `model_not_found` code, so `ProviderRejected`.
+fn model_not_here() -> UpstreamError {
+    UpstreamError::ProviderRejected {
+        status: StatusCode::NOT_FOUND,
+        body: Bytes::from_static(
+            br#"{"status":404,"title":"Not Found","detail":"Function '8c5526a6-8d5f': Not found for account 'sxpm0VR-9d2e'"}"#,
+        ),
+    }
+}
+
+/// A provider-side refusal of the request's shape, not a missing model.
+fn refused_shape() -> UpstreamError {
+    UpstreamError::ProviderRejected {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        body: Bytes::from_static(br#"{"error":{"message":"request shape refused"}}"#),
+    }
+}
+
+/// `dep0` and `dep1` both serve "model" and are both free: a request `dep0`
+/// cannot serve fails over to `dep1`, so the buyer is served while `dep0`'s
+/// streak grows.
+async fn free_leg_model_not_here_fixture() -> (Executor, Arc<Adapter>, llmux_testkit::TestServer) {
+    let (mut executor, adapter, _credential, server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+    for idx in [0, 1] {
+        cfg.deployments[idx].billing = Billing::Free;
+        cfg.deployments[idx].quota = llmux_types::QuotaSpec {
+            fixed: vec![llmux_types::FixedWindowSpec {
+                unit: llmux_types::FixedUnit::Tokens,
+                max: 1_000_000,
+                span_secs: 86_400,
+                anchor: SystemTime::UNIX_EPOCH,
+                price: None,
+            }],
+            ..Default::default()
+        };
+    }
+    (executor, adapter, server)
+}
+
+/// One request for "model" while `dep0` answers one queued refusal. The
+/// request fails over to `dep1` and succeeds, so the answer is consumed by
+/// `dep0` alone and the buyer's request is still served.
+async fn one_refusal(executor: &mut Executor, adapter: &Arc<Adapter>, error: UpstreamError) {
+    adapter.errors.lock().unwrap().push_back(error);
+    let routed = executor.execute(request()).await.unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep1",
+        "the refusal of dep0 does not end the buyer's request"
+    );
+    assert!(
+        adapter.errors.lock().unwrap().is_empty(),
+        "dep0 answered the queued refusal"
+    );
+}
+
+#[tokio::test]
+async fn a_free_leg_is_parked_after_consecutive_model_not_here_404s() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    // Two 404s in a row: still a candidate.
+    for _ in 0..2 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+        assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+        assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    }
+    // The third in a row reaches the threshold and parks the leg.
+    one_refusal(&mut executor, &adapter, model_not_here()).await;
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the missing-model 404 that reaches the threshold parks the leg"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // The parked leg sends nothing: the next request goes straight to dep1.
+    let before = adapter.calls.lock().unwrap().len();
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        before + 1,
+        "the parked leg sent nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_single_model_not_here_404_does_not_park_a_free_leg() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    one_refusal(&mut executor, &adapter, model_not_here()).await;
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "one 404 refuses one request; it is not proof the model is gone"
+    );
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // And the leg takes the next request: no park was installed.
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+}
+
+#[tokio::test]
+async fn a_success_resets_the_model_not_here_count_of_a_free_leg() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    // Two 404s, then a success on dep0, three times: without the success in
+    // between the answers would reach the threshold.
+    for _ in 0..3 {
+        for _ in 0..2 {
+            one_refusal(&mut executor, &adapter, model_not_here()).await;
+        }
+        assert_eq!(
+            executor
+                .execute(request())
+                .await
+                .unwrap()
+                .deployment
+                .as_ref(),
+            "dep0"
+        );
+        assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    }
+    // The threshold reached without a success in between does park it.
+    for _ in 0..3 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+}
+
+#[tokio::test]
+async fn a_422_refusal_never_parks_a_free_leg() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..4 {
+        one_refusal(&mut executor, &adapter, refused_shape()).await;
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a 422 refuses the request's shape, not the model: it never parks a leg"
+    );
+    super::park_writes_idle(&path).await;
+    assert!(
+        !path.exists(),
+        "a refused request shape writes no park row: the model is not the problem"
+    );
+}
+
+#[tokio::test]
+async fn a_billed_leg_with_consecutive_model_not_here_404s_is_never_parked() {
+    // Billed legs keep today's behaviour: the 404 fails over, no park.
+    let (mut executor, adapter, _credential, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0, 1])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..4 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    super::park_writes_idle(&path).await;
+    assert!(!path.exists(), "a billed leg writes no park row");
+}
+
+#[tokio::test]
+async fn a_catch_all_free_leg_with_model_not_here_404s_is_not_parked() {
+    // A catch-all leg serves many models: one 404 does not close it.
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].upstream_model = Arc::from("*");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..4 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    super::park_writes_idle(&path).await;
+    assert!(
+        !path.exists(),
+        "a catch-all leg's one missing model writes no park row"
+    );
+}
+
+#[tokio::test]
+async fn a_model_not_here_park_writes_a_reasonless_parked_row_with_an_end() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..3 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    assert!(
+        path.exists(),
+        "a missing-model park writes its row to the runtime leg state file"
+    );
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file
+        .leg("dep0")
+        .expect("a park row for the leg whose model the upstream does not know");
+    assert_eq!(row.state, LegState::Parked);
+    assert!(row
+        .parked_until
+        .is_some_and(|until| until > SystemTime::now()));
+    assert_eq!(row.upstream_model.as_deref(), Some("upstream"));
+    // The park is a reason the gateway keeps to itself: the file says only
+    // "parked, until then", so a build whose `ParkReason` has no
+    // `model_missing` reads the same park (the 5xx row's rule).
+    assert_eq!(row.reason, None);
+    assert_eq!(row.park_cause, None);
+    assert_eq!(row.drift_cause, None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("model_missing"),
+        "the file must not name a reason an older build cannot parse: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_model_not_here_count_survives_an_executor_rebuild() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    for _ in 0..2 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    let mut rebuilt = rebuild_free_leg_executor(&executor, &adapter);
+    rebuilt.adopt_runtime_usage(&executor);
+    one_refusal(&mut rebuilt, &adapter, model_not_here()).await;
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Parked),
+        "a rebuild is not a success or another upstream outcome, so it must not reset the streak"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_persisted_model_not_here_park_recovers_without_a_rebuild() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..3 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "the state file owns the persisted park once its row has committed"
+    );
+}
+
+/// The catalog overlay registers a free leg at runtime from the provider's
+/// own list, so there is no config row for an operator to expire. When that
+/// leg answers the same plain 404 for a model the aggregator has stopped
+/// serving (the kilo nemotron case, whose leg came from the overlay), the
+/// park must reach it anyway, and the row it writes must re-park the same
+/// catalog id on the rebuild that registers it again.
+#[tokio::test]
+async fn a_catalog_overlay_free_leg_is_parked_and_the_rebuild_keeps_it_parked() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.discovered_legs = Box::new([Arc::from("dep0")]);
+    }
+    for _ in 0..3 {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        file.leg("dep0")
+            .is_some_and(|row| row.state == LegState::Parked),
+        "a discovered leg's park is persisted under its catalog id: {file:?}"
+    );
+    // The rebuild reads the file the way the server starts: the rediscovered
+    // leg comes back parked, so routing and the free-only buyer listing skip
+    // it without a per-incident config edit.
+    let rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(file));
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!rebuilt.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
 // --- A free leg whose model is gone upstream is parked -----------------
 //
 // A provider that retired a model answers HTTP 410 with an RFC 7807 body
