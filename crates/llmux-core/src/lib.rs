@@ -3088,6 +3088,21 @@ impl Executor {
             .or(dep.expires_at)
     }
 
+    /// Whether a file row's park belongs to the leg as it is configured now.
+    /// A reasonless row is the automatic free-leg park (a run of 5xx, or a run
+    /// of missing-model refusals), and it records the upstream model that
+    /// produced it. A leg reloaded onto another upstream model is another
+    /// target, so the retired target's park is not its own. Any other parked
+    /// row carries its own reason (operator, auth, balance, drift, free-tier)
+    /// and is matched by leg id alone, as before.
+    fn automatic_park_applies(row: &llmux_types::LegRow, dep: &Deployment) -> bool {
+        row.park_reason().is_some()
+            || row
+                .upstream_model
+                .as_deref()
+                .is_none_or(|model| model == dep.upstream_model.as_ref())
+    }
+
     /// Park every leg the file marks `parked`, and clear the file's park on
     /// every other leg the file names. Only the park this file installed is
     /// cleared: a budget-guard or spent-balance park on the same leg stays.
@@ -3126,6 +3141,13 @@ impl Executor {
                 }
                 // The row's park lives in the auth slot alone: a later
                 // park of another cause must not inherit its deadline.
+                Self::set_file_park(binding, 0);
+                continue;
+            }
+            if !Self::automatic_park_applies(row, &deployments[idx]) {
+                // The row parks an upstream model this leg no longer sends
+                // under: the corrected configuration is the recovery, so the
+                // retired target's automatic park is not installed.
                 Self::set_file_park(binding, 0);
                 continue;
             }
@@ -3231,6 +3253,11 @@ impl Executor {
             let legacy_auth_row =
                 parked && row.is_some_and(|row| row.park_reason() == Some(ParkReason::Auth));
             let dep = &self.cfg.deployments[idx];
+            // A reasonless automatic park row records the upstream model it
+            // was observed on: a reload onto another model is another target,
+            // so the retired target's row parks nothing here. A row that
+            // names its own reason is matched by leg id alone.
+            let row_applies = row.is_some_and(|row| Self::automatic_park_applies(row, dep));
             let credential = dep.credential.as_ref();
             let clear_pending = self
                 .leg_state_path
@@ -3289,7 +3316,7 @@ impl Executor {
             // leg the file no longer names, or names without a park, is
             // released from the file's park: dropping the row is the
             // recovery.
-            let until = if parked && !legacy_auth_row {
+            let until = if parked && !legacy_auth_row && row_applies {
                 epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
             } else {
                 0
@@ -3308,7 +3335,11 @@ impl Executor {
             // committed row's absence is the recovery. A write still queued
             // in this process is neither.
             if let Some(path) = self.leg_state_path.as_deref() {
-                if reconcile_file_backed_server_5xx_park(path, id, binding, row) {
+                // A row that parks another target than this leg now sends
+                // under is the row's absence for these slots: the correction
+                // is the recovery of both automatic parks.
+                let reconciled_row = row.filter(|_| row_applies);
+                if reconcile_file_backed_server_5xx_park(path, id, binding, reconciled_row) {
                     changed += 1;
                 }
             }
