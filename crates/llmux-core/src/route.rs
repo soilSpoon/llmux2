@@ -750,10 +750,15 @@ impl Executor {
                     // answered attempt, so it breaks a run of missing-model
                     // refusals: without this reset two 404s, a fatal answer
                     // and one more 404 would park the leg although the
-                    // refusals were never consecutive.
-                    binding
-                        .consecutive_model_missing
-                        .store(0, Ordering::Relaxed);
+                    // refusals were never consecutive. A request the leg
+                    // never received — the build failed locally and nothing
+                    // was sent — proves nothing about the model, so it leaves
+                    // the run alone.
+                    if matches!(&attempt.result, Err(GatewayError::Client(_))) {
+                        binding
+                            .consecutive_model_missing
+                            .store(0, Ordering::Relaxed);
+                    }
                     // A request-level refusal can still carry an account
                     // warning on an owned subscription.
                     if let Some(trip) = &binding.trip {
