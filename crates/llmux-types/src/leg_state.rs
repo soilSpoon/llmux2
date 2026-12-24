@@ -2918,6 +2918,37 @@ observed_at = 2026-12-04T00:00:00Z
     }
 
     #[test]
+    fn an_untimed_park_of_the_leg_survives_an_automatic_park_for_a_new_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llmux-leg-state.toml");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
+        let six_hours = t0 + Duration::from_secs(6 * 3_600);
+        // The operator parks the leg indefinitely: the retired model's
+        // reasonless row loses its end, which parks until the recovery
+        // signal instead of until a deadline.
+        let mut retired = LegRow::parked("dep", ParkReason::ModelMissing, None, t0);
+        retired.reason = None;
+        retired.upstream_model = Some("retired-model".into());
+        LegStateFile::extend_park(&path, retired).unwrap();
+        // Before the next poll, the new model earns a timed automatic park.
+        let mut corrected = LegRow::parked(
+            "dep",
+            ParkReason::Server5xx,
+            Some(six_hours),
+            t0 + Duration::from_secs(120),
+        );
+        corrected.reason = None;
+        corrected.upstream_model = Some("corrected-model".into());
+        LegStateFile::extend_park(&path, corrected).unwrap();
+        let file = LegStateFile::load(&path).unwrap();
+        let row = file.leg("dep").unwrap();
+        assert_eq!(
+            row.parked_until, None,
+            "an untimed park is the operator's decision about the leg, not a retired target's timed park"
+        );
+    }
+
+    #[test]
     fn free_until_source_and_weekly_reset_round_trip() {
         let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000);
         let mut row = LegRow::parked("runcrate", ParkReason::Allowance, None, observed);
