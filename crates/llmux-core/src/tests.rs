@@ -11152,6 +11152,50 @@ async fn a_corrected_upstream_model_does_not_inherit_the_old_targets_park() {
     );
 }
 
+/// The missing-model park commits through the same state file as the 5xx
+/// park, so a rebuild owes it the same confirmation: an operator who drops
+/// the row is the recovery, and the in-memory deadline must not outlive it.
+#[tokio::test]
+async fn dropping_a_persisted_missing_model_park_and_rebuilding_recovers_the_leg() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert_eq!(
+        llmux_types::LegStateFile::drop_legs(&path, &["dep0".to_owned()]).unwrap(),
+        1
+    );
+    let leg_state = llmux_types::LegStateFile::load(&path).unwrap();
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(leg_state));
+    rebuilt.set_leg_state_path(path);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "the empty runtime-state file builds the replacement active"
+    );
+    rebuilt.adopt_runtime_usage(&executor);
+    assert_eq!(
+        rebuilt.leg_state("dep0"),
+        Some(LegState::Active),
+        "dropping the persisted missing-model park row is a manual recovery, not input to the streak carry"
+    );
+    assert!(rebuilt.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(
+        rebuilt
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+}
+
 #[tokio::test]
 async fn a_model_not_here_count_survives_an_executor_rebuild() {
     let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
