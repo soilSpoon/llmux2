@@ -1,0 +1,349 @@
+//! `llmux2-deploy hold-drift`: stage A of the billing drift design keeps the
+//! active class on every changed leg, so the deploy gate needs no
+//! acknowledgement, and records the plan, provenance and build inputs the
+//! later stages read. A hold that silently wrote nothing would also pass
+//! `prune`, so every assertion here reads the files the next stage reads.
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let home = std::env::temp_dir().join(format!(
+            "llmux2-ops-drift-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let root = home.join("llmux2");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(
+            root.join("active.json"),
+            b"{\"slot\":\"a\",\"listen\":\"127.0.0.1:8090\"}",
+        )
+        .unwrap();
+        fs::write(root.join("import.env"), b"IMPORT_FLAGS=()\n").unwrap();
+        fs::write(root.join("site.toml"), b"[server]\n").unwrap();
+        fs::write(root.join("export.snapshot.json"), b"{\"credentials\":[]}").unwrap();
+        fs::write(root.join("dead-models.json"), b"[]").unwrap();
+        fs::write(root.join("bin/llmux-import"), b"stub").unwrap();
+        Self { root }
+    }
+
+    fn write(&self, name: &str, contents: &str) {
+        fs::write(self.root.join(name), contents).unwrap();
+    }
+
+    fn observed_at(&self) -> &'static str {
+        "1766700000"
+    }
+
+    fn run(&self) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_llmux2-deploy"))
+            .arg("hold-drift")
+            .arg("--config")
+            .arg(self.root.join("llmux-next.toml"))
+            .arg("--observed-at")
+            .arg(self.observed_at())
+            .arg("--import-env")
+            .arg(self.root.join("import.env"))
+            .arg("--snapshot")
+            .arg(self.root.join("export.snapshot.json"))
+            .arg("--site")
+            .arg(self.root.join("site.toml"))
+            .arg("--dead-models")
+            .arg(self.root.join("dead-models.json"))
+            .arg("--importer")
+            .arg(self.root.join("bin/llmux-import"))
+            .env("LLMUX2_OPS_ROOT", &self.root)
+            .env("HOME", self.root.parent().unwrap())
+            .output()
+            .unwrap()
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.root.parent().unwrap());
+    }
+}
+
+fn model(name: &str, legs: &[(&str, &str)]) -> String {
+    let mut out = format!("[[models]]\nname = \"{name}\"\naliases = []\n");
+    for (id, class) in legs {
+        out.push_str(&format!(
+            "\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"http://127.0.0.1:9000\"\nupstream_model = \"upstream-{id}\"\nbilling = \"{class}\"\n"
+        ));
+    }
+    out
+}
+
+fn classes(path: &Path) -> BTreeMap<String, String> {
+    let text = fs::read_to_string(path).unwrap();
+    let value: toml::Value = toml::from_str(&text).unwrap();
+    let mut out = BTreeMap::new();
+    for model in value.get("models").unwrap().as_array().unwrap() {
+        for leg in model.get("deployments").unwrap().as_array().unwrap() {
+            let id = leg.get("id").unwrap().as_str().unwrap().to_owned();
+            let class = leg
+                .get("billing")
+                .and_then(|class| class.as_str())
+                .unwrap_or("billed")
+                .to_owned();
+            out.insert(id, class);
+        }
+    }
+    out
+}
+
+fn sha256(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(fs::read(path).unwrap());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn summary(output: &Output) -> Value {
+    serde_json::from_str(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default(),
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "hold-drift printed no summary ({error}): stdout {} stderr {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn ledger(fixture: &Fixture) -> Vec<Value> {
+    fs::read_to_string(fixture.root().join("billing-drift/ledger.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn hold_drift_keeps_the_active_class_and_records_the_plan() {
+    let fixture = Fixture::new();
+    // a narrowed, b widened, c narrowed, d untouched.
+    fixture.write(
+        "llmux-a.toml",
+        &model(
+            "m",
+            &[
+                ("a", "free"),
+                ("b", "billed"),
+                ("c", "included"),
+                ("d", "billed"),
+            ],
+        ),
+    );
+    fixture.write(
+        "llmux-next.toml",
+        &model(
+            "m",
+            &[
+                ("a", "billed"),
+                ("b", "free"),
+                ("c", "billed"),
+                ("d", "billed"),
+            ],
+        ),
+    );
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "hold-drift failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The gate compares these two files and demands an ack per difference;
+    // every leg must read as the active slot so the later deploy needs none.
+    assert_eq!(
+        classes(&fixture.root().join("llmux-next.toml")),
+        classes(&fixture.root().join("llmux-a.toml")),
+        "held candidate still differs from the active slot"
+    );
+
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 3, "summary: {summary}");
+    assert_eq!(summary["deferred_new_free"], 0, "summary: {summary}");
+
+    let rows = ledger(&fixture);
+    assert_eq!(rows.len(), 4, "one plan row and three hold rows: {rows:?}");
+    assert_eq!(rows[0]["action"], "plan");
+    let held: Vec<_> = rows
+        .iter()
+        .filter(|row| row["action"] == "hold")
+        .map(|row| row["leg"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(held, vec!["a", "b", "c"], "held legs: {rows:?}");
+
+    let plans: Vec<_> = fs::read_dir(fixture.root().join("billing-drift"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            (name.starts_with("plan-") && name.ends_with(".json")).then_some(name)
+        })
+        .collect();
+    assert_eq!(plans.len(), 1, "one plan file: {plans:?}");
+    let plan: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.root().join("billing-drift").join(&plans[0])).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan["counts"]["changed"], 3, "plan: {plan}");
+    assert_eq!(plan["counts"]["held"], 3, "plan: {plan}");
+    assert_eq!(plan["counts"]["untouched"], 1, "plan: {plan}");
+}
+
+#[test]
+fn hold_drift_records_provenance_and_build_inputs() {
+    let fixture = Fixture::new();
+    fixture.write("llmux-a.toml", &model("m", &[("a", "billed")]));
+    fixture.write("llmux-next.toml", &model("m", &[("a", "free")]));
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "hold-drift failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for (name, config) in [
+        ("billing-provenance.json", "llmux-next.toml"),
+        ("llmux-a.billing-provenance.json", "llmux-a.toml"),
+    ] {
+        let provenance: Value =
+            serde_json::from_str(&fs::read_to_string(fixture.root().join(name)).unwrap()).unwrap();
+        assert_eq!(
+            provenance["observed_at"], 1766700000,
+            "{name}: {provenance}"
+        );
+        assert_eq!(
+            provenance["config_sha256"],
+            sha256(&fixture.root().join(config)),
+            "{name} is not bound to {config}"
+        );
+        let legs = provenance["legs"].as_array().unwrap();
+        assert_eq!(legs.len(), 1, "{name}: {provenance}");
+        assert_eq!(legs[0]["id"], "a", "{name}: {provenance}");
+        assert_eq!(legs[0]["reason_code"], "unknown", "{name}: {provenance}");
+    }
+
+    let inputs: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.root().join("import-inputs.json")).unwrap(),
+    )
+    .unwrap();
+    for (field, file) in [
+        ("snapshot", "export.snapshot.json"),
+        ("import_env", "import.env"),
+        ("site", "site.toml"),
+        ("dead_models", "dead-models.json"),
+        ("importer", "bin/llmux-import"),
+    ] {
+        assert_eq!(
+            inputs["inputs"][field]["sha256"],
+            sha256(&fixture.root().join(file)),
+            "import-inputs {field}: {inputs}"
+        );
+    }
+    assert_eq!(inputs["observed_at"], 1766700000, "inputs: {inputs}");
+}
+
+#[test]
+fn hold_drift_changes_nothing_when_the_classes_already_match() {
+    let fixture = Fixture::new();
+    let config = model("m", &[("a", "free"), ("b", "billed")]);
+    fixture.write("llmux-a.toml", &config);
+    fixture.write("llmux-next.toml", &config);
+    let held = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "hold-drift failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(summary(&output)["held"], 0, "nothing to hold");
+    assert_eq!(
+        fs::read(fixture.root().join("llmux-next.toml")).unwrap(),
+        held,
+        "a no-drift run rewrote the candidate"
+    );
+    assert!(
+        !fixture.root().join("billing-drift/ledger.jsonl").exists(),
+        "a no-drift run wrote ledger rows"
+    );
+}
+
+#[test]
+fn hold_drift_defers_a_new_free_leg_instead_of_letting_it_through() {
+    let fixture = Fixture::new();
+    fixture.write("llmux-a.toml", &model("m", &[("a", "billed")]));
+    fixture.write(
+        "llmux-next.toml",
+        &model("m", &[("a", "billed"), ("b", "free")]),
+    );
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "hold-drift failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let held = classes(&fixture.root().join("llmux-next.toml"));
+    assert_eq!(
+        held.get("b"),
+        None,
+        "an unreviewed new free leg reached the candidate: {held:?}"
+    );
+    assert_eq!(summary(&output)["deferred_new_free"], 1);
+    let rows = ledger(&fixture);
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "defer" && row["leg"] == "b"),
+        "deferral not recorded: {rows:?}"
+    );
+}
+
+#[test]
+fn hold_drift_refuses_to_empty_a_model_of_its_only_leg() {
+    let fixture = Fixture::new();
+    fixture.write("llmux-a.toml", &model("m", &[("a", "billed")]));
+    fixture.write("llmux-next.toml", &model("m", &[("n", "free")]));
+    let output = fixture.run();
+    assert!(
+        !output.status.success(),
+        "hold-drift accepted a model whose only leg is a new free claim"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("only deployment"),
+        "unexpected failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("llmux-next.toml")).unwrap(),
+        model("m", &[("n", "free")]),
+        "the refused candidate was rewritten"
+    );
+}

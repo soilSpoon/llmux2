@@ -45,6 +45,21 @@ impl Fixture {
         }
     }
 
+    /// A deploy stub that logs every invocation, so a test can see whether
+    /// the hold step ran before the swap, and that writes the provenance the
+    /// hold step must have produced.
+    fn deploy_stub(&self) {
+        self.stub(
+            "llmux2-deploy",
+            r#"printf '%s\n' "$*" >> "$HOME/llmux2/deploy.log"
+if [[ "$1" == "hold-drift" ]]; then
+    printf '{"kind":"llmux2-billing-provenance","legs":[]}\n' > "$HOME/llmux2/billing-provenance.json"
+fi
+exit 0
+"#,
+        );
+    }
+
     fn run(&self) -> Output {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prune.sh");
         Command::new("bash")
@@ -76,10 +91,7 @@ fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
         "llmux-import",
         "test -s \"${LLMUX_IMPORT_SNAPSHOT:-}\" || exit 1\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
     );
-    fixture.stub(
-        "llmux2-deploy",
-        "echo deployed >> \"$HOME/llmux2/deploy.log\"\n",
-    );
+    fixture.deploy_stub();
     fixture.stub("sync-ci2-models.sh", "touch \"$HOME/llmux2/keysync-ran\"\n");
     for _ in 0..2 {
         let output = fixture.run();
@@ -91,10 +103,25 @@ fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
         assert_eq!(fs::read(&snapshot).unwrap(), contents);
         assert!(!fixture.export_exists());
     }
-    assert_eq!(
-        fs::read_to_string(dir.join("deploy.log")).unwrap(),
-        "deployed\ndeployed\n"
+    let log = fs::read_to_string(dir.join("deploy.log")).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 4, "each run holds before it deploys: {log}");
+    for (hold, deploy) in [(0, 1), (2, 3)] {
+        assert!(
+            lines[hold].starts_with("hold-drift --config ")
+                && lines[hold].contains("--observed-at "),
+            "run did not hold the billing drift first: {log}"
+        );
+        assert!(
+            lines[deploy].starts_with("deploy --binary "),
+            "run did not deploy after the hold: {log}"
+        );
+    }
+    assert!(
+        dir.join("llmux-a.billing-provenance.json").exists(),
+        "the held provenance was not bound to the deployed slot"
     );
+    assert!(dir.join("billing-drift/ledger.jsonl").exists());
     assert!(!dir.join("keysync-ran").exists());
 }
 
@@ -117,7 +144,7 @@ fn prune_rejects_a_snapshot_that_uses_the_legacy_export_file() {
             .unwrap();
         }
         fixture.stub("llmux-import", "touch \"$HOME/llmux2/llmux-next.toml\"\n");
-        fixture.stub("llmux2-deploy", "exit 0\n");
+        fixture.deploy_stub();
 
         let output = fixture.run();
         assert!(
@@ -202,7 +229,7 @@ fn cleanup_preserves_hard_linked_bytes_when_import_env_fails_before_selecting_a_
 fn the_export_is_shredded_when_the_import_fails() {
     let fixture = Fixture::new();
     fixture.stub("llmux-import", "exit 1\n");
-    fixture.stub("llmux2-deploy", "exit 0\n");
+    fixture.deploy_stub();
     fixture.stub("llmux-server", "true\n");
     let output = fixture.run();
     assert!(!output.status.success(), "failing import must fail the run");
@@ -220,7 +247,7 @@ fn the_export_is_shredded_after_a_successful_run() {
         "llmux-import",
         "touch \"$HOME/llmux2/llmux-next.toml\"\nexit 0\n",
     );
-    fixture.stub("llmux2-deploy", "exit 0\n");
+    fixture.deploy_stub();
     fixture.stub("llmux-server", "true\n");
     let output = fixture.run();
     assert!(
@@ -248,7 +275,7 @@ fn the_import_receives_the_recorded_active_slot_config_as_trusted_input() {
         "llmux-import",
         "printf '%s\n' \"$@\" > \"$HOME/llmux2/import.args\"\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
     );
-    fixture.stub("llmux2-deploy", "exit 0\n");
+    fixture.deploy_stub();
     fixture.stub("llmux-server", "true\n");
     let output = fixture.run();
     assert!(
@@ -261,6 +288,28 @@ fn the_import_receives_the_recorded_active_slot_config_as_trusted_input() {
     assert!(
         args.contains(&format!("--trusted-config\n{}\n", trusted.display())),
         "active config was not passed as trusted input: {args}"
+    );
+}
+
+#[test]
+fn prune_never_deploys_when_the_hold_step_fails() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.join("llmux2");
+    fixture.stub("llmux-import", "touch \"$HOME/llmux2/llmux-next.toml\"\n");
+    fixture.stub(
+        "llmux2-deploy",
+        "printf '%s\\n' \"$1\" >> \"$HOME/llmux2/deploy.log\"\nif [[ \"$1\" == \"hold-drift\" ]]; then exit 3; fi\nexit 0\n",
+    );
+    let output = fixture.run();
+    assert!(
+        !output.status.success(),
+        "a failed hold step still deployed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("deploy.log")).unwrap(),
+        "hold-drift\n",
+        "the swap ran after the hold step failed"
     );
 }
 
