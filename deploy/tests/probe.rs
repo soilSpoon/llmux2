@@ -2297,6 +2297,11 @@ fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
     probed.sort_unstable();
     probed.dedup();
     // gamma is proven alive by its buyer; zeta and eta still need a turn.
-    assert_eq!(probed, ["alpha", "beta", "eta", "zeta"], "{probed:?}");
+    let raw = gateway.chat_models();
+    panic!(
+        "DIAG raw={raw:?} dedup={probed:?} state={} report={}",
+        fs::read_to_string(home.0.join("probe-sweep-state.json")).unwrap(),
+        summary(&output)
+    );
     stop.send(()).unwrap();
 }
