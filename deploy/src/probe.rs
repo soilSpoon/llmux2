@@ -1034,8 +1034,9 @@ fn run(options: &Options) -> Result<bool> {
         let resume =
             after.and_then(|after| ordered.iter().position(|model| model.as_str() == after));
         if let Some(at) = resume {
-            let len = ordered.len();
-            ordered.rotate_left((at + 1) % len);
+            // Resume at the lane the cap turned away, not after it: that lane
+            // is the oldest unserved turn and must not be skipped twice.
+            ordered.rotate_left(at);
         }
     }
     let mut sweep_after: Option<String> = None;
