@@ -803,24 +803,46 @@ impl LegStateFile {
     ) -> std::io::Result<usize> {
         let _lock = park_lock(path)?;
         let mut file = Self::load(path)?;
-        let before = file.leg.len();
-        // Only a row this rule's own family wrote is removed: a quarantine
+        // Only a row this rule's own family wrote is ended: a quarantine
         // (the marker) or a timed automatic park (the end). A reasonless row
         // with no end and no marker is an operator's decision about the leg,
         // and a row that names a reason is a person's; both stay.
-        file.leg.retain(|row| {
+        let mut rows = std::mem::take(&mut file.leg);
+        let mut ended = 0;
+        rows.retain_mut(|row| {
             let automatic = row.quarantine || row.parked_until.is_some();
-            !(row.id == id
+            if !(row.id == id
                 && row.state == LegState::Parked
                 && row.park_reason().is_none()
                 && automatic
                 && row.upstream_model.as_deref() == Some(upstream_model))
+            {
+                return true;
+            }
+            ended += 1;
+            // The success ends the park, not the provider's own free-offer
+            // deadline: this row also carries when the scan saw the leg stop
+            // being free, and it is the only record routing has of that.
+            // Clear the park and keep the leg as an active row instead of
+            // deleting the deadline with it.
+            if row.free_until.is_none() && row.free_until_source.is_none() {
+                return false;
+            }
+            row.state = LegState::Active;
+            row.reason = None;
+            row.park_cause = None;
+            row.drift_cause = None;
+            row.parked_until = None;
+            row.quarantine = false;
+            row.missing_model_park = false;
+            row.credential = None;
+            true
         });
-        let dropped = before - file.leg.len();
-        if dropped > 0 {
+        file.leg = rows;
+        if ended > 0 {
             crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
         }
-        Ok(dropped)
+        Ok(ended)
     }
 
     /// Drop the auth history a request at `served_at` proved stale: the
