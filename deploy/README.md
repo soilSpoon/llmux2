@@ -154,9 +154,10 @@ acknowledgments. With no running slot, first install and recovery have no live
 baseline to compare.
 
 `llmux2-deploy hold-drift` is the prune path's answer to that gate. Given the
-regenerated candidate and the served slot it keeps the active class on every
-leg whose class changed, so a deploy after it needs no acknowledgment, and
-writes `~/llmux2/billing-provenance.json`, a slot-bound copy,
+regenerated candidate and the served slot it keeps the active class on a leg
+whose class changed where that class cannot send a free-only request to a leg
+that now costs money, so a deploy after it needs no acknowledgment for those
+legs, and writes `~/llmux2/billing-provenance.json`, a slot-bound copy,
 `~/llmux2/billing-drift/plan-<sha>.json` and its `ledger.jsonl` rows, plus
 `~/llmux2/import-inputs.json` with the source snapshot, importer flags, overlay,
 dead list and importer binary hashes. The class belongs to the supply, not to
@@ -166,10 +167,19 @@ refuses before it writes anything, rather than hand it the served class. A
 leg the active slot never carried that claims free capacity (`free` or
 `included`) is recorded as `deferred_new_leg` with the class it claims and
 left where the importer put it: this step neither admits nor removes an
-unreviewed claim, and closing that gap is a later stage. A `free` class is only
-held back when the leg still states the limit that makes it free — an expiry,
-an allowance or a shared group — because the billed regeneration drops them;
-without one the step refuses instead of installing an unbounded free leg.
+unreviewed claim, and closing that gap is a later stage. A leg whose active
+class could carry a free-only request (`free`, `included`, or
+`owned_subscription` for a key that opted in) and whose candidate class spends
+money (`billed`) is not put back at all: the configuration records no evidence
+of why the class changed, so the step leaves the leg at the candidate class,
+records it as `unheld_needs_ack`, and the deploy gate demands
+`--ack-billing-change` for it. Where the candidate class costs nothing per
+request, a `free` class is only held back when the leg still states the
+allowance the gateway enforces — a token or priced cap on the leg, on its
+credential, on its shared group or on the budget of its credit pool, with no
+expiry already passed at the instant the run recorded; an expiry alone is not
+an allowance — because the regeneration drops them; without one the step
+refuses instead of installing an unbounded free leg.
 The step never writes an acknowledgment, and a failure stops prune before the
 swap.
 

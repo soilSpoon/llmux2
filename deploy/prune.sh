@@ -105,10 +105,15 @@ if ((${#IMPORT_FLAGS[@]})); then
 fi
 "$dir/bin/llmux-import" "${import_args[@]}"
 
-# Hold every billing class that drifted from the served slot, so the deploy
-# gate needs no acknowledgement and a regenerated catalog is never admitted
-# with a class nobody reviewed. The step also records the held plan and the
-# build inputs it consumed; a failure stops the run before the swap.
+# Hold the billing classes that drifted from the served slot where the served
+# class cannot send a free-only request to a leg that now costs money, so the
+# deploy gate needs no acknowledgement for those legs and a regenerated catalog
+# is never admitted with a class nobody reviewed. A leg whose served class
+# could carry a free-only request and whose candidate class spends money is
+# left at the candidate class and recorded as unheld_needs_ack: the gate then
+# demands --ack-billing-change for it and this run stops before the swap. The
+# step also records the held plan and the build inputs it consumed; a failure
+# stops the run before the swap.
 source_snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
 if use_legacy_export; then
     source_snapshot="$dir/export.json"

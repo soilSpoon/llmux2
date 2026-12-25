@@ -1,7 +1,9 @@
-//! Stage A of the billing drift design: keep every changed leg at the active
-//! slot's class, so the deploy gate in [`crate::billing`] sees no change and a
-//! prune deploy needs no `--ack-billing-change`, and record what was held,
-//! why it was seen that way, and which build inputs produced the candidate.
+//! Stage A of the billing drift design: keep a changed leg at the active
+//! slot's class where that class cannot send a free-only request to a leg that
+//! now costs money, so the deploy gate in [`crate::billing`] sees no change on
+//! those legs and a prune deploy needs no `--ack-billing-change` for them, and
+//! record what was held, what was left for an acknowledgement, why it was seen
+//! that way, and which build inputs produced the candidate.
 //!
 //! Widening is never invented here. A new leg that claims free capacity (`free`
 //! or `included`) and the active slot never carried is recorded with the class

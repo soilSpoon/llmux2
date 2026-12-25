@@ -162,11 +162,17 @@ fn free_pool(billing: Billing) -> bool {
     matches!(billing, Billing::Free | Billing::Included)
 }
 
-/// Whether a leg billed this way may serve a free-only request. This is the
-/// gateway's own question, asked with a key that opted in to owned
-/// subscriptions, so a class that can carry free-only traffic is placed by
-/// that answer rather than by a list of names: `free` and `included` always
-/// can, `owned_subscription` can for a key that opted in, and `billed` cannot.
+/// Whether a leg billed this way could carry a free-only request. It asks the
+/// gateway's own question with a key that opted in to owned subscriptions, so
+/// a class is placed by that answer rather than by a list of names: `free` and
+/// `included` always can, `owned_subscription` can for a key that opted in,
+/// and `billed` cannot.
+///
+/// It is deliberately wider than the router's `free_only_eligible`: it does
+/// not ask whether the leg draws on a prepaid balance, and it assumes a key
+/// could opt in. A wider answer can only leave more legs for an
+/// acknowledgement; it never puts back a class the gateway would refuse for
+/// free-only traffic.
 fn admits_free_only(billing: Billing) -> bool {
     billing.eligible(true, true)
 }
@@ -192,10 +198,12 @@ pub(crate) struct Hold {
     pub unheld: Vec<(String, Billing, Billing)>,
 }
 
-/// Stage A of the billing drift design: keep the active class on every leg
-/// whose class differs, so `check` sees no change and a deploy needs no
-/// acknowledgement. Only billing values move; the rewritten configuration is
-/// re-read and compared with the active slot before it is returned.
+/// Stage A of the billing drift design: keep the active class on a leg whose
+/// class differs where that class cannot send a free-only request to a leg
+/// that now costs money, so `check` sees no change on those legs and a deploy
+/// needs no acknowledgement for them. Only billing values move; the rewritten
+/// configuration is re-read and compared with the active slot before it is
+/// returned.
 ///
 /// A class belongs to a supply, not to an id: the importer renumbers legs on
 /// every run, so a matching id whose upstream, address or credential changed
