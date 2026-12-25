@@ -689,10 +689,28 @@ fn spend(lane: &mut Value, start: u64, end: u64, retry_after: Option<u64>) {
 const OBSERVATION_TTL_MS: u64 = 8 * DAY_MS;
 
 /// Publishes the lane's latest route evidence for units that cannot probe it
-/// this run: when it was observed and the consecutive-404 count it left.
-fn observe(lane: &mut Value, at: u64, not_found: u64) {
+/// this run: when it was observed, the consecutive-404 count it left, and the
+/// window those 404s span. The window travels with the count because the rule
+/// that turns a count into a confirmation is a gap between two answers, and a
+/// unit that skipped the lane for spacing cannot measure it again itself. A
+/// lane that recovered publishes no window, or the old times would outlive
+/// the streak they described.
+fn observe(lane: &mut Value, at: u64, not_found: u64, window: Option<(u64, u64)>) {
     lane["observed_ms"] = json!(at);
     lane["not_found"] = json!(not_found);
+    let Some(fields) = lane.as_object_mut() else {
+        return;
+    };
+    match window {
+        Some((first, last)) => {
+            fields.insert("first_ms".into(), json!(first));
+            fields.insert("last_ms".into(), json!(last));
+        }
+        None => {
+            fields.remove("first_ms");
+            fields.remove("last_ms");
+        }
+    }
 }
 
 /// Exclusive advisory lock on `<ledger>.lock`, released when dropped. Without
@@ -967,7 +985,7 @@ fn run(options: &Options) -> Result<bool> {
     let mut turns = state["turns"].as_object().cloned().unwrap_or_default();
     // Another unit's newer evidence supersedes this unit's streak for every
     // lane, before any gate: a lane this run skips (billed, scarce, budget)
-    // still follows recoveries and 404s observed elsewhere.
+    // still follows recoveries and 404s observed elsewhere, window included.
     for (lane, shared) in &budget {
         let Some(at) = shared["observed_ms"].as_u64() else {
             continue;
@@ -979,7 +997,22 @@ fn run(options: &Options) -> Result<bool> {
         {
             match shared["not_found"].as_u64().unwrap_or(0) {
                 0 => failures.remove(lane),
-                count => failures.insert(lane.clone(), json!({"count": count, "status": 404})),
+                count => {
+                    // The window travels with the count: a unit that skipped
+                    // the lane for spacing cannot measure the gap itself, and
+                    // the death gate below cannot confirm a streak that only
+                    // holds a number. A ledger entry written before the window
+                    // travelled folds in without one and stays as conservative
+                    // as it was.
+                    let mut streak = json!({"count": count, "status": 404});
+                    if let (Some(first), Some(last)) =
+                        (shared["first_ms"].as_u64(), shared["last_ms"].as_u64())
+                    {
+                        streak["first_ms"] = json!(first);
+                        streak["last_ms"] = json!(last);
+                    }
+                    failures.insert(lane.clone(), streak);
+                }
             };
             observed.insert(lane.clone(), json!(at));
         }
@@ -993,7 +1026,9 @@ fn run(options: &Options) -> Result<bool> {
     // lane answered after we wrote it off, so keeping it in the dead file
     // would prune a live model on the next import. Only a real provider
     // answer counts; `not_found: 0` also describes the gateway's own
-    // "Unknown model", a 429 and a 500, so it is not a serve.
+    // "Unknown model", a 429 and a 500, so it is not a serve. A newer streak
+    // that still meets the death gate's own rules is re-confirmed below, so a
+    // serve lifts only when nothing after it earned the exclusion again.
     let revived: Vec<String> = confirmed
         .iter()
         .filter(|(lane, at)| {
@@ -1219,7 +1254,10 @@ fn run(options: &Options) -> Result<bool> {
                 // the gateway's own 404, a 429 and a 500 publish that too.
                 lane_entry["served_ms"] = json!(end);
             }
-            observe(lane_entry, end, count);
+            let window = failures.get(&lane).and_then(|failure| {
+                Some((failure["first_ms"].as_u64()?, failure["last_ms"].as_u64()?))
+            });
+            observe(lane_entry, end, count, window);
             observed.insert(lane.clone(), json!(end));
         }
         // The lane got its answer, so this is the time it last had a turn.
@@ -1287,9 +1325,9 @@ fn run(options: &Options) -> Result<bool> {
             // No buyer attempt after the 404s began: buyer traffic during or
             // after the window may be describing a different cause, so hold.
             // The window opens at the first 404, which can be far older than
-            // the skip window. An unknown window (a streak folded in from the
-            // shared ledger) keeps the older rule: any recent buyer request
-            // blocks death.
+            // the skip window. A streak with no window at all (an old ledger
+            // entry, or one folded in before the window travelled) keeps the
+            // older rule: any recent buyer request blocks death.
             let served = if first > 0 {
                 routed_death
                     .get(lane.as_str())
