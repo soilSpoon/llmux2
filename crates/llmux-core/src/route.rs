@@ -1366,6 +1366,7 @@ impl Executor {
                 if *status == http::StatusCode::NOT_FOUND
         );
         if !matches!(dep.billing, Billing::Free | Billing::Included)
+            || dep.balance_consuming
             || dep.upstream_model.as_ref() == "*"
             || !is_missing
         {

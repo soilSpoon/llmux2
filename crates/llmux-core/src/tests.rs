@@ -11608,6 +11608,149 @@ async fn a_5xx_park_does_not_make_the_next_model_not_here_park_a_quarantine() {
     );
 }
 
+/// The counter this rule reads is fed by one answer shape only: a plain
+/// 404 from the provider. An explicit model_not_found, a 410, a billed leg,
+/// a balance-spending leg and a catch-all leg are outside it, so none of
+/// them can ever end in a quarantine row.
+#[tokio::test]
+async fn a_quarantine_is_not_written_for_5xx_410_model_not_found_billed_or_catch_all() {
+    let missing = FREE_MODEL_MISSING_PARK_AFTER;
+    let plain_404 = || {
+        Err(GatewayError::Client(UpstreamError::ProviderRejected {
+            status: http::StatusCode::NOT_FOUND,
+            body: Bytes::new(),
+        }))
+    };
+    let gone = || {
+        Err(GatewayError::Client(UpstreamError::ProviderRejected {
+            status: http::StatusCode::GONE,
+            body: Bytes::new(),
+        }))
+    };
+    let not_found = || {
+        Err(GatewayError::Client(UpstreamError::ModelNotFound {
+            status: http::StatusCode::NOT_FOUND,
+            body: Bytes::new(),
+        }))
+    };
+    // A free leg, no catch-all: the 410 and the explicit model_not_found
+    // are the controls. Both are refused more times than the park needs.
+    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    for _ in 0..(missing + 2) {
+        executor.count_model_missing(&executor.cfg.deployments[0], &executor.bindings[0], &gone());
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active), "a 410");
+    for _ in 0..(missing + 2) {
+        executor.count_model_missing(
+            &executor.cfg.deployments[0],
+            &executor.bindings[0],
+            &not_found(),
+        );
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "an explicit model_not_found keeps its own park"
+    );
+    for _ in 0..(missing + 2) {
+        executor.count_model_missing(
+            &executor.cfg.deployments[0],
+            &executor.bindings[0],
+            &plain_404(),
+        );
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the control: the plain 404 is the one shape that parks"
+    );
+
+    // A billed leg and a leg that spends a shared balance are not free
+    // capacity: the same plain 404s park neither.
+    for spend_balance in [false, true] {
+        let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+        {
+            let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+            cfg.deployments[0].billing = Billing::Billed;
+            cfg.deployments[0].balance_consuming = spend_balance;
+        }
+        for _ in 0..(missing + 2) {
+            executor.count_model_missing(
+                &executor.cfg.deployments[0],
+                &executor.bindings[0],
+                &plain_404(),
+            );
+        }
+        assert_eq!(
+            executor.leg_state("dep0"),
+            Some(LegState::Active),
+            "billing={:?} balance_consuming={spend_balance}",
+            Billing::Billed
+        );
+    }
+
+    // A catch-all leg serves many models: one model it cannot serve is not
+    // the leg being dead.
+    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].upstream_model = "*".into();
+    }
+    for _ in 0..(missing + 2) {
+        executor.count_model_missing(
+            &executor.cfg.deployments[0],
+            &executor.bindings[0],
+            &plain_404(),
+        );
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a catch-all"
+    );
+}
+
+/// A reasonless row with no end and no marker is an operator's decision
+/// about the leg, not one target's automatic park: a leg reloaded onto
+/// another upstream model stays parked, exactly as every build before this
+/// one read it. The quarantine marker is what makes the model the scope.
+#[tokio::test]
+async fn a_reasonless_untimed_row_without_the_marker_still_survives_a_model_change() {
+    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    std::fs::write(
+        &path,
+        llmux_types::LegStateFile {
+            leg: vec![llmux_types::LegRow {
+                id: "dep0".into(),
+                state: LegState::Parked,
+                reason: None,
+                park_cause: None,
+                drift_cause: None,
+                parked_until: None,
+                free_until: None,
+                free_until_source: None,
+                upstream_model: Some("retired-model".into()),
+                credential: None,
+                quarantine: false,
+                observed_at: SystemTime::now(),
+            }],
+            ..Default::default()
+        }
+        .to_toml(),
+    )
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "an untimed operator park is not scoped to a model"
+    );
+}
+
 /// A leg state file that cannot be read or written is no evidence at all.
 /// The first park stays the timed park, so it still ends by itself: an
 /// unreadable file never turns one park into a quarantine.

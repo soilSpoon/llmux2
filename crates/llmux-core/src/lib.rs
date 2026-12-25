@@ -1025,7 +1025,9 @@ impl ParkLane {
     ) -> bool {
         let pending_key = match &operation {
             ParkOperation::Row(row) => auth_pending_key_for_row(row),
-            ParkOperation::ClearAuth(_) | ParkOperation::AuthRecovered { .. } => None,
+            ParkOperation::ClearAuth(_)
+            | ParkOperation::AuthRecovered { .. }
+            | ParkOperation::ClearAutomatic { .. } => None,
         };
         let clear_key = match &operation {
             ParkOperation::Row(_)
