@@ -1028,13 +1028,14 @@ fn run(options: &Options) -> Result<bool> {
         // instead of handing the first names every cap. Nothing here depends
         // on how much time passed since the last run, which matters for the
         // weekly sweep.
-        // The position is read in its own statement: an if-let scrutinee keeps
-        // its borrow for the whole block, which would block the rotation.
+        // Read the position before the rotation: the rotation takes the list
+        // mutably, so its length cannot be read through the same call.
         let after = state["sweep_after"].as_str().map(str::to_string);
         let resume =
             after.and_then(|after| ordered.iter().position(|model| model.as_str() == after));
         if let Some(at) = resume {
-            ordered.rotate_left((at + 1) % ordered.len());
+            let len = ordered.len();
+            ordered.rotate_left((at + 1) % len);
         }
     }
     let mut sweep_after: Option<String> = None;
