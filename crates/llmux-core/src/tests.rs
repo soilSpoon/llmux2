@@ -11608,10 +11608,112 @@ async fn a_5xx_park_does_not_make_the_next_model_not_here_park_a_quarantine() {
     );
 }
 
+/// The default poll reads a leg's row every minute, so the file is the
+/// normal path, not a corner: both automatic families write the same
+/// reasonless timed row there. A 5xx park read back from the file must not
+/// count as the missing-model family's evidence, or the next group of plain
+/// 404s would quarantine a live leg whose only fault was one transient
+/// upstream failure.
+#[tokio::test]
+async fn a_5xx_park_read_from_the_file_does_not_make_the_next_model_not_here_park_a_quarantine() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    executor.free_5xx_park = Duration::from_millis(30);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    let written = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the 5xx park writes a row");
+    assert_eq!(
+        written.reason, None,
+        "the automatic park names no reason: {written:?}"
+    );
+    assert!(written.parked_until.is_some(), "{written:?}");
+    // A poll applies that row: this is now the leg's last automatic park, as
+    // the file tells it.
+    executor.sync_leg_state(&llmux_types::LegStateFile::load(&path).unwrap());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the missing-model park writes a row");
+    assert!(
+        !row.quarantine,
+        "a 5xx park is not this family's evidence: {row:?}"
+    );
+    assert!(
+        row.parked_until.is_some(),
+        "the first missing-model park is timed: {row:?}"
+    );
+}
+
+/// A free-billed leg whose calls spend the balance is not free capacity, and
+/// a fixed window is what PR #397 gives a paying buyer of such a model. It
+/// keeps that window, and only the open-ended quarantine is refused: an
+/// untimed hold is a verdict about a leg the configuration already flags as
+/// mis-billed, and traffic evidence is not what should decide it forever.
+#[tokio::test]
+async fn a_free_leg_that_spends_the_balance_keeps_its_timed_park_and_is_never_quarantined() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].balance_consuming = true;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the fixed window PR #397 had for this class"
+    );
+    super::park_writes_idle(&path).await;
+    let first = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the park writes a row");
+    assert!(first.parked_until.is_some(), "{first:?}");
+    assert!(!first.quarantine, "{first:?}");
+    // The window ends and the same plain 404s come again: a repeat of the
+    // timed park, never an open end.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the repeat writes a row");
+    assert!(
+        !row.quarantine,
+        "a leg that spends the balance is never quarantined: {row:?}"
+    );
+    assert!(row.parked_until.is_some(), "{row:?}");
+}
+
 /// The counter this rule reads is fed by one answer shape only: a plain
-/// 404 from the provider. An explicit model_not_found, a 410, a billed leg,
-/// a balance-spending leg and a catch-all leg are outside it, so none of
-/// them can ever end in a quarantine row.
+/// 404 from the provider. An explicit model_not_found, a 410 and a
+/// catch-all leg are outside it, and a billed leg is outside its billing
+/// gate, so none of them can ever end in a quarantine row.
 #[tokio::test]
 async fn a_quarantine_is_not_written_for_5xx_410_model_not_found_billed_or_catch_all() {
     let missing = FREE_MODEL_MISSING_PARK_AFTER;
