@@ -1022,6 +1022,19 @@ fn run(options: &Options) -> Result<bool> {
             )
         });
     }
+    if options.sweep {
+        // Everyone gets a turn: the run cap is spent starting where the last
+        // run stopped, so a target set wider than the cap rotates across runs
+        // instead of handing the first names every cap. Nothing here depends
+        // on how much time passed since the last run, which matters for the
+        // weekly sweep.
+        if let Some(after) = state["sweep_after"].as_str() {
+            if let Some(at) = ordered.iter().position(|model| model.as_str() == after) {
+                ordered.rotate_left((at + 1) % ordered.len());
+            }
+        }
+    }
+    let mut sweep_after: Option<String> = None;
     let mut calls: usize = 0;
     for model in ordered {
         let name = format!("chat:{model}");
@@ -1084,6 +1097,11 @@ fn run(options: &Options) -> Result<bool> {
         if options.sweep && options.sweep_max > 0 && calls >= options.sweep_max {
             // Widening the target set must not widen the spend: the rest wait
             // for the next run instead of quietly probing every free lane.
+            // The first lane the cap turned away is where the next run
+            // resumes, so the tail is reached instead of starved.
+            if sweep_after.is_none() {
+                sweep_after = Some(model.to_string());
+            }
             checks.push(json!({
                 "name": name,
                 "ok": true,
@@ -1340,6 +1358,9 @@ fn run(options: &Options) -> Result<bool> {
         });
         state["observed"] = Value::Object(observed);
         state["confirmed"] = Value::Object(confirmed);
+        if options.sweep {
+            state["sweep_after"] = sweep_after.map_or(Value::Null, Value::String);
+        }
         // A cursor that cannot be saved must not hide this run's results:
         // report it as its own failed check and still print the report.
         if let Err(error) = atomic_write(
