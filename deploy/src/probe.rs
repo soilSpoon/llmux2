@@ -996,7 +996,9 @@ fn run(options: &Options) -> Result<bool> {
             .is_none_or(|seen| seen < at)
         {
             match shared["not_found"].as_u64().unwrap_or(0) {
-                0 => failures.remove(lane),
+                0 => {
+                    failures.remove(lane);
+                }
                 count => {
                     // The window travels with the count: a unit that skipped
                     // the lane for spacing cannot measure the gap itself, and
@@ -1133,7 +1135,7 @@ fn run(options: &Options) -> Result<bool> {
                 // Live buyer traffic proves the route exists.
                 failures.remove(&lane);
                 let entry = budget.entry(lane.clone()).or_insert_with(|| json!({}));
-                observe(entry, now, 0);
+                observe(entry, now, 0, None);
                 observed.insert(lane.clone(), json!(now));
             }
             let mut check = json!({"name": name, "ok": true, "latency_ms": 0});
