@@ -2143,3 +2143,156 @@ fn a_sweep_rotates_targets_beyond_the_run_cap_across_weekly_runs() {
     );
     stop.send(()).unwrap();
 }
+
+#[test]
+fn a_buyer_serve_between_two_404s_restarts_the_window() {
+    // Monday's 404 opened a streak and a buyer was served on Tuesday. The
+    // Wednesday and Thursday answers are 404 again with nobody served in
+    // between, but the Tuesday serve still sits after Monday's first_ms and
+    // blocks the pair forever: a lane that answered once and then went away
+    // for two clean probes is never pruned. The serve describes the route
+    // before those 404s, not after, so the window restarts at Wednesday's.
+    let home = Home::new();
+    fs::write(
+        home.state(),
+        json!({"next": 0, "failures": {"alpha": {
+            "count": 1, "status": 404,
+            "first_ms": now_ms() - 48 * HOUR_MS,
+            "last_ms": now_ms() - 48 * HOUR_MS
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    write_request_log(&home, &[routed("alpha", now_ms() - 24 * HOUR_MS)]);
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+    ]);
+    let args = ["--models", "alpha", "--daily-cap", "0"];
+    budgeted(&home, &gateway, &args);
+    let output = budgeted(&home, &gateway, &args);
+    assert_eq!(
+        summary(&output)["dead"],
+        json!(["alpha"]),
+        "{:?}",
+        summary(&output)
+    );
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_local_answer_without_a_provider_serve_keeps_the_exclusion() {
+    // `not_found: 0` on the ledger is not a serve: the gateway's own
+    // "Unknown model", a 429 and a 500 all publish it too. Only a time a
+    // provider actually answered may lift a confirmation, or prune would
+    // revive a dead lane on the strength of the gateway's own answer.
+    let home = Home::new();
+    fs::write(
+        home.0.join("probe-sweep-state.json"),
+        json!({"next": 0, "confirmed": {"alpha": now_ms() - 3 * HOUR_MS}}).to_string(),
+    )
+    .unwrap();
+    seed_budget(
+        &home,
+        json!({"alpha": {
+            "observed_ms": now_ms() - 60_000,
+            "not_found": 0,
+            "probes": [[now_ms() - 60_000, now_ms() - 60_000]]
+        }}),
+    );
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[{"id":"alpha","billing":"free"}]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog]);
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &["--sweep"]);
+    assert_eq!(
+        check(&summary(&output), "chat:alpha")["skipped"],
+        "daily_cap"
+    );
+    assert_eq!(dead_file(&home), json!(["alpha"]), "{:?}", summary(&output));
+    stop.send().unwrap();
+}
+
+#[test]
+fn a_provider_serve_after_confirmation_lifts_the_exclusion() {
+    // The sweep confirmed alpha dead on Monday. Tuesday's run probed it and
+    // the provider answered, so the shared ledger records the time; but
+    // Wednesday's run is spaced out and never probes alpha. Keeping the
+    // confirmation would prune a lane that answered after we wrote it off,
+    // so the shared serve lifts it before the gates run.
+    let home = Home::new();
+    fs::write(
+        home.0.join("probe-sweep-state.json"),
+        json!({"next": 0, "confirmed": {"alpha": now_ms() - 3 * HOUR_MS}}).to_string(),
+    )
+    .unwrap();
+    seed_budget(
+        &home,
+        json!({"alpha": {
+            "observed_ms": now_ms() - 60_000,
+            "not_found": 0,
+            "served_ms": now_ms() - 60_000,
+            "probes": [[now_ms() - 60_000, now_ms() - 60_000]]
+        }}),
+    );
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[{"id":"alpha","billing":"free"}]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog]);
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &["--sweep"]);
+    assert_eq!(
+        check(&summary(&output), "chat:alpha")["skipped"],
+        "daily_cap"
+    );
+    assert_eq!(dead_file(&home), json!([]), "{:?}", summary(&output));
+    stop.send().unwrap();
+}
+
+#[test]
+fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
+    // Four free lanes and a cap of two. The first run probes the first two
+    // and leaves a bookmark on the third; a buyer then serves the third,
+    // which moves it in the coldest-first order. Resuming at the bookmark
+    // spends the next cap on lanes that already had a turn, so the fourth is
+    // never probed. Turns must follow turns served, not live buyer traffic.
+    let home = Home::new();
+    let catalog = || {
+        Reply::json(
+            200,
+            json!({"object":"list","data":[
+                {"id":"alpha","object":"model","billing":"free"},
+                {"id":"beta","object":"model","billing":"free"},
+                {"id":"gamma","object":"model","billing":"free"},
+                {"id":"zeta","object":"model","billing":"free"}
+            ]}),
+        )
+    };
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        catalog(),
+        ok_chat(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        catalog(),
+        ok_chat(),
+        ok_chat(),
+    ]);
+    let args = ["--sweep", "--sweep-max", "2", "--daily-cap", "0"];
+    sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    // The third lane answers a buyer between the two runs.
+    age_ledger(&home, 1);
+    write_request_log(&home, &[routed("gamma", now_ms() - 60_000)]);
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    assert_eq!(output.status.code(), Some(0), "{:?}", summary(&output));
+    let mut probed = gateway.chat_models();
+    probed.sort_unstable();
+    probed.dedup();
+    assert_eq!(probed, ["alpha", "beta", "gamma", "zeta"]);
+    stop.send().unwrap();
+}
