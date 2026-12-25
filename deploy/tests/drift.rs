@@ -82,30 +82,37 @@ impl Drop for Fixture {
     }
 }
 
+// Every fixture below is a config the gateway itself can load: a missing
+// `[server]` table or a deployment that names neither a credential nor
+// `auth = "none"` with a provider is refused by the same loader the hold now
+// reads its limits from, so a fixture the importer would never write cannot
+// stand in for one it would.
 fn model(name: &str, legs: &[(&str, &str)]) -> String {
-    let mut out = format!("[[models]]\nname = \"{name}\"\naliases = []\n");
+    let mut out = format!("[server]\n\n[[models]]\nname = \"{name}\"\naliases = []\n");
     for (id, class) in legs {
         out.push_str(&format!(
-            "\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"http://127.0.0.1:9000\"\nupstream_model = \"upstream-{id}\"\nbilling = \"{class}\"\n"
+            "\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"http://127.0.0.1:9000\"\nupstream_model = \"upstream-{id}\"\nauth = \"none\"\nprovider = \"openai\"\nbilling = \"{class}\"\n"
         ));
     }
     out
 }
 
-/// The same legs, each stating the limit that lets a free class stand: the
-/// importer stamps an expiry like this on a free leg only.
+/// The same legs, each stating what lets a free class stand: the token cap
+/// the gateway meters and the expiry the importer stamps on a free leg only.
+/// An expiry alone is not an allowance, so the cap is what the hold reads.
 fn limited_model(name: &str, legs: &[(&str, &str)]) -> String {
-    let mut out = format!("[[models]]\nname = \"{name}\"\naliases = []\n");
+    let mut out = format!("[server]\n\n[[models]]\nname = \"{name}\"\naliases = []\n");
     for (id, class) in legs {
         out.push_str(&format!(
-            "\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"http://127.0.0.1:9000\"\nupstream_model = \"upstream-{id}\"\nbilling = \"{class}\"\nexpires_at = 2027-01-01T00:00:00Z\n"
+            "\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"http://127.0.0.1:9000\"\nupstream_model = \"upstream-{id}\"\nauth = \"none\"\nprovider = \"openai\"\nbilling = \"{class}\"\nexpires_at = 2027-01-01T00:00:00Z\nquota = {{ tpm = 1000 }}\n"
         ));
     }
     out
 }
 
-/// A one-leg model, written out so a test can give the two sides a different
-/// supply under the same id.
+/// A one-leg model on a named credential, written out so a test can give the
+/// two sides a different supply under the same id. The credential row states
+/// no quota: a test that needs one adds it itself.
 fn leg(
     id: &str,
     base_url: &str,
@@ -115,7 +122,7 @@ fn leg(
     extra: &str,
 ) -> String {
     format!(
-        "[[models]]\nname = \"m\"\naliases = []\n\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"{base_url}\"\nupstream_model = \"{upstream}\"\ncredential = \"{credential}\"\nbilling = \"{class}\"\n{extra}"
+        "[server]\n\n[[credentials]]\nkind = \"api_key\"\nid = \"{credential}\"\nprovider = \"openai\"\nkey = \"test\"\n\n[[models]]\nname = \"m\"\naliases = []\n\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"{base_url}\"\nupstream_model = \"{upstream}\"\ncredential = \"{credential}\"\nbilling = \"{class}\"\n{extra}"
     )
 }
 
@@ -515,12 +522,18 @@ fn hold_restores_a_free_class_that_still_states_its_limit() {
     // The billed copy still states the allowance the free class stands on, so
     // the hold may keep the served class; it is a refusal of a missing limit,
     // not of every narrowing.
-    let config = "[[models]]\nname = \"m\"\naliases = []\n\n[[models.deployments]]\nid = \"m-0\"\nbase_url = \"https://free.example/v1\"\nupstream_model = \"u\"\ncredential = \"c\"\nquota = { tpm = 1000 }\n";
-    fixture.write("llmux-a.toml", &format!("{config}billing = \"free\"\n"));
-    fixture.write(
-        "llmux-next.toml",
-        &format!("{config}billing = \"billed\"\n"),
-    );
+    let config = |class: &str| {
+        leg(
+            "m-0",
+            "https://free.example/v1",
+            "u",
+            "c",
+            class,
+            "quota = { tpm = 1000 }\n",
+        )
+    };
+    fixture.write("llmux-a.toml", &config("free"));
+    fixture.write("llmux-next.toml", &config("billed"));
     let output = fixture.run();
     assert!(
         output.status.success(),
@@ -582,5 +595,88 @@ fn hold_records_a_new_included_leg_as_included() {
                 && row["action"] == "deferred_new_leg"
                 && row["to"] == "included"),
         "the plan did not record the class the importer claimed: {plan}"
+    );
+}
+
+#[test]
+fn hold_keeps_a_free_class_whose_only_cap_is_on_its_credential() {
+    let fixture = Fixture::new();
+    // The billed regeneration drops the leg's own expiry and quota, but the
+    // credential the leg runs on still states a token cap, and the gateway
+    // enforces that cap for free-only traffic. A hold that reads only the leg
+    // row refuses here, so prune stops on every cycle for a leg that is in
+    // fact limited.
+    let credential = "[[credentials]]\nkind = \"api_key\"\nid = \"c\"\nprovider = \"openai\"\nkey = \"test\"\nquota = { tpm = 1000 }\n";
+    let config = |class: &str| {
+        format!(
+            "[server]\n\n{credential}\n[[models]]\nname = \"m\"\naliases = []\n\n[[models.deployments]]\nid = \"m-0\"\nbase_url = \"https://free.example/v1\"\nupstream_model = \"u\"\ncredential = \"c\"\nbilling = \"{class}\"\n"
+        )
+    };
+    fixture.write("llmux-a.toml", &config("free"));
+    fixture.write("llmux-next.toml", &config("billed"));
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "hold stopped on a leg whose credential states the cap: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        classes(&fixture.root().join("llmux-next.toml")),
+        classes(&fixture.root().join("llmux-a.toml")),
+        "held candidate still differs from the active slot"
+    );
+    let rows = ledger(&fixture);
+    assert!(
+        rows.iter().any(|row| row["action"] == "hold"
+            && row["leg"] == "m-0"
+            && row["from"] == "free"
+            && row["to"] == "billed"),
+        "the importer's claim was not recorded: {rows:?}"
+    );
+}
+
+#[test]
+fn hold_refuses_a_free_class_whose_only_limit_is_an_expiry() {
+    let fixture = Fixture::new();
+    // An expiry alone is not an allowance: the gateway offers a free leg to
+    // free-only traffic only when a token or priced cap is stated on the leg,
+    // on its credential, on its shared group or on the budget of the credit
+    // pool it draws on, and the expiry has not passed. The hold reads the same
+    // places, so an expiry-only leg is not one a free class can stand on.
+    let expiry = "expires_at = 2027-01-01T00:00:00Z\n";
+    fixture.write(
+        "llmux-a.toml",
+        &leg("m-0", "https://free.example/v1", "u", "c", "free", expiry),
+    );
+    fixture.write(
+        "llmux-next.toml",
+        &leg(
+            "m-0",
+            "https://free.example/v1",
+            "u",
+            "c",
+            "billed",
+            expiry,
+        ),
+    );
+    let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
+    let output = fixture.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "hold admitted a free class with no allowance anywhere: {stderr}"
+    );
+    assert!(
+        stderr.contains("m-0") && stderr.contains("free class"),
+        "the refusal does not name the leg and the class it refused: {stderr}"
+    );
+    assert_eq!(
+        fs::read(fixture.root().join("llmux-next.toml")).unwrap(),
+        candidate,
+        "a refused hold rewrote the candidate"
+    );
+    assert!(
+        !fixture.root().join("billing-drift/ledger.jsonl").exists(),
+        "a refused hold wrote ledger rows"
     );
 }
