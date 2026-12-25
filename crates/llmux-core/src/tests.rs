@@ -11649,6 +11649,62 @@ async fn a_quarantine_alone_gives_the_buyer_no_retry_after_hint() {
     );
 }
 
+/// The sweep's request is the only traffic a quarantined leg can answer, and
+/// the day's own order can put a healthy sibling of the same model ahead of
+/// it: a leg whose offer lapses today drains first. The probe's success then
+/// lands on the sibling, the quarantined leg answers nothing, and no run
+/// produces the success that would end its quarantine. A probe is for the leg
+/// buyers cannot reach, so it is tried before the ones already serving.
+#[tokio::test]
+async fn a_probe_tries_the_quarantined_leg_before_a_healthy_sibling() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        // The sibling's free offer lapses within the day, which is the case
+        // the day's order drains first.
+        cfg.deployments[1].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+    }
+    // Buyers keep reaching the sibling, as they must.
+    let before = adapter.calls.lock().unwrap().len();
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(adapter.calls.lock().unwrap().len(), before + 1);
+    // The sweep is for the leg buyers cannot reach.
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the probe exists to prove the quarantined leg alive"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
 /// The repeat evidence is one upstream model's. A leg the file quarantines
 /// under a model it no longer sends is a corrected leg, and the correction
 /// is the recovery; the same row under the model it does send still parks.
