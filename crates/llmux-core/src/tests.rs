@@ -11705,6 +11705,74 @@ async fn a_probe_tries_the_quarantined_leg_before_a_healthy_sibling() {
     assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
 }
 
+/// A quarantine ends on a success and on nothing else. The re-check park a
+/// free-tier 402 writes is a park of its own, and it must not stand in for
+/// the missing success: the marker stays, buyers stay out, and the probe is
+/// the only traffic the refusal's own window gates.
+#[tokio::test]
+async fn a_free_tier_402_on_a_probe_does_not_lift_the_quarantine() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    executor.ledger_recheck = Duration::from_millis(100);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+            body: Bytes::from_static(
+                br#"{"error":{"code":400,"message":"..._free_tier_input_token_count, limit: 0"}}"#,
+            ),
+        });
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep1",
+        "the probe's own refusal moves to the sibling"
+    );
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the refusal writes a row");
+    assert!(
+        row.quarantine,
+        "a refusal is not the success that ends a quarantine: {row:?}"
+    );
+    assert!(
+        row.parked_until.is_some(),
+        "the refusal keeps its own end: {row:?}"
+    );
+    // The re-check window lapses and the next poll applies the file.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    executor.sync_leg_state(&llmux_types::LegStateFile::load(&path).unwrap());
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "no request has succeeded on this leg"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
 /// The repeat evidence is one upstream model's. A leg the file quarantines
 /// under a model it no longer sends is a corrected leg, and the correction
 /// is the recovery; the same row under the model it does send still parks.
