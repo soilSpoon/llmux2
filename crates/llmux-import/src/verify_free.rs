@@ -1004,6 +1004,7 @@ mod tests {
             upstream_model: None,
             credential: None,
             quarantine: false,
+            missing_model_park: false,
             observed_at: now(),
         };
         let effective = llmux_types::leg_free_until(&bare, Some(&row));

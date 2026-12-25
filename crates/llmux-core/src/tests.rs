@@ -8076,6 +8076,7 @@ fn leg_state_cfg() -> llmux_types::LegStateFile {
                 upstream_model: None,
                 credential: None,
                 quarantine: false,
+                missing_model_park: false,
                 observed_at: observed,
             },
         ],
@@ -8365,6 +8366,7 @@ async fn removing_a_file_park_keeps_a_live_park_from_another_cause() {
         upstream_model: None,
         credential: None,
         quarantine: false,
+        missing_model_park: false,
         observed_at: now,
     };
     assert_eq!(executor.sync_leg_state(&file), 1);
@@ -8859,6 +8861,7 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
             upstream_model: None,
             credential: None,
             quarantine: false,
+            missing_model_park: false,
             observed_at: observed,
         }],
         auth: Vec::new(),
@@ -11658,6 +11661,45 @@ async fn a_5xx_park_read_from_the_file_does_not_make_the_next_model_not_here_par
     );
 }
 
+/// The family marker survives the file, so the rule holds across the poll
+/// that reads every leg's row each minute: a timed missing-model park read
+/// back from it is this family's evidence, and the next group of the same
+/// plain 404s quarantines the leg with no success between the two.
+#[tokio::test]
+async fn a_model_missing_park_read_from_the_file_still_makes_the_next_one_a_quarantine() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let written = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = written.leg("dep0").cloned().expect("the park writes a row");
+    assert!(row.missing_model_park, "the row names its family: {row:?}");
+    assert!(row.parked_until.is_some(), "{row:?}");
+    assert!(!row.quarantine, "{row:?}");
+    executor.sync_leg_state(&llmux_types::LegStateFile::load(&path).unwrap());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the repeat writes a row");
+    assert!(row.quarantine, "{row:?}");
+    assert_eq!(
+        row.parked_until, None,
+        "a repeat names no end to wait for: {row:?}"
+    );
+}
+
 /// A free-billed leg whose calls spend the balance is not free capacity, and
 /// a fixed window is what PR #397 gives a paying buyer of such a model. It
 /// keeps that window, and only the open-ended quarantine is refused: an
@@ -11837,6 +11879,7 @@ async fn a_reasonless_untimed_row_without_the_marker_still_survives_a_model_chan
                 upstream_model: Some("retired-model".into()),
                 credential: None,
                 quarantine: false,
+                missing_model_park: false,
                 observed_at: SystemTime::now(),
             }],
             ..Default::default()
@@ -14868,6 +14911,7 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             upstream_model: None,
             credential: None,
             quarantine: false,
+            missing_model_park: false,
             observed_at: now,
         }],
         auth: Vec::new(),

@@ -382,6 +382,16 @@ pub struct LegRow {
     /// untimed park, which keeps the dead leg out.
     #[serde(default, skip_serializing_if = "is_false")]
     pub quarantine: bool,
+    /// The automatic park this timed row records came from the missing-model
+    /// family, not from the 5xx one. Both write one shape in the file (no
+    /// reason, one end), so without this key a reader that turns a row back
+    /// into repeat evidence cannot tell a transient 5xx park from a model the
+    /// upstream does not know. A file written before the key existed, or by a
+    /// build that does not write it, reads `false`: the evidence then waits
+    /// for this build to observe the next park itself, which keeps a live leg
+    /// visible instead of closing it on another family's outcome.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing_model_park: bool,
     #[serde(with = "rfc3339")]
     pub observed_at: SystemTime,
 }
@@ -420,6 +430,7 @@ impl LegRow {
             upstream_model: None,
             credential: None,
             quarantine: false,
+            missing_model_park: false,
             observed_at,
         }
     }
@@ -445,6 +456,7 @@ impl LegRow {
             upstream_model: Some(upstream_model.into()),
             credential: None,
             quarantine: true,
+            missing_model_park: false,
             observed_at,
         }
     }
@@ -463,6 +475,7 @@ impl LegRow {
             upstream_model: None,
             credential: None,
             quarantine: false,
+            missing_model_park: false,
             observed_at,
         }
     }
@@ -1078,6 +1091,7 @@ impl LegStateFile {
                 && existing.free_until_source == row.free_until_source
                 && existing.credential == row.credential
                 && existing.quarantine == row.quarantine
+                && existing.missing_model_park == row.missing_model_park
             {
                 return;
             }
@@ -1388,6 +1402,7 @@ const LEG_ROW_KEYS: &[&str] = &[
     "upstream_model",
     "credential",
     "quarantine",
+    "missing_model_park",
     "observed_at",
 ];
 /// The keys of a `[[ledger]]` row this version reads.
@@ -1677,6 +1692,48 @@ mod tests {
         let (parsed, warnings) = LegStateFile::parse(plain).expect("parses");
         let row = parsed.leg("leg").expect("row");
         assert!(!row.quarantine, "{row:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_timed_automatic_row_names_the_family_that_wrote_it() {
+        // Both automatic families commit one reasonless timed row, so the timed
+        // one names the family. This build knows the key, so it reads its own
+        // file with no warning; a row from a file written before the key
+        // existed reads false, and the repeat evidence then waits for this
+        // build to observe the next park rather than borrowing another
+        // family's outcome.
+        let now = SystemTime::UNIX_EPOCH;
+        let mut row = LegRow::parked(
+            "leg",
+            ParkReason::ModelMissing,
+            Some(now + std::time::Duration::from_secs(60)),
+            now,
+        );
+        row.reason = None;
+        row.missing_model_park = true;
+        let text = LegStateFile {
+            leg: vec![row.clone()],
+            ..Default::default()
+        }
+        .to_toml();
+        assert!(text.contains("missing_model_park = true"), "{text}");
+        assert!(!text.contains("reason"), "{text}");
+        assert!(!text.contains("quarantine"), "{text}");
+        let (parsed, warnings) = LegStateFile::parse(&text).expect("parses");
+        assert_eq!(parsed.leg("leg"), Some(&row), "{text}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // The same shape without the key: a 5xx park, or a file from before the
+        // key. It is still a timed park, and it is not this family's evidence.
+        let plain = "[[leg]]\nid = \"leg\"\nstate = \"parked\"\n\
+parked_until = 2026-12-04T00:01:00Z\nupstream_model = \"m1\"\n\
+observed_at = 2026-12-04T00:00:00Z\n";
+        let (parsed, warnings) = LegStateFile::parse(plain).expect("parses");
+        let old = parsed.leg("leg").expect("row");
+        assert!(!old.missing_model_park, "{old:?}");
+        assert!(old.parked_until.is_some(), "{old:?}");
+        assert_eq!(old.park_reason(), None, "{old:?}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 

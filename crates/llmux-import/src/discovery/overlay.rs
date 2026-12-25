@@ -226,6 +226,7 @@ fn active_row(id: &str, observed_at: SystemTime) -> LegRow {
         upstream_model: None,
         credential: None,
         quarantine: false,
+        missing_model_park: false,
         observed_at,
     }
 }

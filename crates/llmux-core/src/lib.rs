@@ -1713,6 +1713,13 @@ impl BalanceSpentWriter {
                         if matches!(row.reason, ParkReason::Server5xx | ParkReason::ModelMissing) {
                             park.reason = None;
                         }
+                        // The two automatic families commit one shape here, so
+                        // the row names the family that wrote it: the reader
+                        // that turns it back into repeat evidence must not
+                        // take a transient 5xx park for a model the upstream
+                        // does not know. A quarantine is its own marker.
+                        park.missing_model_park =
+                            !row.quarantine && row.reason == ParkReason::ModelMissing;
                         park.upstream_model = Some(row.upstream_model.clone());
                         park.quarantine = row.quarantine;
                         leg_rows.push(park);
@@ -3523,9 +3530,15 @@ impl Executor {
     /// Only a process that already saw a newer automatic park keeps its own;
     /// a reasonless untimed row without the marker is an operator's park and
     /// seeds nothing, because it is not an upstream outcome.
+    ///
+    /// A timed row only counts when it names the missing-model family. Its
+    /// 5xx sibling is the same shape in the file, and the poll reads it back
+    /// within a minute: without the family the first group of plain 404s
+    /// after one transient upstream failure would quarantine a live leg.
     fn seed_automatic_park(binding: &Binding, row: &llmux_types::LegRow, dep: &Deployment) {
         if row.state != LegState::Parked
             || row.park_reason().is_some()
+            || !(row.missing_model_park || row.quarantine)
             || (row.parked_until.is_none() && !row.quarantine)
             || row
                 .upstream_model
