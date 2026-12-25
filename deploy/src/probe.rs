@@ -954,6 +954,12 @@ fn run(options: &Options) -> Result<bool> {
     // the time of the newest shared observation it has folded in.
     let mut failures = state["failures"].as_object().cloned().unwrap_or_default();
     let mut observed = state["observed"].as_object().cloned().unwrap_or_default();
+    // Exclusions this unit already confirmed. They outlive the streak that
+    // earned them: after prune removes the name from the declaration the probe
+    // only hears the gateway's own "Unknown model", which is not evidence
+    // either way, and dropping the name from the dead file would let the next
+    // snapshot import put the dead model back.
+    let mut confirmed = state["confirmed"].as_object().cloned().unwrap_or_default();
     // Another unit's newer evidence supersedes this unit's streak for every
     // lane, before any gate: a lane this run skips (billed, scarce, budget)
     // still follows recoveries and 404s observed elsewhere.
@@ -977,6 +983,7 @@ fn run(options: &Options) -> Result<bool> {
     // streak described a route that no longer exists, so it neither prunes
     // the alias nor carries over to the root.
     failures.retain(|name, _| lane_of(name) == *name);
+    confirmed.retain(|name, _| lane_of(name) == *name);
     let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
     if !options.recent_success.is_zero() {
         let since = now_ms().saturating_sub(options.recent_success.as_millis() as u64);
@@ -1129,6 +1136,11 @@ fn run(options: &Options) -> Result<bool> {
             // name left the declaration, so it clears the streak instead. A
             // success and every other status clear it too.
             let provider_404 = entry["status"].as_u64() == Some(404) && !local_404;
+            if ok && !local_404 {
+                // The provider answered: the lane is serving, so a stale
+                // exclusion must not keep it out of the catalog.
+                confirmed.remove(&lane);
+            }
             let count = if !provider_404 {
                 failures.remove(&lane);
                 0
@@ -1237,6 +1249,19 @@ fn run(options: &Options) -> Result<bool> {
         .map(|(lane, _)| lane.clone())
         .collect();
     dead.sort();
+    // A confirmation is sticky until the provider answers again: the answer
+    // after prune is the gateway's own 404, which neither proves death nor
+    // proves life, so it must not revive the model.
+    for lane in &dead {
+        confirmed.insert(lane.clone(), json!(now_ms()));
+    }
+    for lane in confirmed.keys() {
+        if !dead.contains(lane) {
+            dead.push(lane.clone());
+        }
+    }
+    dead.sort();
+    dead.dedup();
     if options.all_formats {
         let candidates: Vec<String> = options
             .models
@@ -1314,6 +1339,7 @@ fn run(options: &Options) -> Result<bool> {
                 .is_some_and(|at| at + OBSERVATION_TTL_MS > horizon)
         });
         state["observed"] = Value::Object(observed);
+        state["confirmed"] = Value::Object(confirmed);
         // A cursor that cannot be saved must not hide this run's results:
         // report it as its own failed check and still print the report.
         if let Err(error) = atomic_write(
