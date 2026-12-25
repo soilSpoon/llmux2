@@ -336,3 +336,55 @@ fn the_export_is_shredded_on_the_early_bails() {
         "export.json survived an early bail"
     );
 }
+
+#[test]
+fn the_hold_records_the_snapshot_a_site_names_in_its_import_flags() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.join("llmux2");
+    // The site reads its catalog from a file it passes to the importer as
+    // `--input`; the environment default is a different, older file, so a
+    // hold that recorded the default would bind the drift to the wrong bytes.
+    let named = dir.join("site-snapshot.json");
+    fs::write(&named, b"{\"credentials\":[]}").unwrap();
+    fs::write(dir.join("export.snapshot.json"), b"{\"credentials\":[]}").unwrap();
+    fs::write(
+        dir.join("import.env"),
+        b"IMPORT_FLAGS=(--input \"$HOME/llmux2/site-snapshot.json\")\n",
+    )
+    .unwrap();
+    fixture.stub(
+        "llmux-import",
+        "printf '%s\n' \"$@\" > \"$HOME/llmux2/import.args\"\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
+    );
+    fixture.deploy_stub();
+    fixture.stub("llmux-server", "true\n");
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The importer read the named file, so the hold must record the same one.
+    let args = fs::read_to_string(dir.join("import.args")).unwrap();
+    assert!(
+        args.contains(&format!("--input\n{}\n", named.display())),
+        "the importer did not read the named snapshot: {args}"
+    );
+    let log = fs::read_to_string(dir.join("deploy.log")).unwrap();
+    let hold = log
+        .lines()
+        .find(|line| line.starts_with("hold-drift "))
+        .unwrap_or_else(|| panic!("no hold step in: {log}"));
+    assert!(
+        format!("{hold} ").contains(&format!(" --snapshot {} ", named.display())),
+        "the hold recorded a snapshot the import did not read: {log}"
+    );
+    assert!(
+        !hold.contains(&format!(
+            "--snapshot {}",
+            dir.join("export.snapshot.json").display()
+        )),
+        "the hold recorded the environment default over the site's own input: {log}"
+    );
+}
