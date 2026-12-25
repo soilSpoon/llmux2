@@ -69,6 +69,11 @@ pub struct GatewayRequest {
     /// Set only from the matched client key's policy: a free-only key that
     /// opted in may also route to `owned_subscription` legs.
     pub owned_subscription: bool,
+    /// Set only from the matched client key's policy: a key whose traffic
+    /// class is `synthetic_probe` is the periodic free-leg sweep, and it is
+    /// the one view that may reach a quarantined leg. Callers never assert
+    /// it, so a buyer cannot borrow the exemption with a header or a field.
+    pub probe: bool,
 }
 
 pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
@@ -136,6 +141,12 @@ fn is_role_only(choice: &serde_json::Value) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,10 +182,4 @@ mod tests {
             );
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
 }

@@ -318,6 +318,34 @@ impl ParkReason {
             Self::CorrectionToFree | Self::OutOfSubstitutionRange => RecoverySignal::Operator,
         }
     }
+
+    /// Whether a request that served the leg is this park's recovery signal.
+    ///
+    /// Only the parks this leg's own traffic wrote end that way: an automatic
+    /// missing-model or 5xx park (a success is the next outcome), and a
+    /// refusal the same traffic met (a free-tier 402, a spent balance), whose
+    /// re-check a served request satisfies. Every other park waits for the
+    /// fact that wrote it (a price, a catalog listing, a ledger reset, a
+    /// credential, a person), and a success must not take it away: the
+    /// quarantine marker is this rule's, the park merged onto it is not.
+    pub const fn ends_on_a_served_request(self) -> bool {
+        match self {
+            Self::ModelMissing | Self::Server5xx | Self::FreeTierRefused | Self::Balance402 => true,
+            Self::Gone
+            | Self::PaidNow
+            | Self::Quota90
+            | Self::HourlyCap
+            | Self::Expired
+            | Self::Auth
+            | Self::SubscriptionOnly
+            | Self::CheckinRequired
+            | Self::CanonicalDrift
+            | Self::Allowance
+            | Self::Manual
+            | Self::CorrectionToFree
+            | Self::OutOfSubstitutionRange => false,
+        }
+    }
 }
 
 /// One `[[leg]]` row.
@@ -373,8 +401,31 @@ pub struct LegRow {
     /// leg's current credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// This row is a quarantine: an automatic park of the leg's missing-model
+    /// family that a later automatic park repeated with no success between the
+    /// two. It names no end because only a real success ends it, and it is
+    /// exempted for the probe traffic that can produce one, so the leg is
+    /// hidden from buyers rather than closed for everyone. A build that does
+    /// not know this key ignores it with a warning and reads the row as an
+    /// untimed park, which keeps the dead leg out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quarantine: bool,
+    /// The automatic park this timed row records came from the missing-model
+    /// family, not from the 5xx one. Both write one shape in the file (no
+    /// reason, one end), so without this key a reader that turns a row back
+    /// into repeat evidence cannot tell a transient 5xx park from a model the
+    /// upstream does not know. A file written before the key existed, or by a
+    /// build that does not write it, reads `false`: the evidence then waits
+    /// for this build to observe the next park itself, which keeps a live leg
+    /// visible instead of closing it on another family's outcome.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing_model_park: bool,
     #[serde(with = "rfc3339")]
     pub observed_at: SystemTime,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl LegRow {
@@ -406,6 +457,34 @@ impl LegRow {
             free_until_source: None,
             upstream_model: None,
             credential: None,
+            quarantine: false,
+            missing_model_park: false,
+            observed_at,
+        }
+    }
+
+    /// A quarantine row: the automatic missing-model park that a later one
+    /// repeated with no success between the two. It names no end, no reason
+    /// and the upstream model it was observed on, and only a real success
+    /// removes it.
+    pub fn quarantined(
+        id: impl Into<String>,
+        upstream_model: impl Into<String>,
+        observed_at: SystemTime,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            state: LegState::Parked,
+            reason: None,
+            park_cause: None,
+            drift_cause: None,
+            parked_until: None,
+            free_until: None,
+            free_until_source: None,
+            upstream_model: Some(upstream_model.into()),
+            credential: None,
+            quarantine: true,
+            missing_model_park: false,
             observed_at,
         }
     }
@@ -423,6 +502,8 @@ impl LegRow {
             free_until_source: None,
             upstream_model: None,
             credential: None,
+            quarantine: false,
+            missing_model_park: false,
             observed_at,
         }
     }
@@ -735,6 +816,85 @@ impl LegStateFile {
         Ok(dropped)
     }
 
+    /// Drop the automatic park row of one leg and one upstream model: the
+    /// evidence a real success ended. A row this build wrote for an automatic
+    /// cause is either a quarantine (the marker) or a reasonless timed row,
+    /// so the pair (leg id, upstream model) names it; a row with a reason and
+    /// no marker is a person's decision and stays, and so does a row naming
+    /// another model (a retired target's outcome). A marker row that also
+    /// carries a park another fact wrote keeps that park: the success answers
+    /// the marker, not a price or a catalog listing. The absence of the row is
+    /// the release every build understands, which is why a success removes it
+    /// instead of writing a new state only this build can read.
+    /// One lock, one read, one write; nothing is written when no row matches.
+    pub fn drop_automatic_row_of(
+        path: &std::path::Path,
+        id: &str,
+        upstream_model: &str,
+    ) -> std::io::Result<usize> {
+        let _lock = park_lock(path)?;
+        let mut file = Self::load(path)?;
+        // Only a row this rule's own family wrote is ended: a quarantine
+        // (the marker) or a timed automatic park (the end). A quarantine
+        // row is the marker whatever sits on it, because a refusal the probe
+        // met is merged onto the marker rather than onto a row of its own;
+        // the marker is this rule's, so a success on its target answers it.
+        // A reasonless row with no end and no marker is an operator's
+        // decision about the leg, and a row that names a reason and carries
+        // no marker is a person's; both stay.
+        let mut rows = std::mem::take(&mut file.leg);
+        let mut ended = 0;
+        rows.retain_mut(|row| {
+            let own_family =
+                row.quarantine || (row.park_reason().is_none() && row.parked_until.is_some());
+            if !(row.id == id
+                && row.state == LegState::Parked
+                && own_family
+                && row.upstream_model.as_deref() == Some(upstream_model))
+            {
+                return true;
+            }
+            // A success ends the marker and the parks this leg's own traffic
+            // wrote. A park another fact wrote recovers only on its own
+            // signal: the marker goes and the park stays, with its reason and
+            // its end, because a success proves the leg serves, not that its
+            // price returned to zero or that its id is listed again.
+            if row.quarantine
+                && row
+                    .park_reason()
+                    .is_some_and(|reason| !reason.ends_on_a_served_request())
+            {
+                ended += 1;
+                row.quarantine = false;
+                row.missing_model_park = false;
+                return true;
+            }
+            ended += 1;
+            // The success ends the park, not the provider's own free-offer
+            // deadline: this row also carries when the scan saw the leg stop
+            // being free, and it is the only record routing has of that.
+            // Clear the park and keep the leg as an active row instead of
+            // deleting the deadline with it.
+            if row.free_until.is_none() && row.free_until_source.is_none() {
+                return false;
+            }
+            row.state = LegState::Active;
+            row.reason = None;
+            row.park_cause = None;
+            row.drift_cause = None;
+            row.parked_until = None;
+            row.quarantine = false;
+            row.missing_model_park = false;
+            row.credential = None;
+            true
+        });
+        file.leg = rows;
+        if ended > 0 {
+            crate::persist::atomic_write(path, file.to_toml().as_bytes())?;
+        }
+        Ok(ended)
+    }
+
     /// Drop the auth history a request at `served_at` proved stale: the
     /// credential served a request, so every row naming it that still ended
     /// by time was a refusal before that success, and its renewal count
@@ -927,6 +1087,45 @@ impl LegStateFile {
             let same_park =
                 existing.state == row.state && existing.park_reason() == row.park_reason();
             let existing_is_parked = existing.state == LegState::Parked;
+            // A quarantine is one target's evidence and it names no end. It
+            // must never lend that open end to another cause's park, which
+            // would turn it into a park only a person can lift. Any row that
+            // is not the same reasonless automatic park on the same target
+            // replaces it outright; the same-target repeat keeps the marker,
+            // because the new timed park is the evidence the quarantine
+            // already holds.
+            if existing.quarantine {
+                if existing.upstream_model == row.upstream_model {
+                    // Same target: the marker stays, because a quarantine
+                    // ends only on a real success and every other row of this
+                    // target is a different park, not that success. A
+                    // reasonless automatic repeat is the marker itself and
+                    // names no end; a reasoned park keeps its own end, so the
+                    // probe the quarantine lets through is gated for that
+                    // refusal's lifetime while buyers stay out either way.
+                    row.quarantine = true;
+                    if row.park_reason().is_none() {
+                        row.parked_until = None;
+                        row.missing_model_park = false;
+                    }
+                    let free_until = existing.free_until;
+                    let free_until_source = existing.free_until_source.clone();
+                    if row.free_until.is_none() {
+                        row.free_until = free_until;
+                        row.free_until_source = free_until_source;
+                    }
+                    file.upsert_leg(row);
+                    return;
+                }
+                let free_until = existing.free_until;
+                let free_until_source = existing.free_until_source.clone();
+                if row.free_until.is_none() {
+                    row.free_until = free_until;
+                    row.free_until_source = free_until_source;
+                }
+                file.upsert_leg(row);
+                return;
+            }
             // The end of the park is a property of the leg, so a park of
             // another reason keeps the longer end and the reason that
             // goes with it.
@@ -980,6 +1179,8 @@ impl LegStateFile {
                 && existing.free_until == row.free_until
                 && existing.free_until_source == row.free_until_source
                 && existing.credential == row.credential
+                && existing.quarantine == row.quarantine
+                && existing.missing_model_park == row.missing_model_park
             {
                 return;
             }
@@ -1289,6 +1490,8 @@ const LEG_ROW_KEYS: &[&str] = &[
     "free_until_source",
     "upstream_model",
     "credential",
+    "quarantine",
+    "missing_model_park",
     "observed_at",
 ];
 /// The keys of a `[[ledger]]` row this version reads.
@@ -1518,6 +1721,138 @@ mod tests {
         for (reason, signal) in table {
             assert_eq!(reason.recovery_signal(), signal, "{reason:?}");
         }
+    }
+
+    #[test]
+    fn a_few_automatic_parks_end_on_a_served_request() {
+        // Only the parks this leg's own traffic wrote end on a success; every
+        // other park waits for the fact that wrote it. A variant that starts
+        // or stops ending that way shows up in this row first.
+        let table = [
+            (ParkReason::ModelMissing, true),
+            (ParkReason::Server5xx, true),
+            (ParkReason::FreeTierRefused, true),
+            (ParkReason::Balance402, true),
+            (ParkReason::Gone, false),
+            (ParkReason::PaidNow, false),
+            (ParkReason::Quota90, false),
+            (ParkReason::HourlyCap, false),
+            (ParkReason::Expired, false),
+            (ParkReason::Auth, false),
+            (ParkReason::SubscriptionOnly, false),
+            (ParkReason::CheckinRequired, false),
+            (ParkReason::CanonicalDrift, false),
+            (ParkReason::Allowance, false),
+            (ParkReason::Manual, false),
+            (ParkReason::CorrectionToFree, false),
+            (ParkReason::OutOfSubstitutionRange, false),
+        ];
+        for (reason, ends) in table {
+            assert_eq!(reason.ends_on_a_served_request(), ends, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_quarantine_survives_a_timed_park_of_the_same_target_and_is_replaced_by_another() {
+        // The same target's next automatic park keeps the quarantine, and
+        // writes no end: the evidence that ended the window is the repeat
+        // the quarantine already records.
+        let mut file = LegStateFile::default();
+        let now = SystemTime::now();
+        LegStateFile::merge_park(&mut file, LegRow::quarantined("leg", "m1", now));
+        let timed = LegRow {
+            parked_until: Some(now + std::time::Duration::from_secs(60)),
+            quarantine: false,
+            ..LegRow::quarantined("leg", "m1", now)
+        };
+        LegStateFile::merge_park(&mut file, timed);
+        let row = file.leg("leg").expect("row");
+        assert!(row.quarantine, "{row:?}");
+        assert_eq!(row.parked_until, None, "the repeat writes no end: {row:?}");
+
+        // Another target's timed automatic park replaces it outright: the
+        // quarantine's open end must not swallow a park it does not explain.
+        let mut file = LegStateFile::default();
+        LegStateFile::merge_park(&mut file, LegRow::quarantined("leg", "m1", now));
+        let mut other = LegRow::quarantined("leg", "m2", now);
+        other.quarantine = false;
+        other.parked_until = Some(now + std::time::Duration::from_secs(60));
+        LegStateFile::merge_park(&mut file, other);
+        let row = file.leg("leg").expect("row");
+        assert!(!row.quarantine, "{row:?}");
+        assert_eq!(row.upstream_model.as_deref(), Some("m2"), "{row:?}");
+        assert!(row.parked_until.is_some(), "{row:?}");
+    }
+
+    #[test]
+    fn a_quarantine_row_parses_without_a_warning_and_round_trips() {
+        // A row this build writes is a reasonless untimed park plus the
+        // marker, and this build knows the key, so reading it reports no
+        // unknown key. A row without the marker still parses as `false`.
+        let text = LegStateFile {
+            leg: vec![LegRow::quarantined("leg", "m1", SystemTime::UNIX_EPOCH)],
+            ..Default::default()
+        }
+        .to_toml();
+        assert!(text.contains("quarantine = true"), "{text}");
+        assert!(text.contains("state = \"parked\""), "{text}");
+        assert!(!text.contains("reason"), "{text}");
+        let (parsed, warnings) = LegStateFile::parse(&text).expect("parses");
+        let row = parsed.leg("leg").expect("row");
+        assert!(row.quarantine, "{row:?}");
+        assert_eq!(row.parked_until, None, "{row:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // No marker, no end, no reason: an operator's untimed park, read
+        // exactly as every build before this one read it.
+        let plain =
+            "[[leg]]\nid = \"leg\"\nstate = \"parked\"\nobserved_at = 2026-12-04T00:00:00Z\n";
+        let (parsed, warnings) = LegStateFile::parse(plain).expect("parses");
+        let row = parsed.leg("leg").expect("row");
+        assert!(!row.quarantine, "{row:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_timed_automatic_row_names_the_family_that_wrote_it() {
+        // Both automatic families commit one reasonless timed row, so the timed
+        // one names the family. This build knows the key, so it reads its own
+        // file with no warning; a row from a file written before the key
+        // existed reads false, and the repeat evidence then waits for this
+        // build to observe the next park rather than borrowing another
+        // family's outcome.
+        let now = SystemTime::UNIX_EPOCH;
+        let mut row = LegRow::parked(
+            "leg",
+            ParkReason::ModelMissing,
+            Some(now + std::time::Duration::from_secs(60)),
+            now,
+        );
+        row.reason = None;
+        row.missing_model_park = true;
+        let text = LegStateFile {
+            leg: vec![row.clone()],
+            ..Default::default()
+        }
+        .to_toml();
+        assert!(text.contains("missing_model_park = true"), "{text}");
+        assert!(!text.contains("reason"), "{text}");
+        assert!(!text.contains("quarantine"), "{text}");
+        let (parsed, warnings) = LegStateFile::parse(&text).expect("parses");
+        assert_eq!(parsed.leg("leg"), Some(&row), "{text}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // The same shape without the key: a 5xx park, or a file from before the
+        // key. It is still a timed park, and it is not this family's evidence.
+        let plain = "[[leg]]\nid = \"leg\"\nstate = \"parked\"\n\
+parked_until = 2026-12-04T00:01:00Z\nupstream_model = \"m1\"\n\
+observed_at = 2026-12-04T00:00:00Z\n";
+        let (parsed, warnings) = LegStateFile::parse(plain).expect("parses");
+        let old = parsed.leg("leg").expect("row");
+        assert!(!old.missing_model_park, "{old:?}");
+        assert!(old.parked_until.is_some(), "{old:?}");
+        assert_eq!(old.park_reason(), None, "{old:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

@@ -1162,6 +1162,7 @@ priority = 2
             image_count: 0,
             free_only: true,
             owned_subscription: false,
+            probe: false,
         }
     }
 
@@ -1791,6 +1792,7 @@ priority = 2
             image_count: 0,
             free_only: true,
             owned_subscription: false,
+            probe: false,
         };
         // The park is the only thing keeping the leg: it is reached for the
         // request's exhaustion, so the answer is exhaustion with the park's

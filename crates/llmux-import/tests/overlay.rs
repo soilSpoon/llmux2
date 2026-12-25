@@ -319,6 +319,133 @@ fn a_relisted_id_revives_a_gone_leg() {
     );
 }
 
+/// A relisted id answers the catalog's `gone` park, not the quarantine the
+/// missing-model rounds left: the marker names no end, and only a request
+/// that served releases it. The scan clears the reason the marker absorbed
+/// and leaves the leg parked behind the marker, so a leg every buyer was
+/// hidden from is not handed back before a probe proves it serves.
+#[test]
+fn a_relisted_id_does_not_lift_a_quarantine() {
+    let configured = vec![kilo_leg("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free")];
+    let scan = vec![free("kimi/kimi-k3.1-pro:free")];
+    let mut prior =
+        LegRow::quarantined("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free", observed());
+    prior.reason = Some(ParkReason::Gone);
+    let mut previous = LegStateFile::default();
+    previous.leg.push(prior);
+    let (file, diff) = reconcile_with_diff(&configured, &scan, &previous, observed());
+    let row = file.leg("numes-kimi-k31-pro").expect("the marker stays");
+    assert_eq!(row.state, LegState::Parked, "{row:?}");
+    assert!(row.quarantine, "only a success ends the marker: {row:?}");
+    assert_eq!(
+        row.reason, None,
+        "the relist answers the gone park: {row:?}"
+    );
+    assert_eq!(
+        diff,
+        vec![],
+        "the leg is still hidden, so no recovery is reported"
+    );
+}
+
+/// The scan's later free end revives the expiry park it wrote, but not a
+/// quarantine the marker sits on: the marker names no end, and only a
+/// request that served releases it. The scan clears the reason and leaves
+/// the leg parked behind the marker, so neither an operator's reviewed end
+/// nor a provider's extension hands a 404 leg back to buyers.
+#[test]
+fn a_later_free_end_does_not_lift_a_quarantine() {
+    let now = observed();
+    for (config_end, scan_end) in [(Some(at(3600)), None), (None, Some(at(3600)))] {
+        let mut leg = kilo_leg("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free");
+        leg.free_until = config_end;
+        let scan_row = match scan_end {
+            Some(end) => free_until(free("kimi/kimi-k3.1-pro:free"), end, "expiration_date"),
+            None => free("kimi/kimi-k3.1-pro:free"),
+        };
+        let mut prior = LegRow::quarantined("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free", now);
+        prior.reason = Some(ParkReason::Expired);
+        let mut previous = LegStateFile::default();
+        previous.leg.push(prior);
+        let (file, diff) = reconcile_with_diff(&[leg], &[scan_row], &previous, now);
+        let row = file.leg("numes-kimi-k31-pro").expect("the marker stays");
+        assert_eq!(row.state, LegState::Parked, "{row:?}");
+        assert!(row.quarantine, "only a success ends the marker: {row:?}");
+        assert_eq!(
+            row.reason, None,
+            "the later end answers the expiry: {row:?}"
+        );
+        assert!(
+            !diff
+                .iter()
+                .any(|d| matches!(d, OverlayDiff::Recovered { .. })),
+            "the leg is still hidden, so no recovery is reported: {diff:?}"
+        );
+    }
+}
+
+/// A 402 park merged onto the marker recovers by the account's re-check, but
+/// the marker itself still ends only on a served request: the scan's free
+/// row clears the reason and keeps the leg parked behind the marker.
+#[test]
+fn a_balance_402_on_a_quarantine_keeps_the_marker() {
+    let configured = vec![kilo_leg("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free")];
+    let now = observed();
+    let mut prior = LegRow::quarantined("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free", now);
+    prior.reason = Some(ParkReason::Balance402);
+    let mut previous = LegStateFile::default();
+    previous.leg.push(prior);
+    let (file, diff) = reconcile_with_diff(
+        &configured,
+        &[free("kimi/kimi-k3.1-pro:free")],
+        &previous,
+        now,
+    );
+    let row = file.leg("numes-kimi-k31-pro").expect("the marker stays");
+    assert_eq!(row.state, LegState::Parked, "{row:?}");
+    assert!(row.quarantine, "only a success ends the marker: {row:?}");
+    assert_eq!(row.reason, None, "the re-check answers the 402: {row:?}");
+    assert!(
+        !diff
+            .iter()
+            .any(|d| matches!(d, OverlayDiff::Recovered { .. })),
+        "the leg is still hidden, so no recovery is reported: {diff:?}"
+    );
+}
+
+/// A price park does not lift on a later free end: the catalog states a
+/// billed price, and only that price returning to zero wakes the leg. The
+/// end stays on the row as evidence for the scan that can act on it.
+#[test]
+fn a_price_park_holds_through_a_later_free_end() {
+    let now = observed();
+    let mut prior = LegRow::parked("kilo-gpt-5", ParkReason::PaidNow, None, now);
+    prior.free_until = Some(at(3600));
+    prior.free_until_source = Some("expiration_date".into());
+    let mut previous = LegStateFile::default();
+    previous.leg.push(prior);
+    let configured = vec![kilo_leg("kilo-gpt-5", "openai/gpt-5")];
+    let (file, diff) = reconcile_with_diff(&configured, &[billed("openai/gpt-5")], &previous, now);
+    let row = file.leg("kilo-gpt-5").expect("the price park stays");
+    assert_eq!(row.state, LegState::Parked, "{row:?}");
+    assert_eq!(row.reason, Some(ParkReason::PaidNow), "{row:?}");
+    assert_eq!(
+        row.free_until,
+        Some(at(3600)),
+        "the end stays as evidence: {row:?}"
+    );
+    assert_eq!(
+        row.parked_until, None,
+        "only the zero price lifts this park: {row:?}"
+    );
+    assert!(
+        !diff
+            .iter()
+            .any(|d| matches!(d, OverlayDiff::Recovered { .. })),
+        "the price did not return to zero, so no recovery is reported: {diff:?}"
+    );
+}
+
 /// A free id that now costs money parks as `paid_now` until the price is
 /// zero again.
 #[test]
@@ -1370,6 +1497,8 @@ fn a_billed_leg_with_a_prior_row_priced_at_zero_is_a_correction_candidate() {
         free_until_source: None,
         upstream_model: Some("openai/gpt-oss-120b".into()),
         credential: None,
+        quarantine: false,
+        missing_model_park: false,
         observed_at: observed(),
     });
     let (file, diff) = reconcile_with_diff(

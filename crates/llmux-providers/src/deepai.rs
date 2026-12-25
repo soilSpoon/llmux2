@@ -425,6 +425,7 @@ mod tests {
             image_count: 0,
             free_only: false,
             owned_subscription: false,
+            probe: false,
         }
     }
 

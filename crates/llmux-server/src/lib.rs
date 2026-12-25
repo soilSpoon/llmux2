@@ -999,6 +999,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     // stale-catalog state count because ci otherwise keeps buying models
     // whose every free leg can only return all_candidates_exhausted.
     let owned_subscription = owned_subscription_allowed(header_free_only, key_policy);
+    // The periodic sweep is the only view that may reach a quarantined leg
+    // (see `deployment_available_for`), so its listing must keep counting
+    // that leg as usable: hiding the model from the sweep would leave the
+    // leg quarantined with nothing left to produce the success that ends it.
+    let probe = key_policy.is_some_and(|p| p.traffic_class == Some(TrafficClass::SyntheticProbe));
     let has_usable_free_leg = |id: &str| match active.config.model_names.get(id) {
         Some(&index) => active.config.deployment_candidates(index).any(|idx| {
             let dep = &active.config.deployments[idx.0 as usize];
@@ -1010,10 +1015,11 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
                     owned_subscription,
                 )
                 && active.executor.free_account_qualifies(idx)
-                && active.executor.deployment_available(
+                && active.executor.deployment_available_for(
                     idx,
                     InboundFormat::OpenAiChat,
                     u64::from(MINIMAL_OPENAI_CHAT_COST),
+                    probe,
                 )
         }),
         None => false,
@@ -1307,6 +1313,10 @@ async fn route_request(
     let free_only = header_free_only || key_free_only;
     let billed_allowed = billed_allowed(&active.config, key_policy, &model, header_free_only);
     let owned_subscription = owned_subscription_allowed(header_free_only, key_policy);
+    // The accounting identity the log already records decides the routing
+    // view too: a probe key may reach a quarantined leg, and no header or
+    // body field can claim that class.
+    let probe = key_policy.is_some_and(|p| p.traffic_class == Some(TrafficClass::SyntheticProbe));
     // Select the rule before routing, but do not create its metrics row yet:
     // a rejected or unknown model must not leave a permanent row. Structured
     // JSON output is data, not prose, so it bypasses the filter entirely.
@@ -1391,6 +1401,7 @@ async fn route_request(
             context_overflow,
             free_only,
             owned_subscription,
+            probe,
             image_count,
             body,
             anthropic_headers: anthropic_headers.clone(),

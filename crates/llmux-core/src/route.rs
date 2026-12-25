@@ -11,9 +11,9 @@ use bytes::Bytes;
 
 use super::{
     cache_seed_for_request, cool_credential, cool_deployment, deny_reason, draining_before_expiry,
-    effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
-    rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
-    FREE_5XX_PARK_AFTER, FREE_MODEL_MISSING_PARK_AFTER,
+    effective_priority, epoch_nanos, fits_context, fits_output, hold_permit, index,
+    materialize_attempt_request, rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace,
+    RoutedResponse, FREE_5XX_PARK_AFTER, FREE_MODEL_MISSING_PARK_AFTER,
 };
 use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -265,7 +265,9 @@ impl Executor {
             // its context limit: a parked leg, a billed leg under free-only,
             // or a restricted route or its blocked billed fallback.
             if binding.closed()
-                || binding.budget_parked_until(SystemTime::now()).is_some()
+                || binding
+                    .parked_until(SystemTime::now(), plan.req.probe)
+                    .is_some()
                 || (middle_out && binding.quota_402_parked(now))
                 || !plan.billing_eligible(dep)
                 || binding.limits.not_provisioned()
@@ -303,6 +305,7 @@ impl Executor {
                     plan.fits(dep),
                     plan.output_fits(dep),
                     self.leg_expiry(dep),
+                    plan.req.probe,
                 )
                 .or_else(|| {
                     binding
@@ -343,9 +346,20 @@ impl Executor {
                 let dep = &self.cfg.deployments[index(idx)];
                 dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
             });
+        // A probe is for the leg buyers cannot reach, and the day's order can
+        // put a healthy sibling ahead of it: the probe then succeeds on the
+        // sibling and no run produces the success the quarantine needs. So a
+        // probe orders itself by the quarantine, even when nothing else
+        // reorders.
+        let probe_quarantined = plan.req.probe
+            && self
+                .cfg
+                .deployment_candidates(model_idx)
+                .any(|idx| quarantine_in_force(&self.bindings[index(idx)], now));
         let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
             || plan.billed_allowed
             || has_configured_upgrades
+            || probe_quarantined
             || (plan.req.free_only && order.has_unknown_free)
         {
             let mut legs: Vec<DeploymentIdx> = model
@@ -382,6 +396,12 @@ impl Executor {
                 } else {
                     None
                 };
+                // Only a probe reorders a quarantined leg to the front; a
+                // buyer request never reaches it anyway. The rank tuple's
+                // fields are "false is better", so the leg that should lead
+                // carries `!quarantined`: a self-true flag would sort last.
+                let quarantined =
+                    plan.req.probe && quarantine_in_force(&self.bindings[index(idx)], now);
                 // A free leg without a stated allowance remains visible, but
                 // ranks behind supply whose free allowance is known.
                 let unknown_free = plan.req.free_only
@@ -406,6 +426,7 @@ impl Executor {
                 if has_configured_upgrades {
                     if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                         (
+                            !quarantined,
                             !exact.contains(&idx),
                             false,
                             !draining,
@@ -417,6 +438,7 @@ impl Executor {
                         )
                     } else {
                         (
+                            !quarantined,
                             dep.billing != Billing::Free,
                             !exact.contains(&idx),
                             !draining,
@@ -430,6 +452,7 @@ impl Executor {
                 } else {
                     let billed = plan.billed_allowed && dep.billing == Billing::Billed;
                     (
+                        !quarantined,
                         false,
                         false,
                         !draining,
@@ -463,6 +486,13 @@ impl Executor {
 /// A candidate the route rejects before the machine sees it, with the
 /// request-log key to record.
 struct Prefiltered(&'static str);
+
+/// Whether this leg's quarantine is in force: a repeated automatic
+/// missing-model park, which only a real success ends. It reads the
+/// quarantine's own slot, so no other park's deadline stands in for it.
+fn quarantine_in_force(binding: &Binding, now: SystemTime) -> bool {
+    binding.quarantine_parked_until.load(Ordering::Relaxed) > epoch_nanos(now)
+}
 
 /// The request-log key for a leg a free-only request may not use for
 /// billing: a leg the provider's meter prices although it is marked free
@@ -709,7 +739,7 @@ impl Executor {
                 }
                 Effect::Admit => self.admit_step(plan, state, &mut attempt).await?,
                 Effect::Build => self.build_step(plan, &mut attempt).await?,
-                Effect::Gate => Self::gate_step(state, &mut attempt, plan.needed),
+                Effect::Gate => Self::gate_step(state, &mut attempt, plan.needed, plan.req.probe),
                 Effect::Send => self.send_step(plan, state, &mut attempt, trace).await,
                 Effect::Refresh => self.refresh_step(plan, state, &mut attempt).await?,
                 Effect::Respond => {
@@ -723,6 +753,10 @@ impl Executor {
                         .binding
                         .consecutive_model_missing
                         .store(0, Ordering::Relaxed);
+                    // A real success is the only thing that ends a quarantine,
+                    // and the only thing that ends the automatic park history
+                    // a restart would read as "no success since".
+                    self.release_quarantine(attempt.dep, attempt.binding);
                     // A success also proves the credential's key works: the
                     // auth history an earlier park left is stale, and a
                     // refusal after this instant must start a first window
@@ -800,6 +834,7 @@ impl Executor {
             plan.fits(dep),
             plan.output_fits(dep),
             self.leg_expiry(dep),
+            plan.req.probe,
         ) {
             return (Event::Ineligible, Skip::new(reason));
         }
@@ -937,10 +972,15 @@ impl Executor {
     /// `Effect::Gate`: a park or cooldown that landed while the body was
     /// read or the request built recalls the permit; a converting
     /// deployment takes its first permit here.
-    fn gate_step(state: &mut RouteState, attempt: &mut Attempt<'_>, needed: u64) -> Event {
+    fn gate_step(
+        state: &mut RouteState,
+        attempt: &mut Attempt<'_>,
+        needed: u64,
+        probe: bool,
+    ) -> Event {
         if attempt
             .binding
-            .budget_parked_until(SystemTime::now())
+            .parked_until(SystemTime::now(), probe)
             .is_some()
         {
             // A budget park that landed while the body was read or the
@@ -1341,7 +1381,7 @@ impl Executor {
     /// file, through the writer and the merge rule the spent-balance row
     /// uses, so a shorter automatic park never replaces a longer one already
     /// in the file.
-    fn count_model_missing(
+    pub(crate) fn count_model_missing(
         &self,
         dep: &Deployment,
         binding: &Binding,
@@ -1371,7 +1411,23 @@ impl Executor {
         binding
             .consecutive_model_missing
             .store(0, Ordering::Relaxed);
-        let until = SystemTime::now() + self.free_model_missing_park;
+        let now = SystemTime::now();
+        // A leg whose calls spend the balance keeps the fixed window and is
+        // never quarantined. Its model reaches buyers who pay that balance,
+        // and they need the window PR #397 gives them; an open end is too
+        // much to decide from a class the configuration already flags as a
+        // billing mismatch, and the row would never say so.
+        if self.automatic_park_repeats(dep, now) && !dep.balance_consuming {
+            // The last automatic park of this same model has already run out
+            // its window, and no success has removed it since: another timed
+            // window would just repeat the cycle that brought the leg here.
+            // The leg is quarantined instead, so buyers stop seeing it and
+            // probes keep reaching it. One real success releases it.
+            self.record_quarantine_park(dep.id.as_ref(), dep.upstream_model.as_ref());
+            self.quarantine_deployment(&dep.id);
+            return;
+        }
+        let until = now + self.free_model_missing_park;
         // Register the state-file write before publishing the in-memory park,
         // as the 5xx path does: a reload must see the write as pending rather
         // than clear the newly published deadline as an older recovery.
@@ -1689,6 +1745,15 @@ impl Executor {
         state: &RouteState,
         now: Instant,
     ) -> Option<Instant> {
+        // A quarantine names no time-based recovery: only a success the
+        // health sweep produces reopens the leg, and no client can schedule
+        // that. Its untimed park is a far-future instant internally, and
+        // handing that to a client as its `Retry-After` would tell it to stop
+        // calling the model. A probe is the traffic that may reach the leg,
+        // and it carries its own gates.
+        if !plan.req.probe && quarantine_in_force(binding, SystemTime::now()) {
+            return None;
+        }
         // A credit denial carries its own honest wait: the pool's reset
         // instant. A pool with no reset in its input never admits again on
         // its own, so it contributes no instant; `now` here would tell the
@@ -1709,7 +1774,7 @@ impl Executor {
                     .map(|wait| now + wait)
             });
         }
-        let ready = binding.available_at(now, plan.needed);
+        let ready = binding.available_at(now, plan.needed, plan.req.probe);
         Some(if blocked_by_terminal_quota(dep) {
             ready.max(state.terminal_quota_until.unwrap_or(now))
         } else {

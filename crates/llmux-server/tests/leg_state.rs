@@ -1365,3 +1365,93 @@ billing = "free"
         seen.lock().unwrap()
     );
 }
+
+/// A quarantined leg is out of the buyer catalog but still in the sweep's
+/// view: the sweep is the traffic that produces the success releasing it,
+/// so hiding the model from that key would leave the leg quarantined with
+/// nothing left to end it.
+#[tokio::test]
+async fn the_customer_list_drops_a_quarantined_leg_and_the_probe_list_keeps_it() {
+    env();
+    let a = upstream("from-a").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux.toml");
+    let state_path = dir.path().join("llmux-leg-state.toml");
+    let customer = dir.path().join("customer-key");
+    let probe = dir.path().join("probe-key");
+    std::fs::write(&customer, "customer-key").unwrap();
+    std::fs::write(&probe, "probe-key").unwrap();
+    let config = format!(
+        r#"
+[server]
+client_keys = ["file:{customer}", "file:{probe}"]
+dashboard_key = "env:LLMUX_LEG_STATE_ADMIN"
+leg_state_path = "{state}"
+leg_state_poll_interval_secs = 1
+
+[[server.key_policies]]
+key = "file:{customer}"
+free_only = true
+
+[[server.key_policies]]
+key = "file:{probe}"
+free_only = true
+traffic_class = "synthetic_probe"
+
+[[models]]
+name = "quarantined-model"
+[[models.deployments]]
+id = "leg-quarantine"
+auth = "none"
+provider = "openai_compat"
+base_url = "{a}/v1"
+upstream_model = "quarantined-upstream"
+billing = "free"
+priority = 0
+"#,
+        customer = customer.display(),
+        probe = probe.display(),
+        state = state_path.display(),
+        a = a.url(),
+    );
+    std::fs::write(&path, config).unwrap();
+    let router =
+        llmux_server::app_with_path(RuntimeConfig::load(&path).unwrap(), Some(path.clone()))
+            .await
+            .unwrap();
+    let gateway = TestServer::start(router).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+
+    // No quarantine yet: both keys see the model.
+    for key in ["customer-key", "probe-key"] {
+        assert_eq!(
+            listed_model_ids(&client, &gateway, key).await,
+            vec!["quarantined-model".to_owned()],
+            "{key}"
+        );
+    }
+
+    let quarantined = format!(
+        r#"[[leg]]
+id = "leg-quarantine"
+state = "parked"
+upstream_model = "quarantined-upstream"
+quarantine = true
+{OBSERVED}
+"#
+    );
+    std::fs::write(&state_path, quarantined).unwrap();
+    let (status, body) = reload(&client, &gateway).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        listed_model_ids(&client, &gateway, "customer-key")
+            .await
+            .is_empty(),
+        "a buyer key is not offered the quarantined leg again"
+    );
+    assert_eq!(
+        listed_model_ids(&client, &gateway, "probe-key").await,
+        vec!["quarantined-model".to_owned()],
+        "the sweep keeps the model it can prove alive"
+    );
+}

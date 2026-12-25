@@ -670,6 +670,7 @@ fn request() -> GatewayRequest {
         image_count: 2,
         free_only: false,
         owned_subscription: false,
+        probe: false,
     }
 }
 
@@ -4233,14 +4234,14 @@ async fn binding_send_and_repair_share_the_observed_budget() {
         Duration::from_secs(86_400),
     );
     let first = binding.admit(0).expect("first send");
-    assert!(binding.admit_repair(0), "repair resend");
+    assert!(binding.admit_repair(0, false), "repair resend");
     drop(first);
     assert_eq!(
         binding.admit(0).err(),
         Some(limits::AdmissionDenial::ObservedQuota)
     );
     let now = Instant::now();
-    assert!(binding.available_at(now, 0) > now + Duration::from_secs(50));
+    assert!(binding.available_at(now, 0, false) > now + Duration::from_secs(50));
 }
 
 /// An explicit quota-exhaustion reset is recorded as an error-sourced empty
@@ -8074,6 +8075,8 @@ fn leg_state_cfg() -> llmux_types::LegStateFile {
                 free_until_source: None,
                 upstream_model: None,
                 credential: None,
+                quarantine: false,
+                missing_model_park: false,
                 observed_at: observed,
             },
         ],
@@ -8362,6 +8365,8 @@ async fn removing_a_file_park_keeps_a_live_park_from_another_cause() {
         free_until_source: None,
         upstream_model: None,
         credential: None,
+        quarantine: false,
+        missing_model_park: false,
         observed_at: now,
     };
     assert_eq!(executor.sync_leg_state(&file), 1);
@@ -8855,6 +8860,8 @@ async fn leg_state_reports_a_leg_closed_by_config_expiry_as_parked() {
             free_until_source: None,
             upstream_model: None,
             credential: None,
+            quarantine: false,
+            missing_model_park: false,
             observed_at: observed,
         }],
         auth: Vec::new(),
@@ -11364,6 +11371,986 @@ async fn a_model_not_here_park_expires_and_the_leg_is_a_candidate_again() {
             .as_ref(),
         "dep0"
     );
+}
+
+/// A free leg that earns a second automatic missing-model park without
+/// having answered one request in between is not given another window: the
+/// leg state file says its last automatic park was never followed by a
+/// success, so the second park is a quarantine that ends only on a real
+/// success. The buyer listing and buyer routing lose the leg until that
+/// success arrives.
+#[tokio::test]
+async fn a_repeated_model_not_here_park_with_no_success_between_is_quarantined() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    // The first park is the timed park this unit already had, and it ends by itself.
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let first = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        first
+            .leg("dep0")
+            .is_some_and(|row| row.parked_until.is_some()),
+        "the first park is timed: {first:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // No request served the leg in between: the second park of the same model
+    // is a repeat with no success between the two.
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a quarantine row for the leg");
+    assert_eq!(row.state, LegState::Parked);
+    assert!(
+        row.parked_until.is_none(),
+        "a repeated park names no end to wait for: {row:?}"
+    );
+    assert_eq!(row.reason, None, "the file still names no reason: {row:?}");
+    assert_eq!(row.upstream_model.as_deref(), Some("upstream"));
+    // Past the first park's window again the leg stays out: only a real
+    // success ends a quarantine.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // A buyer request does not reach the quarantined leg.
+    let before = adapter.calls.lock().unwrap().len();
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        before + 1,
+        "the quarantined leg sent nothing"
+    );
+}
+
+/// A real success between the two parks empties the repeat evidence, so the
+/// next missing-model park is the timed park this unit already had: the rule
+/// is "no success since the last automatic park", not "parked twice ever".
+#[tokio::test]
+async fn a_success_between_two_model_not_here_parks_leaves_the_second_park_timed() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    // The window is over and the leg takes a request: a real success.
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+    super::park_writes_idle(&path).await;
+    // The same 404 streak again, now with a success behind it.
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the second park writes a row");
+    assert!(!row.quarantine, "a success since the last park: {row:?}");
+    assert!(
+        row.parked_until.is_some(),
+        "the second park is timed again: {row:?}"
+    );
+}
+
+/// A quarantine is a park buyers cannot see past, but the probe that can
+/// prove the leg alive still reaches it. One real success on the probe's
+/// request ends the quarantine, and the file row the restart would read
+/// goes with it.
+#[tokio::test]
+async fn a_probe_reaches_a_quarantined_leg_and_its_success_releases_it() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // A buyer request routes around the quarantined leg and sends it nothing.
+    let before = adapter.calls.lock().unwrap().len();
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        before + 1,
+        "the quarantined leg sent nothing"
+    );
+    // The probe view is the one exemption: it reaches the leg and succeeds.
+    let probe = GatewayRequest {
+        probe: true,
+        ..request()
+    };
+    assert_eq!(
+        executor.execute(probe).await.unwrap().deployment.as_ref(),
+        "dep0",
+        "the probe is what produces the success that releases the quarantine"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    super::park_writes_idle(&path).await;
+    assert!(
+        llmux_types::LegStateFile::load(&path)
+            .unwrap()
+            .leg("dep0")
+            .is_none(),
+        "the release drops the automatic row a restart would rebuild the quarantine from"
+    );
+}
+
+/// A recovery ends the park, not the provider's free-offer deadline. The
+/// discovery overlay's row is the only record of when this leg stops being
+/// free, and a row that also parks the leg must not take that deadline with
+/// it: after the release, the next poll publishes the leg without it and the
+/// route it should have closed at that instant stays open.
+#[tokio::test]
+async fn a_recovered_quarantine_keeps_the_providers_free_offer_deadline() {
+    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    let deadline = SystemTime::now() + Duration::from_secs(3600);
+    let mut row = llmux_types::LegRow::quarantined("dep0", "upstream", SystemTime::now());
+    row.free_until = Some(deadline);
+    std::fs::write(
+        &path,
+        llmux_types::LegStateFile {
+            leg: vec![row],
+            ..Default::default()
+        }
+        .to_toml(),
+    )
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // One real success on the probe is the release.
+    assert_eq!(
+        executor
+            .execute(GatewayRequest {
+                probe: true,
+                ..request()
+            })
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    super::park_writes_idle(&path).await;
+    // The row the next poll reads is still the same leg and still carries the
+    // deadline the provider recorded.
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file
+        .leg("dep0")
+        .cloned()
+        .expect("the deadline keeps a row of its own");
+    assert_eq!(row.state, LegState::Active, "{row:?}");
+    assert_eq!(row.free_until, Some(deadline), "{row:?}");
+    assert!(row.park_reason().is_none(), "{row:?}");
+    // What the release must not do is take the deadline away: the next poll
+    // applies this file with the row and its deadline intact, and routing
+    // reads the same instant from it. Where that instant closes the route is
+    // the expiry rule's own test, not this finding's.
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_expiry(&executor.cfg.deployments[0]),
+        Some(deadline),
+        "routing reads the deadline the provider recorded"
+    );
+}
+
+/// A quarantine names no end a client could wait for: the only recovery is a
+/// success the health sweep has to produce, and no buyer can schedule that.
+/// Its untimed park is a ten-year instant internally, and handing that to a
+/// client as `Retry-After` is an instruction to stop calling the model.
+#[tokio::test]
+async fn a_quarantine_alone_gives_the_buyer_no_retry_after_hint() {
+    let (executor, _, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let file = llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow::quarantined(
+            "dep0",
+            "upstream",
+            SystemTime::now(),
+        )],
+        ..Default::default()
+    };
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    let Err(GatewayError::AllCandidatesExhausted { retry_after, .. }) =
+        executor.execute(request()).await
+    else {
+        panic!("the only leg is quarantined")
+    };
+    assert_eq!(
+        retry_after, None,
+        "no time-based recovery exists for quarantine: {retry_after:?}"
+    );
+}
+
+/// The sweep's request is the only traffic a quarantined leg can answer, and
+/// the day's own order can put a healthy sibling of the same model ahead of
+/// it: a leg whose offer lapses today drains first. The probe's success then
+/// lands on the sibling, the quarantined leg answers nothing, and no run
+/// produces the success that would end its quarantine. A probe is for the leg
+/// buyers cannot reach, so it is tried before the ones already serving.
+#[tokio::test]
+async fn a_probe_tries_the_quarantined_leg_before_a_healthy_sibling() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        // The sibling's free offer lapses within the day, which is the case
+        // the day's order drains first.
+        cfg.deployments[1].free_until = Some(SystemTime::now() + Duration::from_secs(3600));
+    }
+    // Buyers keep reaching the sibling, as they must.
+    let before = adapter.calls.lock().unwrap().len();
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(adapter.calls.lock().unwrap().len(), before + 1);
+    // The sweep is for the leg buyers cannot reach.
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the probe exists to prove the quarantined leg alive"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+}
+
+/// A quarantine ends on a success and on nothing else. The re-check park a
+/// free-tier 402 writes is a park of its own, and it must not stand in for
+/// the missing success: the marker stays, buyers stay out, and the probe is
+/// the only traffic the refusal's own window gates.
+#[tokio::test]
+async fn a_free_tier_402_on_a_probe_does_not_lift_the_quarantine() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    executor.ledger_recheck = Duration::from_millis(100);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+            body: Bytes::from_static(
+                br#"{"error":{"code":400,"message":"..._free_tier_input_token_count, limit: 0"}}"#,
+            ),
+        });
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep1",
+        "the probe's own refusal moves to the sibling"
+    );
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the refusal writes a row");
+    assert!(
+        row.quarantine,
+        "a refusal is not the success that ends a quarantine: {row:?}"
+    );
+    assert!(
+        row.parked_until.is_some(),
+        "the refusal keeps its own end: {row:?}"
+    );
+    // The re-check window lapses and the next poll applies the file.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    executor.sync_leg_state(&llmux_types::LegStateFile::load(&path).unwrap());
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "no request has succeeded on this leg"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+/// A quarantine row that also carries the refused probe's own end is still
+/// this rule's row: the refusal merged onto the marker, it is not a person's
+/// decision. A success on its target therefore takes the row with it. A row
+/// no success can drop would rebuild the quarantine at the next poll and hide
+/// a healthy leg from every buyer for good.
+#[tokio::test]
+async fn a_probe_success_releases_a_quarantine_that_carries_a_refusal_deadline() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    executor.ledger_recheck = Duration::from_millis(100);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The probe meets a free-tier refusal: the marker stays, and the refusal
+    // merged onto it states when the probe may try again.
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+            body: Bytes::from_static(
+                br#"{"error":{"code":400,"message":"..._free_tier_input_token_count, limit: 0"}}"#,
+            ),
+        });
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    super::park_writes_idle(&path).await;
+    {
+        let row = llmux_types::LegStateFile::load(&path)
+            .unwrap()
+            .leg("dep0")
+            .cloned()
+            .expect("the refusal writes a row");
+        assert!(row.quarantine, "{row:?}");
+        assert!(
+            row.park_reason().is_some(),
+            "the refusal names its own family on the marker row: {row:?}"
+        );
+    }
+    // The refused window lapses, and the probe answers: that success is the
+    // release, marker and refused row alike.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    executor.sync_leg_state(&llmux_types::LegStateFile::load(&path).unwrap());
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the probe produces the success that ends the quarantine"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        file.leg
+            .iter()
+            .all(|row| row.id != "dep0" || row.state != LegState::Parked),
+        "a success on the target drops the row it answers: {file:?}"
+    );
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "the next poll does not rebuild the quarantine"
+    );
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+/// The release ends the marker, not a park another fact wrote on it. A scan
+/// records the price restriction on the row the marker is on, and its
+/// recovery is the price returning to zero, not a request that served: a
+/// probe success that lands before the gateway polls that record must not
+/// take it away, or free-only routing admits a model the catalog reports as
+/// priced.
+#[tokio::test]
+async fn a_probe_success_keeps_the_price_park_the_scan_wrote_on_the_marker() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    let marker = llmux_types::LegRow::quarantined("dep0", "upstream", SystemTime::now());
+    std::fs::write(
+        &path,
+        llmux_types::LegStateFile {
+            leg: vec![marker.clone()],
+            ..Default::default()
+        }
+        .to_toml(),
+    )
+    .unwrap();
+    let loaded = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&loaded);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The scan's write: the same target, the marker kept, the price park with
+    // its own signal (no end) merged onto the row. The gateway has not polled
+    // it yet, so its running state is still the marker alone.
+    let mut priced = marker;
+    priced.reason = Some(ParkReason::PaidNow);
+    priced.parked_until = None;
+    std::fs::write(
+        &path,
+        llmux_types::LegStateFile {
+            leg: vec![priced],
+            ..Default::default()
+        }
+        .to_toml(),
+    )
+    .unwrap();
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the probe reaches the marked leg"
+    );
+    super::park_writes_idle(&path).await;
+    // The success answers the marker; the price park waits for its own
+    // signal and stays on the row.
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file
+        .leg("dep0")
+        .cloned()
+        .expect("the price park survives the success");
+    assert_eq!(row.state, LegState::Parked, "{row:?}");
+    assert_eq!(row.park_reason(), Some(ParkReason::PaidNow), "{row:?}");
+    assert!(
+        !row.quarantine,
+        "the marker the success answers is gone: {row:?}"
+    );
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the price park still parks the leg"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+/// A restart reads the same two facts a poll applies: the marker parks buyers
+/// until a success, and the refused probe's own end gates the probe alone.
+/// Putting that end into the marker's slot would open the buyers' block
+/// without a success, and would let the probe through before the refusal's
+/// window it was given.
+#[tokio::test]
+async fn a_restart_keeps_a_refused_probes_window_on_a_quarantined_leg() {
+    let (executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let window = SystemTime::now() + Duration::from_secs(600);
+    let mut row = llmux_types::LegRow::quarantined("dep0", "upstream", SystemTime::now());
+    row.reason = Some(ParkReason::FreeTierRefused);
+    row.parked_until = Some(window);
+    let file = llmux_types::LegStateFile {
+        leg: vec![row],
+        ..Default::default()
+    };
+    let rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(file));
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let before = adapter.calls.lock().unwrap().len();
+    let routed = rebuilt
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep1",
+        "the refused probe's window still gates the probe after a restart"
+    );
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        before + 1,
+        "the quarantined leg sent nothing"
+    );
+}
+
+/// The repeat evidence is one upstream model's. A leg the file quarantines
+/// under a model it no longer sends is a corrected leg, and the correction
+/// is the recovery; the same row under the model it does send still parks.
+#[tokio::test]
+async fn a_quarantine_row_does_not_apply_to_a_corrected_upstream_model() {
+    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    let write = |model: &str| {
+        std::fs::write(
+            &path,
+            llmux_types::LegStateFile {
+                leg: vec![llmux_types::LegRow::quarantined(
+                    "dep0",
+                    model,
+                    SystemTime::now(),
+                )],
+                ..Default::default()
+            }
+            .to_toml(),
+        )
+        .unwrap();
+    };
+    write("retired-model");
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // The same row under the leg's own model parks it.
+    write("upstream");
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
+/// A run of 5xx is another cause, and the repeat evidence is written only
+/// for the missing-model family: a 5xx park whose window is long over does
+/// not make the next missing-model park a quarantine.
+#[tokio::test]
+async fn a_5xx_park_does_not_make_the_next_model_not_here_park_a_quarantine() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    let until = SystemTime::now() + Duration::from_millis(20);
+    assert!(executor.park_deployment("dep0", ParkReason::Server5xx, Some(until)));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let repeats = executor.automatic_park_repeats(&executor.cfg.deployments[0], SystemTime::now());
+    assert!(
+        !repeats,
+        "a 5xx park is not the missing-model family's evidence"
+    );
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the first missing-model park writes a row");
+    assert!(!row.quarantine, "{row:?}");
+    assert!(
+        row.parked_until.is_some(),
+        "the first missing-model park is timed: {row:?}"
+    );
+}
+
+/// The default poll reads a leg's row every minute, so the file is the
+/// normal path, not a corner: both automatic families write the same
+/// reasonless timed row there. A 5xx park read back from the file must not
+/// count as the missing-model family's evidence, or the next group of plain
+/// 404s would quarantine a live leg whose only fault was one transient
+/// upstream failure.
+#[tokio::test]
+async fn a_5xx_park_read_from_the_file_does_not_make_the_next_model_not_here_park_a_quarantine() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    executor.free_5xx_park = Duration::from_millis(30);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    all_503(&mut executor, &adapter).await;
+    super::park_writes_idle(&path).await;
+    let written = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the 5xx park writes a row");
+    assert_eq!(
+        written.reason, None,
+        "the automatic park names no reason: {written:?}"
+    );
+    assert!(written.parked_until.is_some(), "{written:?}");
+    // A poll applies that row: this is now the leg's last automatic park, as
+    // the file tells it.
+    executor.sync_leg_state(&llmux_types::LegStateFile::load(&path).unwrap());
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the missing-model park writes a row");
+    assert!(
+        !row.quarantine,
+        "a 5xx park is not this family's evidence: {row:?}"
+    );
+    assert!(
+        row.parked_until.is_some(),
+        "the first missing-model park is timed: {row:?}"
+    );
+}
+
+/// The family marker survives the file, so the rule holds across the poll
+/// that reads every leg's row each minute: a timed missing-model park read
+/// back from it is this family's evidence, and the next group of the same
+/// plain 404s quarantines the leg with no success between the two.
+#[tokio::test]
+async fn a_model_missing_park_read_from_the_file_still_makes_the_next_one_a_quarantine() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let written = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = written.leg("dep0").cloned().expect("the park writes a row");
+    assert!(row.missing_model_park, "the row names its family: {row:?}");
+    assert!(row.parked_until.is_some(), "{row:?}");
+    assert!(!row.quarantine, "{row:?}");
+    executor.sync_leg_state(&llmux_types::LegStateFile::load(&path).unwrap());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the repeat writes a row");
+    assert!(row.quarantine, "{row:?}");
+    assert_eq!(
+        row.parked_until, None,
+        "a repeat names no end to wait for: {row:?}"
+    );
+}
+
+/// A free-billed leg whose calls spend the balance is not free capacity, and
+/// a fixed window is what PR #397 gives a paying buyer of such a model. It
+/// keeps that window, and only the open-ended quarantine is refused: an
+/// untimed hold is a verdict about a leg the configuration already flags as
+/// mis-billed, and traffic evidence is not what should decide it forever.
+#[tokio::test]
+async fn a_free_leg_that_spends_the_balance_keeps_its_timed_park_and_is_never_quarantined() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].balance_consuming = true;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the fixed window PR #397 had for this class"
+    );
+    super::park_writes_idle(&path).await;
+    let first = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the park writes a row");
+    assert!(first.parked_until.is_some(), "{first:?}");
+    assert!(!first.quarantine, "{first:?}");
+    // The window ends and the same plain 404s come again: a repeat of the
+    // timed park, never an open end.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let row = llmux_types::LegStateFile::load(&path)
+        .unwrap()
+        .leg("dep0")
+        .cloned()
+        .expect("the repeat writes a row");
+    assert!(
+        !row.quarantine,
+        "a leg that spends the balance is never quarantined: {row:?}"
+    );
+    assert!(row.parked_until.is_some(), "{row:?}");
+}
+
+/// The counter this rule reads is fed by one answer shape only: a plain
+/// 404 from the provider. An explicit model_not_found, a 410 and a
+/// catch-all leg are outside it, and a billed leg is outside its billing
+/// gate, so none of them can ever end in a quarantine row.
+#[tokio::test]
+async fn a_quarantine_is_not_written_for_5xx_410_model_not_found_billed_or_catch_all() {
+    let missing = FREE_MODEL_MISSING_PARK_AFTER;
+    let plain_404 = || {
+        Err(GatewayError::Client(UpstreamError::ProviderRejected {
+            status: http::StatusCode::NOT_FOUND,
+            body: Bytes::new(),
+        }))
+    };
+    let gone = || {
+        Err(GatewayError::Client(UpstreamError::ProviderRejected {
+            status: http::StatusCode::GONE,
+            body: Bytes::new(),
+        }))
+    };
+    let not_found = || {
+        Err(GatewayError::Client(UpstreamError::ModelNotFound {
+            status: http::StatusCode::NOT_FOUND,
+            body: Bytes::new(),
+        }))
+    };
+    // A free leg, no catch-all: the 410 and the explicit model_not_found
+    // are the controls. Both are refused more times than the park needs.
+    let (executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    for _ in 0..(missing + 2) {
+        executor.count_model_missing(&executor.cfg.deployments[0], &executor.bindings[0], &gone());
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active), "a 410");
+    for _ in 0..(missing + 2) {
+        executor.count_model_missing(
+            &executor.cfg.deployments[0],
+            &executor.bindings[0],
+            &not_found(),
+        );
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "an explicit model_not_found keeps its own park"
+    );
+    for _ in 0..(missing + 2) {
+        executor.count_model_missing(
+            &executor.cfg.deployments[0],
+            &executor.bindings[0],
+            &plain_404(),
+        );
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the control: the plain 404 is the one shape that parks"
+    );
+
+    // A billed leg and a leg that spends a shared balance are not free
+    // capacity: the same plain 404s park neither.
+    for spend_balance in [false, true] {
+        let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+        {
+            let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+            cfg.deployments[0].billing = Billing::Billed;
+            cfg.deployments[0].balance_consuming = spend_balance;
+        }
+        for _ in 0..(missing + 2) {
+            executor.count_model_missing(
+                &executor.cfg.deployments[0],
+                &executor.bindings[0],
+                &plain_404(),
+            );
+        }
+        assert_eq!(
+            executor.leg_state("dep0"),
+            Some(LegState::Active),
+            "billing={:?} balance_consuming={spend_balance}",
+            Billing::Billed
+        );
+    }
+
+    // A catch-all leg serves many models: one model it cannot serve is not
+    // the leg being dead.
+    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    {
+        let cfg = Arc::get_mut(&mut executor.cfg).expect("fixture owns its config");
+        cfg.deployments[0].upstream_model = "*".into();
+    }
+    for _ in 0..(missing + 2) {
+        executor.count_model_missing(
+            &executor.cfg.deployments[0],
+            &executor.bindings[0],
+            &plain_404(),
+        );
+    }
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "a catch-all"
+    );
+}
+
+/// A reasonless row with no end and no marker is an operator's decision
+/// about the leg, not one target's automatic park: a leg reloaded onto
+/// another upstream model stays parked, exactly as every build before this
+/// one read it. The quarantine marker is what makes the model the scope.
+#[tokio::test]
+async fn a_reasonless_untimed_row_without_the_marker_still_survives_a_model_change() {
+    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    std::fs::write(
+        &path,
+        llmux_types::LegStateFile {
+            leg: vec![llmux_types::LegRow {
+                id: "dep0".into(),
+                state: LegState::Parked,
+                reason: None,
+                park_cause: None,
+                drift_cause: None,
+                parked_until: None,
+                free_until: None,
+                free_until_source: None,
+                upstream_model: Some("retired-model".into()),
+                credential: None,
+                quarantine: false,
+                missing_model_park: false,
+                observed_at: SystemTime::now(),
+            }],
+            ..Default::default()
+        }
+        .to_toml(),
+    )
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "an untimed operator park is not scoped to a model"
+    );
+}
+
+/// A leg state file that cannot be read or written is no evidence at all.
+/// The first park stays the timed park, so it still ends by itself: an
+/// unreadable file never turns one park into a quarantine.
+#[tokio::test]
+async fn an_unreadable_leg_state_file_keeps_the_first_park_timed() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    // A directory at the file's path: every read and write fails.
+    let path = dir.path().join("llmux-leg-state.toml");
+    std::fs::create_dir(&path).unwrap();
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "the timed window ended the park; nothing made it a quarantine"
+    );
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
 }
 
 /// The catalog overlay registers a free leg at runtime from the provider's
@@ -14355,6 +15342,8 @@ fn expired_free_state_row(id: &str) -> llmux_types::LegStateFile {
             free_until_source: Some("expiration_date".into()),
             upstream_model: None,
             credential: None,
+            quarantine: false,
+            missing_model_park: false,
             observed_at: now,
         }],
         auth: Vec::new(),

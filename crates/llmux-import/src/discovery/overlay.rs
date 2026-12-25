@@ -225,6 +225,8 @@ fn active_row(id: &str, observed_at: SystemTime) -> LegRow {
         free_until_source: None,
         upstream_model: None,
         credential: None,
+        quarantine: false,
+        missing_model_park: false,
         observed_at,
     }
 }
@@ -341,14 +343,13 @@ fn decide(
     // what it expired, and an undated scan states no expiry fact.
     // A legacy park with no recorded provider end carries no contrary
     // evidence. An expired park that does carry an end stays until a
-    // later end revives it.
+    // later end revives it. The revival is `lift`, the one ending every
+    // recovery path goes through: a later end is a scan fact, and the
+    // marker on this row ends only on a request that served.
     let recovery_free_until = leg.free_until.or(scan_free_until);
     let recovery_end_is_future = recovery_free_until.is_some_and(|end| end > now);
     if parked_reason == Some(ParkReason::Expired) && recovery_end_is_future {
-        diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
-        next.state = LegState::Active;
-        next.reason = None;
-        next.parked_until = None;
+        lift(&mut next, diff);
     }
 
     // 3. A billing park from the scan (a 402): park with a lapse, never
@@ -414,10 +415,7 @@ fn decide(
             let balance_402_scoped =
                 parked_reason != Some(ParkReason::Balance402) || leg.probe_scope;
             if was_parked && free_row_lifts(parked_reason) && balance_402_scoped {
-                diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
-                next.state = LegState::Active;
-                next.reason = None;
-                next.parked_until = None;
+                lift(&mut next, diff);
             }
             next
         }
@@ -478,14 +476,30 @@ fn decide(
                 && row.park_reason.is_none()
                 && reason == NO_FREE_SIGNAL_IN_CATALOG
             {
-                diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
-                next.state = LegState::Active;
-                next.reason = None;
-                next.parked_until = None;
+                lift(&mut next, diff);
             }
             next
         }
     }
+}
+
+/// A scan ends the park its own fact answers. A quarantine is the exception:
+/// its marker names no end, and only a request that served releases it, so
+/// the scan clears the reason the marker absorbed and leaves the leg parked
+/// behind the marker instead of handing it back to buyers.
+fn lift(next: &mut LegRow, diff: &mut Vec<OverlayDiff>) {
+    next.reason = None;
+    next.park_cause = None;
+    next.drift_cause = None;
+    next.parked_until = None;
+    if next.quarantine {
+        next.state = LegState::Parked;
+        return;
+    }
+    next.state = LegState::Active;
+    diff.push(OverlayDiff::Recovered {
+        id: next.id.clone(),
+    });
 }
 
 /// The parks a free catalog row lifts: those whose recovery signal in

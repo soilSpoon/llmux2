@@ -228,6 +228,7 @@ pub async fn build_probe_request(config: &ProbeConfig) -> Result<Request<Bytes>,
         image_count: 0,
         free_only: true,
         owned_subscription: false,
+        probe: false,
     };
     OpenCode::new()
         .build_request(&request, &deployment(config), &AuthMaterial::None)
