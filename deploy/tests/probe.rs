@@ -2215,7 +2215,7 @@ fn a_local_answer_without_a_provider_serve_keeps_the_exclusion() {
         "daily_cap"
     );
     assert_eq!(dead_file(&home), json!(["alpha"]), "{:?}", summary(&output));
-    stop.send().unwrap();
+    stop.send(()).unwrap();
 }
 
 #[test]
@@ -2251,7 +2251,7 @@ fn a_provider_serve_after_confirmation_lifts_the_exclusion() {
         "daily_cap"
     );
     assert_eq!(dead_file(&home), json!([]), "{:?}", summary(&output));
-    stop.send().unwrap();
+    stop.send(()).unwrap();
 }
 
 #[test]
@@ -2294,5 +2294,5 @@ fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
     probed.sort_unstable();
     probed.dedup();
     assert_eq!(probed, ["alpha", "beta", "gamma", "zeta"]);
-    stop.send().unwrap();
+    stop.send(()).unwrap();
 }
