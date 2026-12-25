@@ -2302,3 +2302,153 @@ fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
     );
     stop.send(()).unwrap();
 }
+
+/// Moves a state file's 404 window `hours` into the past, as if those answers
+/// had arrived that long ago; the count stays as it is.
+fn age_window(state: &std::path::Path, hours: u64) {
+    let mut value: Value = serde_json::from_str(&fs::read_to_string(state).unwrap()).unwrap();
+    for failure in value["failures"]
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|failures| failures.values_mut())
+    {
+        for key in ["first_ms", "last_ms"] {
+            if let Some(at) = failure[key].as_u64() {
+                failure[key] = json!(at.saturating_sub(hours * HOUR_MS));
+            }
+        }
+    }
+    fs::write(state, value.to_string()).unwrap();
+}
+
+/// Moves a recorded provider answer `hours` into the past; the probe windows
+/// and the streak stay as they are.
+fn age_served(home: &Home, hours: u64) {
+    let mut lanes = read_ledger(home);
+    for lane in lanes.as_object_mut().unwrap().values_mut() {
+        if let Some(at) = lane["served_ms"].as_u64() {
+            lane["served_ms"] = json!(at.saturating_sub(hours * HOUR_MS));
+        }
+    }
+    fs::write(ledger(home), lanes.to_string()).unwrap();
+}
+
+#[test]
+fn the_shared_streak_publishes_the_window_it_confirmed() {
+    // A sibling unit only sees the ledger, so the consecutive-404 count has to
+    // travel with the window it spans: a count alone cannot prove
+    // --dead-min-gap-hours to a unit that skipped the lane for spacing.
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+    ]);
+    let routine = ["--models", "alpha", "--daily-cap", "0"];
+    budgeted(&home, &gateway, &routine);
+    age_window(&home.state(), 7);
+    budgeted(&home, &gateway, &routine);
+    let lanes = read_ledger(&home);
+    let lane = &lanes["alpha"];
+    let (first, last) = (lane["first_ms"].as_u64(), lane["last_ms"].as_u64());
+    assert_eq!(lane["not_found"], json!(2), "{lanes}");
+    assert!(
+        first
+            .zip(last)
+            .is_some_and(|(first, last)| last.saturating_sub(first) >= 6 * HOUR_MS),
+        "{lanes}"
+    );
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_budget_skipped_sweep_keeps_a_newer_pair_it_never_probed() {
+    // Monday the sweep confirmed alpha dead. Tuesday the routine unit saw the
+    // provider answer, so the ledger records served_ms; then two more
+    // provider 404s seven hours apart re-earned the exclusion. Wednesday the
+    // sweep is spaced out, so it sends nothing and only reads the ledger:
+    // folding the streak's count without its window would lift the
+    // confirmation and drop alpha from the dead list, even though the newer
+    // pair meets the sweep's own six-hour rule.
+    let home = Home::new();
+    fs::write(
+        home.0.join("probe-sweep-state.json"),
+        json!({"confirmed": {"alpha": now_ms() - 24 * HOUR_MS}}).to_string(),
+    )
+    .unwrap();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+        ok_chat(),
+    ]);
+    let routine = ["--models", "alpha", "--daily-cap", "0"];
+    budgeted(&home, &gateway, &routine);
+    // The recording point, not a hand-seeded ledger: the time a sibling unit
+    // later reads is the one this run wrote.
+    let lanes = read_ledger(&home);
+    assert!(lanes["alpha"]["served_ms"].as_u64().is_some(), "{lanes}");
+    age_served(&home, 8);
+    budgeted(&home, &gateway, &routine);
+    age_window(&home.state(), 7);
+    budgeted(&home, &gateway, &routine);
+    let output = sweep_with(
+        &home,
+        &gateway,
+        "probe-sweep-state.json",
+        &["--sweep", "--dead-min-gap-hours", "6"],
+    );
+    assert_eq!(
+        check(&summary(&output), "chat:alpha")["skipped"],
+        "daily_cap",
+        "{:?}",
+        summary(&output)
+    );
+    assert_eq!(dead_file(&home), json!(["alpha"]), "{:?}", summary(&output));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn an_old_ledger_entry_without_a_window_never_confirms_a_lane() {
+    // Ledgers written before the window travelled with the count still fold
+    // in. With no timestamps they cannot prove the gap, so the lane stays off
+    // the dead list instead of being pruned on a count alone.
+    let home = Home::new();
+    seed_budget(
+        &home,
+        json!({"alpha": {
+            "observed_ms": now_ms() - 60_000,
+            "not_found": 2,
+            "probes": [[now_ms() - 60_000, now_ms() - 60_000]]
+        }}),
+    );
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[{"id":"alpha","billing":"free"}]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog]);
+    let output = sweep_with(
+        &home,
+        &gateway,
+        "probe-sweep-state.json",
+        &["--sweep", "--dead-min-gap-hours", "6"],
+    );
+    assert_eq!(
+        check(&summary(&output), "chat:alpha")["skipped"],
+        "daily_cap"
+    );
+    assert_eq!(dead_file(&home), json!([]), "{:?}", summary(&output));
+    stop.send(()).unwrap();
+}
