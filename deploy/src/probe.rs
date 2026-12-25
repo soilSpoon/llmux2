@@ -976,7 +976,21 @@ fn run(options: &Options) -> Result<bool> {
             routed.entry(lane_of(&name)).or_default().extend(stamps);
         }
     }
-    for model in &selected {
+    // A sweep spends its run cap on the coldest lanes first: the lane whose
+    // buyer traffic is oldest (never served counts as oldest), then name order.
+    let mut ordered: Vec<&String> = selected.iter().collect();
+    if options.sweep {
+        ordered.sort_by_key(|model| {
+            let lane = lane_of(model);
+            let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
+            (
+                buyer_success(&shared, routed.get(&lane)).unwrap_or(0),
+                model,
+            )
+        });
+    }
+    let mut calls: usize = 0;
+    for model in ordered {
         let name = format!("chat:{model}");
         if options.sweep && !free.contains(model) && !learned.contains(model) {
             // Paid and quota-capped legs are never probed; a missing marker
@@ -1028,6 +1042,18 @@ fn run(options: &Options) -> Result<bool> {
             checks.push(check);
             continue;
         }
+        if options.sweep && options.sweep_max > 0 && calls >= options.sweep_max {
+            // Widening the target set must not widen the spend: the rest wait
+            // for the next run instead of quietly probing every free lane.
+            checks.push(json!({
+                "name": name,
+                "ok": true,
+                "skipped": "over_cap",
+                "latency_ms": 0,
+            }));
+            continue;
+        }
+        calls += 1;
         let start = Instant::now();
         let result = probe(
             options,
