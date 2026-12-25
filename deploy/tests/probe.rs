@@ -2458,3 +2458,42 @@ fn an_old_ledger_entry_without_a_window_never_confirms_a_lane() {
     assert_eq!(dead_file(&home), json!([]), "{:?}", summary(&output));
     stop.send(()).unwrap();
 }
+
+#[test]
+fn a_billed_lane_the_sweep_skips_is_not_confirmed_from_the_shared_ledger() {
+    // The free-only sweep never sends a paid lane, so a streak another unit
+    // left in the shared ledger is its only sight of it. That streak may
+    // confirm a free lane the sweep skipped for spacing; it must never
+    // confirm a paid one: those 404s were the other unit's calls, and the
+    // sweep has none of its own to keep the claim in date. A prune driven by
+    // them removes a paid model from a catalog nobody here can probe back.
+    let home = Home::new();
+    let (first, last) = (now_ms() - 8 * HOUR_MS, now_ms() - 1 * HOUR_MS);
+    seed_budget(
+        &home,
+        json!({"delta": {
+            "observed_ms": last,
+            "not_found": 2,
+            "first_ms": first,
+            "last_ms": last,
+            "probes": [[first, first], [last, last]]
+        }}),
+    );
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[
+            {"id":"alpha","object":"model","billing":"free"},
+            {"id":"delta","object":"model","billing":"billed"}
+        ]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), catalog, ok_chat()]);
+    let output = sweep_with(
+        &home,
+        &gateway,
+        "probe-sweep-state.json",
+        &["--sweep", "--dead-min-gap-hours", "6"],
+    );
+    assert_eq!(check(&summary(&output), "chat:delta")["skipped"], "billed");
+    assert_eq!(dead_file(&home), json!([]), "{:?}", summary(&output));
+    stop.send(()).unwrap();
+}
