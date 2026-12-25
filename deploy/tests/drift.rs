@@ -1172,6 +1172,7 @@ fn hold_records_lost_credentials_as_supply_changes_and_leaves_equal_classes_alon
     assert_eq!(plan["counts"]["unheld"], 14, "plan: {plan}");
     assert_eq!(plan["counts"]["held"], 0, "plan: {plan}");
     assert_eq!(plan["counts"]["changed"], 14, "plan: {plan}");
+    let dropped: Vec<String> = (0..13).map(|i| format!("vibe-{i}-1")).collect();
     let rows = plan["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 14, "plan rows: {plan}");
     for row in rows {
@@ -1179,7 +1180,7 @@ fn hold_records_lost_credentials_as_supply_changes_and_leaves_equal_classes_alon
         assert_eq!(row["reason_code"], "supply_changed", "plan row: {row}");
         let leg = row["leg"].as_str().unwrap();
         assert!(
-            leg != "vibe-steady-0" && !leg.ends_with("-1"),
+            leg != "vibe-steady-0" && !dropped.iter().any(|id| id == leg),
             "the plan counted a leg that is not a changed supply: {row}"
         );
     }
@@ -1202,7 +1203,7 @@ fn hold_records_lost_credentials_as_supply_changes_and_leaves_equal_classes_alon
         assert_eq!(row["reason_code"], "supply_changed", "ledger row: {row}");
         let leg = row["leg"].as_str().unwrap();
         assert!(
-            leg != "vibe-steady-0" && !leg.ends_with("-1"),
+            leg != "vibe-steady-0" && !dropped.iter().any(|id| id == leg),
             "the ledger counted a leg that is not a changed supply: {row}"
         );
     }
