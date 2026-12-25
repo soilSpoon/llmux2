@@ -1366,7 +1366,6 @@ impl Executor {
                 if *status == http::StatusCode::NOT_FOUND
         );
         if !matches!(dep.billing, Billing::Free | Billing::Included)
-            || dep.balance_consuming
             || dep.upstream_model.as_ref() == "*"
             || !is_missing
         {
@@ -1386,7 +1385,12 @@ impl Executor {
             .consecutive_model_missing
             .store(0, Ordering::Relaxed);
         let now = SystemTime::now();
-        if self.automatic_park_repeats(dep, now) {
+        // A leg whose calls spend the balance keeps the fixed window and is
+        // never quarantined. Its model reaches buyers who pay that balance,
+        // and they need the window PR #397 gives them; an open end is too
+        // much to decide from a class the configuration already flags as a
+        // billing mismatch, and the row would never say so.
+        if self.automatic_park_repeats(dep, now) && !dep.balance_consuming {
             // The last automatic park of this same model has already run out
             // its window, and no success has removed it since: another timed
             // window would just repeat the cycle that brought the leg here.
