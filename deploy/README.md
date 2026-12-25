@@ -168,6 +168,12 @@ and its own supply, is recorded as `unheld_needs_ack` with `reason_code`
 `supply_changed`, and the rest of the hold continues, because one re-used id
 must not discard the plan and ledger the other lanes need. The deploy gate
 demands `--ack-billing-change` for it, so prune still stops before the swap.
+Regeneration can also drop supply before any class changes: a site credential
+that is neither declared in `site.toml` nor present in the dump is not rebuilt,
+and a connection the dump marks `is_active=0` is not imported at all. The lanes
+that used it come back on another credential, or not at all, so the next
+hold-drift reads a surviving id as a changed supply and asks for the same
+acknowledgment.
 A leg the active slot never carried that claims free capacity (`free` or
 `included`) is recorded as `deferred_new_leg` with the class it claims and
 left where the importer put it: this step neither admits nor removes an
