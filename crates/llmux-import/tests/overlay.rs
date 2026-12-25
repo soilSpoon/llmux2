@@ -1370,6 +1370,7 @@ fn a_billed_leg_with_a_prior_row_priced_at_zero_is_a_correction_candidate() {
         free_until_source: None,
         upstream_model: Some("openai/gpt-oss-120b".into()),
         credential: None,
+        quarantine: false,
         observed_at: observed(),
     });
     let (file, diff) = reconcile_with_diff(

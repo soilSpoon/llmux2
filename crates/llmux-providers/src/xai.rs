@@ -148,6 +148,7 @@ fn with_model(req: &GatewayRequest, body: Bytes, model: &str) -> GatewayRequest 
         context_overflow: req.context_overflow,
         request_id: req.request_id.clone(),
         end_user: req.end_user.clone(),
+        probe: req.probe,
     }
 }
 
@@ -313,6 +314,7 @@ mod tests {
             image_count: 0,
             free_only: false,
             owned_subscription: false,
+            probe: false,
         }
     }
 

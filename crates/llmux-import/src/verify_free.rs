@@ -1003,6 +1003,7 @@ mod tests {
             free_until_source: Some("expiration_date".into()),
             upstream_model: None,
             credential: None,
+            quarantine: false,
             observed_at: now(),
         };
         let effective = llmux_types::leg_free_until(&bare, Some(&row));

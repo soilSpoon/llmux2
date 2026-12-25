@@ -187,6 +187,19 @@ impl SentSecrets {
     }
 }
 
+/// The last automatic park a leg took, kept in memory so a repeated one
+/// can be told apart from the first. The upstream model names the target
+/// (a leg reloaded onto another model has no history under this one), the
+/// window end is the park's own deadline (`None` when it names no end) and
+/// the observation is when this leg last parked automatically. A real
+/// success empties the cell; a park of another model replaces it.
+#[derive(Clone)]
+struct AutomaticPark {
+    upstream_model: Arc<str>,
+    window_end: Option<SystemTime>,
+    observed_at: SystemTime,
+}
+
 struct Binding {
     adapter: Arc<dyn ProviderAdapter>,
     auth: Option<Arc<dyn CredentialSource>>,
@@ -227,6 +240,17 @@ struct Binding {
     /// classifier files as `provider_rejected`. Reset by a success or any
     /// other outcome.
     consecutive_model_missing: Arc<AtomicU32>,
+    /// End of a quarantine as nanoseconds since the Unix epoch; 0 is none.
+    /// A quarantine is the automatic missing-model park that a later
+    /// automatic park repeated with no success between the two: it names no
+    /// end of its own, and only a real success clears it. It keeps its own
+    /// slot because a buyer must never reach this leg while the probe that
+    /// can produce that success must.
+    quarantine_parked_until: Arc<AtomicU64>,
+    /// The last automatic park this leg took: the repeat evidence a
+    /// quarantine reads, and the history a success ends. Shared across
+    /// rebuilds of the same state domain, like the slots beside it.
+    automatic_park: Arc<Mutex<Option<AutomaticPark>>>,
     resetless_402: Option<Arc<Resetless402>>,
     /// The park the runtime leg state file installed, as nanoseconds since
     /// the Unix epoch; 0 is none. The runtime also writes it for a cause
@@ -263,7 +287,7 @@ struct Binding {
 impl Binding {
     /// When this binding can take another send: the later of the provider
     /// limits, the observed upstream budget and any local park.
-    fn available_at(&self, now: Instant, tokens: u64) -> Instant {
+    fn available_at(&self, now: Instant, tokens: u64, probe: bool) -> Instant {
         let ready = self.limits.available_at(now, tokens, self.free);
         let ready = self
             .resetless_402
@@ -278,7 +302,7 @@ impl Binding {
             .deployment_quota_until(now)
             .map_or(ready, |reset| ready.max(reset));
         let wall = SystemTime::now();
-        if let Some(until) = self.budget_parked_until(wall) {
+        if let Some(until) = self.parked_until(wall, probe) {
             ready.max(now + until.duration_since(wall).unwrap_or_default())
         } else {
             ready
@@ -326,7 +350,7 @@ impl Binding {
     /// A repaired resend is another upstream send on the route, so it passes
     /// the same budget-park check as a first send. Without it, a park that
     /// lands after the rejection still gets up to `MAX_REPAIRS` sends.
-    fn admit_repair(&self, tokens: u64) -> bool {
+    fn admit_repair(&self, tokens: u64, probe: bool) -> bool {
         let admit = || {
             self.observed.admit(|| {
                 self.limits
@@ -335,7 +359,7 @@ impl Binding {
                     .ok_or(limits::AdmissionDenial::Cooldown)
             })
         };
-        self.budget_parked_until(SystemTime::now()).is_none()
+        self.parked_until(SystemTime::now(), probe).is_none()
             && self.cooldown_skip(Instant::now()).is_none()
             && match &self.credit {
                 Some(credit) => credit.admit(admit).is_ok(),
@@ -349,19 +373,29 @@ impl Binding {
         }
     }
 
+    /// The park buyer traffic sees: every slot, the quarantine included.
     fn budget_parked_until(&self, now: SystemTime) -> Option<SystemTime> {
-        // Four slots, four owners: the budget guard, a spent balance and
+        self.parked_until(now, false)
+    }
+
+    fn parked_until(&self, now: SystemTime, probe: bool) -> Option<SystemTime> {
+        // Five slots, five owners: the budget guard, a spent balance and
         // the free ledger write `budget_parked_until`; the automatic free-leg
         // 5xx path writes `server_5xx_parked_until`; the automatic free-leg
         // missing-model path writes `model_missing_parked_until`; the runtime
-        // leg state file writes `file_parked_until`. A leg is parked until
-        // the latest of them, so dropping one park never ends another's.
-        let until = self
+        // leg state file writes `file_parked_until`; a repeated automatic
+        // missing-model park writes `quarantine_parked_until`. A leg is
+        // parked until the latest of them, so dropping one park never ends
+        // another's.
+        let mut until = self
             .budget_parked_until
             .load(Ordering::Relaxed)
             .max(self.server_5xx_parked_until.load(Ordering::Relaxed))
             .max(self.model_missing_parked_until.load(Ordering::Relaxed))
             .max(self.file_parked_until.load(Ordering::Relaxed));
+        if !probe {
+            until = until.max(self.quarantine_parked_until.load(Ordering::Relaxed));
+        }
         (until > epoch_nanos(now)).then(|| UNIX_EPOCH + Duration::from_nanos(until))
     }
 
@@ -411,10 +445,11 @@ impl Binding {
         fits: bool,
         output_fits: bool,
         expires_at: Option<SystemTime>,
+        probe: bool,
     ) -> Option<SkipReason> {
         if self.closed() {
             Some(SkipReason::Disabled)
-        } else if self.budget_parked_until(SystemTime::now()).is_some() {
+        } else if self.parked_until(SystemTime::now(), probe).is_some() {
             Some(SkipReason::BudgetParked)
         } else if self.limits.not_provisioned() {
             Some(SkipReason::NotProvisioned)
@@ -566,6 +601,12 @@ struct ParkRow {
     /// counted as a renewal. Every other reason's row is written at the
     /// instant the blocking writer reaches it; nothing reads that instant.
     observed_at: SystemTime,
+    /// This row is a quarantine (see [`Binding::quarantine_parked_until`]).
+    /// It is still written without a reason: the marker is what tells it
+    /// from an operator's untimed park, and a build that does not know the
+    /// key reads it as that park, which keeps the dead leg out rather than
+    /// letting buyers reach it.
+    quarantine: bool,
 }
 
 impl ParkRow {
@@ -584,6 +625,24 @@ impl ParkRow {
             until,
             credential,
             observed_at,
+            quarantine: false,
+        }
+    }
+
+    /// [`new`](Self::new) for a quarantine: the automatic missing-model park
+    /// a later one repeated with no success between the two. It names no
+    /// end, because only a real success ends it.
+    fn quarantined(id: &str, upstream_model: &str, observed_at: SystemTime) -> Self {
+        Self {
+            quarantine: true,
+            ..Self::new(
+                id,
+                upstream_model,
+                ParkReason::ModelMissing,
+                None,
+                None,
+                observed_at,
+            )
         }
     }
 }
@@ -615,6 +674,15 @@ enum ParkOperation {
         /// is turned off cannot leave the leg parked behind an empty file.
         slots: Vec<(String, Arc<AtomicU64>)>,
     },
+    /// A real success ended this leg's automatic park of one upstream model.
+    /// The writer drops that leg's reasonless row for that model: the absence
+    /// of the row is the release every build understands, so a restart cannot
+    /// rebuild the quarantine from it. A reasoned row is a person's decision
+    /// and stays, and so does a row naming another model.
+    ClearAutomatic {
+        id: String,
+        upstream_model: String,
+    },
 }
 
 impl ParkOperation {
@@ -623,6 +691,7 @@ impl ParkOperation {
             Self::Row(row) => &row.id,
             Self::ClearAuth(credential) => credential,
             Self::AuthRecovered { id, credential, .. } => credential.as_deref().unwrap_or(id),
+            Self::ClearAutomatic { id, .. } => id,
         }
     }
 }
@@ -756,6 +825,12 @@ fn reconcile_file_backed_server_5xx_park(
         return false;
     }
     let target_for = |current: u64| match row {
+        // A quarantine row parks the leg until a real success, in its own
+        // slot: the timed automatic parks of this leg are over. The version
+        // read above is bumped by every newer timed outcome, so one that
+        // landed after the quarantine stops this decision instead of being
+        // zeroed by it.
+        Some(row) if row.quarantine => 0,
         // A reasonless row is the automatic park itself: converge to its end.
         Some(row) if row.state == LegState::Parked && row.park_reason().is_none() => {
             epoch_nanos(park_until(row.parked_until))
@@ -953,7 +1028,9 @@ impl ParkLane {
             ParkOperation::ClearAuth(_) | ParkOperation::AuthRecovered { .. } => None,
         };
         let clear_key = match &operation {
-            ParkOperation::Row(_) | ParkOperation::AuthRecovered { .. } => None,
+            ParkOperation::Row(_)
+            | ParkOperation::AuthRecovered { .. }
+            | ParkOperation::ClearAutomatic { .. } => None,
             ParkOperation::ClearAuth(credential) => Some(auth_pending_key("", Some(credential))),
         };
         let server_5xx_key = match &operation {
@@ -966,6 +1043,11 @@ impl ParkLane {
             {
                 Some(row.id.clone())
             }
+            // The success that releases a quarantine is the newer decision
+            // for the same row a poll would still read: a poll that runs
+            // before this removal commits must not take the row it is
+            // replacing for the current outcome.
+            ParkOperation::ClearAutomatic { id, .. } => Some(id.clone()),
             _ => None,
         };
         // Count each auth operation before it can be written. The drain task
@@ -1099,6 +1181,9 @@ impl ParkLane {
                 Self::untrack_pending(&self.auth_clear_pending, &key);
             }
             ParkOperation::AuthRecovered { .. } => {}
+            ParkOperation::ClearAutomatic { id, .. } => {
+                Self::untrack_pending(&self.server_5xx_pending, id);
+            }
         }
     }
 
@@ -1488,6 +1573,32 @@ impl BalanceSpentWriter {
         );
     }
 
+    /// Queue a quarantine row: the automatic missing-model park a later one
+    /// repeated, written with its marker and with no end. The row is
+    /// registered before the in-memory slot is published, so a reload sees
+    /// the write as pending rather than reading a stale file as recovery.
+    fn record_quarantine(&self, id: &str, upstream_model: &str) {
+        self.lanes.lane(&self.path).submit(
+            &self.path,
+            ParkOperation::Row(ParkRow::quarantined(id, upstream_model, SystemTime::now())),
+            None,
+        );
+    }
+
+    /// Queue the removal of a leg's automatic row for one upstream model,
+    /// behind every park row already queued for the same file: the success
+    /// is never older than the parks it answers.
+    fn clear_automatic(&self, id: &str, upstream_model: &str) {
+        self.lanes.lane(&self.path).submit(
+            &self.path,
+            ParkOperation::ClearAutomatic {
+                id: id.to_owned(),
+                upstream_model: upstream_model.to_owned(),
+            },
+            None,
+        );
+    }
+
     /// Queue the removal of a credential's auth rows behind every park
     /// row already queued for the same file.
     fn clear_auth(&self, credential: &str) {
@@ -1601,6 +1712,7 @@ impl BalanceSpentWriter {
                             park.reason = None;
                         }
                         park.upstream_model = Some(row.upstream_model.clone());
+                        park.quarantine = row.quarantine;
                         leg_rows.push(park);
                     }
                 }
@@ -1608,6 +1720,17 @@ impl BalanceSpentWriter {
                     flush(&self.path, &mut leg_rows, &mut auth_rows, &mut slots)?;
                     llmux_types::LegStateFile::drop_auth_rows_of(&self.path, credential)?;
                     lane.mark_auth_cleared(credential, queued.seq);
+                }
+                ParkOperation::ClearAutomatic { id, upstream_model } => {
+                    // Rows queued before the success are flushed first: they
+                    // are older outcomes, and the removal was decided after
+                    // them. A row queued after stays, because it is newer.
+                    flush(&self.path, &mut leg_rows, &mut auth_rows, &mut slots)?;
+                    llmux_types::LegStateFile::drop_automatic_row_of(
+                        &self.path,
+                        id,
+                        upstream_model,
+                    )?;
                 }
                 ParkOperation::AuthRecovered {
                     id,
@@ -2232,6 +2355,8 @@ impl Executor {
                     consecutive_5xx: Arc::new(AtomicU32::new(0)),
                     model_missing_parked_until: Arc::new(AtomicU64::new(0)),
                     consecutive_model_missing: Arc::new(AtomicU32::new(0)),
+                    quarantine_parked_until: Arc::new(AtomicU64::new(0)),
+                    automatic_park: Arc::new(Mutex::new(None)),
                     resetless_402: (matches!(dep.billing, Billing::Free | Billing::Included)
                         && !is_restricted_opencode_free_route(
                             &dep.provider,
@@ -2517,6 +2642,12 @@ impl Executor {
         let has_automatic_park = previous.bindings.iter().any(|binding| {
             binding.server_5xx_parked_until.load(Ordering::Relaxed) != 0
                 || binding.model_missing_parked_until.load(Ordering::Relaxed) != 0
+                || binding.quarantine_parked_until.load(Ordering::Relaxed) != 0
+                || binding
+                    .automatic_park
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .is_some()
         });
         // The automatic channels are handed off through one state file: the
         // streak's park commits there, and that file's rows own its recovery.
@@ -2606,6 +2737,17 @@ impl Executor {
                     Arc::clone(&previous_binding.server_5xx_park_version);
                 binding.server_5xx_park_write_lock =
                     Arc::clone(&previous_binding.server_5xx_park_write_lock);
+                // The quarantine and its repeat evidence are outcomes of the
+                // same leg, so they are shared like the slots above: a
+                // request in flight through the rebuild still quarantines the
+                // serving generation, and its success still releases it.
+                let shared = Arc::clone(&previous_binding.quarantine_parked_until);
+                shared.fetch_max(
+                    binding.quarantine_parked_until.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                binding.quarantine_parked_until = shared;
+                binding.automatic_park = Arc::clone(&previous_binding.automatic_park);
                 if let (Some(path), Some(file)) =
                     (self.leg_state_path.as_deref(), confirmed_file.as_ref())
                 {
@@ -2616,6 +2758,20 @@ impl Executor {
                     let row = file
                         .leg(dep.id.as_ref())
                         .filter(|row| Self::automatic_park_applies(row, dep));
+                    // The file confirmed here is newer than the build's: a
+                    // quarantine it now holds is installed, unless this
+                    // process's writer still owes the file a row.
+                    if !server_5xx_write_pending(path, dep.id.as_ref()) {
+                        let quarantine = row
+                            .filter(|row| row.quarantine)
+                            .map_or(0, |_| epoch_nanos(park_until(None)));
+                        binding
+                            .quarantine_parked_until
+                            .store(quarantine, Ordering::Relaxed);
+                    }
+                    if let Some(row) = row.filter(|row| row.park_reason().is_none()) {
+                        Self::seed_automatic_park(binding, row, dep);
+                    }
                     // The shared slot is the handoff for outcomes not yet
                     // represented in the file. Once the latest row has
                     // committed the file is the authority: the slot
@@ -2697,6 +2853,37 @@ impl Executor {
         if let Some(writer) = self.balance_spent_writer() {
             writer.record(id, upstream_model, ParkReason::ModelMissing, Some(until));
         }
+    }
+
+    /// Record a quarantine of a free leg in the runtime leg state file: the
+    /// automatic missing-model park a later one repeated, with the marker
+    /// and with no end. Registered before the in-memory slot is published,
+    /// as the timed automatic parks are.
+    fn record_quarantine_park(&self, id: &str, upstream_model: &str) {
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.record_quarantine(id, upstream_model);
+        }
+    }
+
+    /// Whether this leg's last automatic park was on the same upstream model
+    /// and its own window has already run out. A new automatic park now
+    /// would be the second one with no success between the two, which is
+    /// what a quarantine records. The window condition keeps two threshold
+    /// crossings that land in the same millisecond a first park and a timed
+    /// one, so concurrent attempts cannot quarantine a leg whose window was
+    /// never actually waited out.
+    pub fn automatic_park_repeats(&self, dep: &Deployment, now: SystemTime) -> bool {
+        let Some(idx) = self.binding_index(dep.id.as_ref()) else {
+            return false;
+        };
+        let cell = self.bindings[idx]
+            .automatic_park
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        cell.as_ref().is_some_and(|park| {
+            park.upstream_model.as_ref() == dep.upstream_model.as_ref()
+                && park.window_end.is_none_or(|end| now >= end)
+        })
     }
 
     /// Record a leg whose upstream says its model is gone (HTTP 410, or an
@@ -2896,6 +3083,20 @@ impl Executor {
         format: InboundFormat,
         needed: u64,
     ) -> bool {
+        self.deployment_available_for(idx, format, needed, false)
+    }
+
+    /// [`deployment_available`](Self::deployment_available) for one view:
+    /// buyer traffic reads every park, and probe traffic is exempt from the
+    /// quarantine alone, so a quarantined leg is still swept and the sweep's
+    /// success can release it.
+    pub fn deployment_available_for(
+        &self,
+        idx: DeploymentIdx,
+        format: InboundFormat,
+        needed: u64,
+        probe: bool,
+    ) -> bool {
         let idx = index(idx);
         let dep = &self.cfg.deployments[idx];
         let binding = &self.bindings[idx];
@@ -2904,7 +3105,7 @@ impl Executor {
                 .credit
                 .as_ref()
                 .is_some_and(|credit| credit.denial().is_some())
-            || binding.budget_parked_until(SystemTime::now()).is_some()
+            || binding.parked_until(SystemTime::now(), probe).is_some()
             || binding.limits.not_provisioned()
             || binding.adapter.supports(format) == Support::No
             || self
@@ -2916,7 +3117,7 @@ impl Executor {
             return false;
         }
         let now = Instant::now();
-        binding.available_at(now, needed) == now
+        binding.available_at(now, needed, probe) == now
     }
 
     /// Park every deployment on the guard's credential plus its listed extra
@@ -3026,6 +3227,7 @@ impl Executor {
                     binding
                         .model_missing_parked_until
                         .fetch_max(epoch_nanos(until), Ordering::Relaxed);
+                    Self::note_automatic_park(binding, &self.cfg.deployments[idx], Some(until));
                     return true;
                 }
                 // An auth park is about the credential and has its own
@@ -3040,6 +3242,81 @@ impl Executor {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Quarantine a leg: the automatic missing-model park that a later one
+    /// repeated with no success between the two. Buyers stop reaching the
+    /// leg until a real success releases it (see the `Effect::Respond`
+    /// branch), while probe traffic still does, so that success can arrive.
+    /// The park lives in its own slot and names no end; the timed automatic
+    /// slots are left to their own outcomes. Returns false for an unknown
+    /// deployment.
+    pub fn quarantine_deployment(&self, id: &str) -> bool {
+        match self.binding_index(id) {
+            Some(idx) => {
+                let binding = &self.bindings[idx];
+                let dep = &self.cfg.deployments[idx];
+                // Publication shares the timed automatic parks' critical
+                // section and outcome version: the file holds one reasonless
+                // row per leg, and a file-backed release must never clear an
+                // outcome it has not seen.
+                let _write = binding
+                    .server_5xx_park_write_lock
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                binding
+                    .server_5xx_park_version
+                    .fetch_add(1, Ordering::SeqCst);
+                binding
+                    .quarantine_parked_until
+                    .store(epoch_nanos(park_until(None)), Ordering::Relaxed);
+                Self::note_automatic_park(binding, dep, None);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A real success on this leg ends its quarantine and the automatic park
+    /// history behind it: the slots are cleared now and the removal of the
+    /// leg's automatic row for this model is queued, so a restart cannot
+    /// rebuild a quarantine from a row the success already answered. The
+    /// success is the only release; a reasoned row (a person's decision) and
+    /// another model's row are not touched. Costs nothing on a leg that
+    /// never parked automatically.
+    fn release_quarantine(&self, dep: &Deployment, binding: &Binding) {
+        let quarantine = binding.quarantine_parked_until.load(Ordering::Relaxed);
+        let evidence = binding
+            .automatic_park
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+            .is_some();
+        if quarantine == 0 && !evidence {
+            return;
+        }
+        if quarantine != 0 {
+            // The timed automatic slots hold older evidence of the same leg,
+            // which this success answers too. The critical section is the one
+            // their publication shares, so a threshold crossing that lands
+            // after this decision is not erased by it: it bumps the version
+            // and re-parks the leg.
+            let _write = binding
+                .server_5xx_park_write_lock
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            binding
+                .server_5xx_park_version
+                .fetch_add(1, Ordering::SeqCst);
+            binding.quarantine_parked_until.store(0, Ordering::Relaxed);
+            binding.server_5xx_parked_until.store(0, Ordering::Relaxed);
+            binding
+                .model_missing_parked_until
+                .store(0, Ordering::Relaxed);
+        }
+        if let Some(writer) = self.balance_spent_writer() {
+            writer.clear_automatic(dep.id.as_ref(), dep.upstream_model.as_ref());
         }
     }
 
@@ -3059,7 +3336,7 @@ impl Executor {
                 // The two automatic free-leg parks share one write critical
                 // section with their file-backed release, so one recovery
                 // clears both outcomes as one decision.
-                let (server_5xx, model_missing) = {
+                let (server_5xx, model_missing, quarantine) = {
                     let _write = binding
                         .server_5xx_park_write_lock
                         .lock()
@@ -3069,11 +3346,22 @@ impl Executor {
                         binding
                             .model_missing_parked_until
                             .swap(0, Ordering::Relaxed),
+                        binding.quarantine_parked_until.swap(0, Ordering::Relaxed),
                     )
                 };
+                binding
+                    .automatic_park
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take();
                 let file = binding.file_parked_until.swap(0, Ordering::Relaxed);
                 let auth = binding.auth_parked_until.swap(0, Ordering::Relaxed);
-                (was > 0 || server_5xx > 0 || model_missing > 0 || file > 0 || auth > 0)
+                (was > 0
+                    || server_5xx > 0
+                    || model_missing > 0
+                    || quarantine > 0
+                    || file > 0
+                    || auth > 0)
                     && !binding.closed()
             }
             None => false,
@@ -3105,6 +3393,17 @@ impl Executor {
     /// row carries its own reason (operator, auth, balance, drift, free-tier)
     /// and is matched by leg id alone, as before.
     fn automatic_park_applies(row: &llmux_types::LegRow, dep: &Deployment) -> bool {
+        // A quarantine is one upstream target's evidence and it names no
+        // end: a leg reloaded onto another target is another leg for it, so
+        // the corrected configuration is the recovery. That is the same rule
+        // a timed automatic row gets below; only a reasonless untimed row
+        // without the marker stays an operator's decision about the leg.
+        if row.quarantine {
+            return row
+                .upstream_model
+                .as_deref()
+                .is_none_or(|model| model == dep.upstream_model.as_ref());
+        }
         // A row with no end parks until its recovery signal. That is an
         // operator's decision about the leg, not an outcome of one upstream
         // target, so a model change cannot read it as the retired target's
@@ -3165,7 +3464,19 @@ impl Executor {
                 Self::set_file_park(binding, 0);
                 continue;
             }
+            if row.quarantine {
+                // A quarantine parks buyers until a real success, in its own
+                // slot: the file's timed slot stays clear so the probe that
+                // can produce that success still reaches the leg.
+                binding
+                    .quarantine_parked_until
+                    .store(until, Ordering::Relaxed);
+                Self::seed_automatic_park(binding, row, &deployments[idx]);
+                Self::set_file_park(binding, 0);
+                continue;
+            }
             Self::set_file_park(binding, until);
+            Self::seed_automatic_park(binding, row, &deployments[idx]);
         }
         for row in &file.auth {
             let Some(idx) = deployments.iter().position(|dep| dep.id.as_ref() == row.id) else {
@@ -3201,6 +3512,56 @@ impl Executor {
                 lane.mark_auth_history(&auth_pending_key(&row.id, row.credential.as_deref()));
             }
         }
+    }
+
+    /// Read the repeat evidence out of the file's automatic row: the row
+    /// says the leg's last automatic park was on this upstream model, and
+    /// that no success has removed it since. A build, a reload and a poll
+    /// all read it, so the evidence outlives the process that wrote it.
+    /// Only a process that already saw a newer automatic park keeps its own;
+    /// a reasonless untimed row without the marker is an operator's park and
+    /// seeds nothing, because it is not an upstream outcome.
+    fn seed_automatic_park(binding: &Binding, row: &llmux_types::LegRow, dep: &Deployment) {
+        if row.state != LegState::Parked
+            || row.park_reason().is_some()
+            || (row.parked_until.is_none() && !row.quarantine)
+            || row
+                .upstream_model
+                .as_deref()
+                .is_none_or(|model| model != dep.upstream_model.as_ref())
+        {
+            return;
+        }
+        let mut cell = binding
+            .automatic_park
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if cell
+            .as_ref()
+            .is_some_and(|park| park.observed_at > row.observed_at)
+        {
+            return;
+        }
+        *cell = Some(AutomaticPark {
+            upstream_model: Arc::clone(&dep.upstream_model),
+            window_end: row.parked_until,
+            observed_at: row.observed_at,
+        });
+    }
+
+    /// Record that this leg parked automatically: the repeat evidence a
+    /// quarantine reads, and the history a success ends. Every other park
+    /// is a decision about the leg, not an outcome of one target, so only
+    /// the two automatic causes are noted.
+    fn note_automatic_park(binding: &Binding, dep: &Deployment, window_end: Option<SystemTime>) {
+        *binding
+            .automatic_park
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(AutomaticPark {
+            upstream_model: Arc::clone(&dep.upstream_model),
+            window_end,
+            observed_at: SystemTime::now(),
+        });
     }
 
     fn set_file_park(binding: &Binding, until: u64) {
@@ -3330,7 +3691,11 @@ impl Executor {
             // leg the file no longer names, or names without a park, is
             // released from the file's park: dropping the row is the
             // recovery.
-            let until = if parked && !legacy_auth_row && row_applies {
+            // A quarantine row parks buyers until a real success, in its own
+            // slot: it must not fill the file's timed slot, which the probe
+            // that can produce that success has to pass.
+            let quarantined = row.is_some_and(|row| row.quarantine);
+            let until = if parked && !legacy_auth_row && row_applies && !quarantined {
                 epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
             } else {
                 0
@@ -3338,6 +3703,31 @@ impl Executor {
             if binding.file_parked_until.load(Ordering::Relaxed) != until {
                 Self::set_file_park(binding, until);
                 changed += 1;
+            }
+            // The quarantine slot converges to the file's marker row the way
+            // the auth slot does: the row's presence is the quarantine and
+            // its absence is the release. A row or a removal still queued in
+            // this process's writer is a newer decision than this snapshot,
+            // so the live slot stands until that write lands.
+            let quarantine = if parked && row_applies && quarantined {
+                epoch_nanos(park_until(None))
+            } else {
+                0
+            };
+            let live = binding.quarantine_parked_until.load(Ordering::Relaxed);
+            let pending = self
+                .leg_state_path
+                .as_ref()
+                .is_some_and(|path| server_5xx_write_pending(path, &self.cfg.deployments[idx].id));
+            let target = if pending { live } else { quarantine };
+            if live != target {
+                binding
+                    .quarantine_parked_until
+                    .store(target, Ordering::Relaxed);
+                changed += 1;
+            }
+            if parked && row_applies && row.is_some_and(|row| row.park_reason().is_none()) {
+                Self::seed_automatic_park(binding, row.expect("checked above"), dep);
             }
             // The automatic 5xx slot is the handoff until every generation
             // sharing it has had a chance to apply the file-backed row. A
@@ -3387,7 +3777,7 @@ impl Executor {
                     .leg_expiry(dep)
                     .is_some_and(|end| SystemTime::now() >= end);
                 let state = if binding.closed()
-                    || binding.budget_parked_until(SystemTime::now()).is_some()
+                    || binding.parked_until(SystemTime::now(), false).is_some()
                     || binding.auth_parked_until() > 0
                     || expired
                     || binding.quota_402_parked(Instant::now())
@@ -4107,7 +4497,7 @@ impl Executor {
                             else {
                                 return Err(GatewayError::Client(error));
                             };
-                            if !binding.admit_repair(needed) {
+                            if !binding.admit_repair(needed, req.probe) {
                                 return Err(GatewayError::Client(error));
                             }
                             // The rejected send already reached upstream; the

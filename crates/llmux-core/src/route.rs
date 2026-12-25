@@ -265,7 +265,9 @@ impl Executor {
             // its context limit: a parked leg, a billed leg under free-only,
             // or a restricted route or its blocked billed fallback.
             if binding.closed()
-                || binding.budget_parked_until(SystemTime::now()).is_some()
+                || binding
+                    .parked_until(SystemTime::now(), plan.req.probe)
+                    .is_some()
                 || (middle_out && binding.quota_402_parked(now))
                 || !plan.billing_eligible(dep)
                 || binding.limits.not_provisioned()
@@ -303,6 +305,7 @@ impl Executor {
                     plan.fits(dep),
                     plan.output_fits(dep),
                     self.leg_expiry(dep),
+                    plan.req.probe,
                 )
                 .or_else(|| {
                     binding
@@ -709,7 +712,7 @@ impl Executor {
                 }
                 Effect::Admit => self.admit_step(plan, state, &mut attempt).await?,
                 Effect::Build => self.build_step(plan, &mut attempt).await?,
-                Effect::Gate => Self::gate_step(state, &mut attempt, plan.needed),
+                Effect::Gate => Self::gate_step(state, &mut attempt, plan.needed, plan.req.probe),
                 Effect::Send => self.send_step(plan, state, &mut attempt, trace).await,
                 Effect::Refresh => self.refresh_step(plan, state, &mut attempt).await?,
                 Effect::Respond => {
@@ -723,6 +726,10 @@ impl Executor {
                         .binding
                         .consecutive_model_missing
                         .store(0, Ordering::Relaxed);
+                    // A real success is the only thing that ends a quarantine,
+                    // and the only thing that ends the automatic park history
+                    // a restart would read as "no success since".
+                    self.release_quarantine(attempt.dep, attempt.binding);
                     // A success also proves the credential's key works: the
                     // auth history an earlier park left is stale, and a
                     // refusal after this instant must start a first window
@@ -800,6 +807,7 @@ impl Executor {
             plan.fits(dep),
             plan.output_fits(dep),
             self.leg_expiry(dep),
+            plan.req.probe,
         ) {
             return (Event::Ineligible, Skip::new(reason));
         }
@@ -937,10 +945,15 @@ impl Executor {
     /// `Effect::Gate`: a park or cooldown that landed while the body was
     /// read or the request built recalls the permit; a converting
     /// deployment takes its first permit here.
-    fn gate_step(state: &mut RouteState, attempt: &mut Attempt<'_>, needed: u64) -> Event {
+    fn gate_step(
+        state: &mut RouteState,
+        attempt: &mut Attempt<'_>,
+        needed: u64,
+        probe: bool,
+    ) -> Event {
         if attempt
             .binding
-            .budget_parked_until(SystemTime::now())
+            .parked_until(SystemTime::now(), probe)
             .is_some()
         {
             // A budget park that landed while the body was read or the
@@ -1371,7 +1384,18 @@ impl Executor {
         binding
             .consecutive_model_missing
             .store(0, Ordering::Relaxed);
-        let until = SystemTime::now() + self.free_model_missing_park;
+        let now = SystemTime::now();
+        if self.automatic_park_repeats(dep, now) {
+            // The last automatic park of this same model has already run out
+            // its window, and no success has removed it since: another timed
+            // window would just repeat the cycle that brought the leg here.
+            // The leg is quarantined instead, so buyers stop seeing it and
+            // probes keep reaching it. One real success releases it.
+            self.record_quarantine_park(dep.id.as_ref(), dep.upstream_model.as_ref());
+            self.quarantine_deployment(&dep.id);
+            return;
+        }
+        let until = now + self.free_model_missing_park;
         // Register the state-file write before publishing the in-memory park,
         // as the 5xx path does: a reload must see the write as pending rather
         // than clear the newly published deadline as an older recovery.
@@ -1709,7 +1733,7 @@ impl Executor {
                     .map(|wait| now + wait)
             });
         }
-        let ready = binding.available_at(now, plan.needed);
+        let ready = binding.available_at(now, plan.needed, plan.req.probe);
         Some(if blocked_by_terminal_quota(dep) {
             ready.max(state.terminal_quota_until.unwrap_or(now))
         } else {
