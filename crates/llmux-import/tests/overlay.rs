@@ -319,6 +319,35 @@ fn a_relisted_id_revives_a_gone_leg() {
     );
 }
 
+/// A relisted id answers the catalog's `gone` park, not the quarantine the
+/// missing-model rounds left: the marker names no end, and only a request
+/// that served releases it. The scan clears the reason the marker absorbed
+/// and leaves the leg parked behind the marker, so a leg every buyer was
+/// hidden from is not handed back before a probe proves it serves.
+#[test]
+fn a_relisted_id_does_not_lift_a_quarantine() {
+    let configured = vec![kilo_leg("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free")];
+    let scan = vec![free("kimi/kimi-k3.1-pro:free")];
+    let mut prior =
+        LegRow::quarantined("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free", observed());
+    prior.reason = Some(ParkReason::Gone);
+    let mut previous = LegStateFile::default();
+    previous.leg.push(prior);
+    let (file, diff) = reconcile_with_diff(&configured, &scan, &previous, observed());
+    let row = file.leg("numes-kimi-k31-pro").expect("the marker stays");
+    assert_eq!(row.state, LegState::Parked, "{row:?}");
+    assert!(row.quarantine, "only a success ends the marker: {row:?}");
+    assert_eq!(
+        row.reason, None,
+        "the relist answers the gone park: {row:?}"
+    );
+    assert_eq!(
+        diff,
+        vec![],
+        "the leg is still hidden, so no recovery is reported"
+    );
+}
+
 /// A free id that now costs money parks as `paid_now` until the price is
 /// zero again.
 #[test]
