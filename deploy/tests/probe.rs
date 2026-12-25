@@ -2256,13 +2256,13 @@ fn a_provider_serve_after_confirmation_lifts_the_exclusion() {
 
 #[test]
 fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
-    // Five free lanes and a cap of two. The first run probes the first two
-    // and leaves a bookmark on the third; a buyer then serves that third
-    // lane, which moves it to the back of the coldest-first order. Resuming
-    // at the bookmark spends the next cap on the two lanes that already had
-    // a turn, so the remaining lanes are never probed at all. A capped run
-    // must hand turns to lanes that never had one, whatever buyer traffic
-    // did to the order meanwhile.
+    // Five free lanes and a cap of two. The first run probes alpha and beta
+    // and turns away at gamma; then a buyer serves gamma, which moves it to
+    // the back of the coldest-first order. Resuming at that lane spends the
+    // next cap on gamma (skipped as just-proven-alive) and on the two lanes
+    // that already had a turn, so zeta and eta are never probed at all. A
+    // capped run must hand turns to the lanes that never had one, whatever
+    // buyer traffic did to the order meanwhile.
     let home = Home::new();
     let catalog = || {
         Reply::json(
@@ -2288,15 +2288,15 @@ fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
     ]);
     let args = ["--sweep", "--sweep-max", "2", "--daily-cap", "0"];
     sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
-    // The lane the first run turned away answers a buyer between runs.
+    // The lane the first run turned away answers a buyer between the runs.
     age_ledger(&home, 1);
-    write_request_log(&home, &[routed("eta", now_ms() - 60_000)]);
+    write_request_log(&home, &[routed("gamma", now_ms() - 60_000)]);
     let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
     assert_eq!(output.status.code(), Some(0), "{:?}", summary(&output));
     let mut probed = gateway.chat_models();
     probed.sort_unstable();
     probed.dedup();
-    // eta is proven alive by its buyer; the other four each need a turn.
-    assert_eq!(probed, ["alpha", "beta", "gamma", "zeta"], "{probed:?}");
+    // gamma is proven alive by its buyer; zeta and eta still need a turn.
+    assert_eq!(probed, ["alpha", "beta", "eta", "zeta"], "{probed:?}");
     stop.send(()).unwrap();
 }

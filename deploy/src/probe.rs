@@ -960,11 +960,6 @@ fn run(options: &Options) -> Result<bool> {
     // either way, and dropping the name from the dead file would let the next
     // snapshot import put the dead model back.
     let mut confirmed = state["confirmed"].as_object().cloned().unwrap_or_default();
-    // When each lane last got a sweep turn. The run cap is spread by time
-    // waited, not by a lane name: buyer traffic reshuffles the coldest-first
-    // order between runs, so a saved name can point at a lane that already
-    // had its turn and leave the rest unprobed.
-    let mut turns = state["turns"].as_object().cloned().unwrap_or_default();
     // Another unit's newer evidence supersedes this unit's streak for every
     // lane, before any gate: a lane this run skips (billed, scarce, budget)
     // still follows recoveries and 404s observed elsewhere.
@@ -1036,20 +1031,33 @@ fn run(options: &Options) -> Result<bool> {
     // buyer traffic is oldest (never served counts as oldest), then name order.
     let mut ordered: Vec<&String> = selected.iter().collect();
     if options.sweep {
-        // Lanes that have waited longest for a turn go first, so a target set
-        // wider than the cap rotates across runs whatever the interval between
-        // them (the sweep runs weekly). Buyer traffic only breaks ties among
-        // lanes that have waited the same time.
         ordered.sort_by_key(|model| {
             let lane = lane_of(model);
             let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
             (
-                turns.get(&lane).and_then(Value::as_u64).unwrap_or(0),
                 buyer_success(&shared, routed.get(&lane)).unwrap_or(0),
                 model.to_string(),
             )
         });
     }
+    if options.sweep {
+        // Everyone gets a turn: the run cap is spent starting where the last
+        // run stopped, so a target set wider than the cap rotates across runs
+        // instead of handing the first names every cap. Nothing here depends
+        // on how much time passed since the last run, which matters for the
+        // weekly sweep.
+        // Read the position before the rotation: the rotation takes the list
+        // mutably, so its length cannot be read through the same call.
+        let after = state["sweep_after"].as_str().map(str::to_string);
+        let resume =
+            after.and_then(|after| ordered.iter().position(|model| model.as_str() == after));
+        if let Some(at) = resume {
+            // Resume at the lane the cap turned away, not after it: that lane
+            // is the oldest unserved turn and must not be skipped twice.
+            ordered.rotate_left(at);
+        }
+    }
+    let mut sweep_after: Option<String> = None;
     let mut calls: usize = 0;
     for model in ordered {
         let name = format!("chat:{model}");
@@ -1112,8 +1120,11 @@ fn run(options: &Options) -> Result<bool> {
         if options.sweep && options.sweep_max > 0 && calls >= options.sweep_max {
             // Widening the target set must not widen the spend: the rest wait
             // for the next run instead of quietly probing every free lane.
-            // Their turn stamps stay where they were, so the next run starts
-            // with them.
+            // The first lane the cap turned away is where the next run
+            // resumes, so the tail is reached instead of starved.
+            if sweep_after.is_none() {
+                sweep_after = Some(model.to_string());
+            }
             checks.push(json!({
                 "name": name,
                 "ok": true,
@@ -1222,8 +1233,6 @@ fn run(options: &Options) -> Result<bool> {
             observe(lane_entry, end, count);
             observed.insert(lane.clone(), json!(end));
         }
-        // The lane got its answer, so this is the time it last had a turn.
-        turns.insert(lane.clone(), json!(end));
         checks.push(entry);
     }
     if options.sweep && options.learn_targets {
@@ -1400,11 +1409,7 @@ fn run(options: &Options) -> Result<bool> {
         state["observed"] = Value::Object(observed);
         state["confirmed"] = Value::Object(confirmed);
         if options.sweep {
-            // Turns only matter for the sweep, so keep them bounded by the
-            // target set of this run.
-            let targets: HashSet<String> = selected.iter().map(|model| lane_of(model)).collect();
-            turns.retain(|lane, _| targets.contains(lane));
-            state["turns"] = Value::Object(turns);
+            state["sweep_after"] = sweep_after.map_or(Value::Null, Value::String);
         }
         // A cursor that cannot be saved must not hide this run's results:
         // report it as its own failed check and still print the report.
