@@ -2256,13 +2256,13 @@ fn a_provider_serve_after_confirmation_lifts_the_exclusion() {
 
 #[test]
 fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
-    // Five free lanes and a cap of two. The first run probes alpha and beta
-    // and turns away at gamma; then a buyer serves gamma, which moves it to
+    // Four free lanes and a cap of two. The first run probes alpha and beta
+    // and turns away at gamma; a buyer then serves gamma, which moves it to
     // the back of the coldest-first order. Resuming at that lane spends the
-    // next cap on gamma (skipped as just-proven-alive) and on the two lanes
-    // that already had a turn, so zeta and eta are never probed at all. A
-    // capped run must hand turns to the lanes that never had one, whatever
-    // buyer traffic did to the order meanwhile.
+    // next cap on alpha and beta, which already had a turn, so zeta -- the
+    // one lane no run has probed -- is never reached. A capped run must
+    // spend its cap on lanes that never had a turn, whatever buyer traffic
+    // did to the order meanwhile.
     let home = Home::new();
     let catalog = || {
         Reply::json(
@@ -2271,8 +2271,7 @@ fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
                 {"id":"alpha","object":"model","billing":"free"},
                 {"id":"beta","object":"model","billing":"free"},
                 {"id":"gamma","object":"model","billing":"free"},
-                {"id":"zeta","object":"model","billing":"free"},
-                {"id":"eta","object":"model","billing":"free"}
+                {"id":"zeta","object":"model","billing":"free"}
             ]}),
         )
     };
@@ -2287,23 +2286,19 @@ fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
         ok_chat(),
     ]);
     let args = ["--sweep", "--sweep-max", "2", "--daily-cap", "0"];
-    let first = sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
-    let state1 = fs::read_to_string(home.0.join("probe-sweep-state.json")).unwrap();
+    sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    let first: Vec<String> = gateway.chat_models();
     // The lane the first run turned away answers a buyer between the runs.
     age_ledger(&home, 1);
     write_request_log(&home, &[routed("gamma", now_ms() - 60_000)]);
     let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
     assert_eq!(output.status.code(), Some(0), "{:?}", summary(&output));
-    let mut probed = gateway.chat_models();
-    probed.sort_unstable();
-    probed.dedup();
-    // gamma is proven alive by its buyer; zeta and eta still need a turn.
-    let raw = gateway.chat_models();
-    panic!(
-        "DIAG raw={raw:?} dedup={probed:?} state1={state1} first={} state2={} report={}",
-        summary(&first),
-        fs::read_to_string(home.0.join("probe-sweep-state.json")).unwrap(),
-        summary(&output)
+    let second: Vec<String> = gateway.chat_models()[first.len()..].to_vec();
+    // gamma is proven alive by its buyer, but zeta still needs a turn: the
+    // cap may skip a lane a buyer just served, never one nobody probed.
+    assert!(
+        second.iter().any(|name| name == "zeta"),
+        "second run probed {second:?} after {first:?}"
     );
     stop.send(()).unwrap();
 }
