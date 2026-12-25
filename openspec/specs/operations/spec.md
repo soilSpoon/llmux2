@@ -1014,9 +1014,39 @@ secondaries) still decide the positions of the legs they manage. Sweep requests 
 leg. Only an upstream's own model-not-found SHALL count as dead evidence:
 a free-only request with no usable free leg (all billed, cooling, or
 rate limited) SHALL answer with exhaustion, so live models are never
-pruned by the skip alone. `--sweep` SHALL
+pruned by the skip alone. A 404 whose body is the gateway's own
+`invalid_request_error` / `model_not_found` / "Unknown model" answer
+SHALL NOT count: that answer says the name is no longer declared, not that
+the provider dropped it. Two qualifying 404s SHALL confirm death only when
+they are `--dead-min-gap-hours` apart (default 0, the shipped sweep passes
+6) and no routed buyer request reached that lane inside the same window; a
+routed buyer request between them SHALL restart the window at that request,
+because it describes the route before the later 404s rather than after them,
+and SHALL NOT veto the pair that follows. The window SHALL travel with the
+streak: the shared budget ledger SHALL publish the first and last 404 of a
+lane's streak beside its count, a unit that skipped the lane for spacing
+SHALL fold both in and apply the same gap and buyer rules to it, and a
+folded streak with no recorded window SHALL never confirm death from its
+count alone. A confirmation SHALL be released only when a provider answered
+that lane after it and no newer streak on the lane still meets these rules;
+the gateway's own 404, a 429, a 5xx and an exhaustion answer SHALL NOT
+release it. The
+sweep's target set SHALL come from declaration, not availability: the
+catalog entries marked `billing = "free"` plus the free ids remembered in
+`--targets-file`, rewritten so a lane the catalog marks billed leaves and a
+lane the catalog omits stays — a parked or quarantined free lane SHALL
+still be probed. `--sweep-max` (default 25, 0 disables) SHALL cap the
+inference calls one sweep run makes, probing the lanes that have waited
+longest for a sweep turn first — a lane no run has probed counts as the
+oldest, then the oldest buyer traffic, then name order — and reporting the
+rest as `skipped = "over_cap"`. `--sweep` SHALL
 skip any listed model not marked `free` — a missing
-or unrecognized marker counts as billed — and record it as `skipped`. The shipped
+or unrecognized marker counts as billed — and record it as `skipped`. A lane
+skipped that way SHALL NOT be confirmed dead from a streak another unit
+published: the sweep made no call there and holds no probe of its own to keep
+that claim in date, so a paid model SHALL never enter the prune list on foreign
+evidence, while a free lane it skipped for budget or spacing still confirms.
+The shipped
 `llmux2-sweep.timer` SHALL run it on its own state file on a calendar
 schedule with randomized delay (enabling it SHALL never fire a sweep
 immediately), feeding

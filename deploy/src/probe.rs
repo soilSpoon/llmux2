@@ -27,6 +27,7 @@ struct Options {
     timeout: Duration,
     all_formats: bool,
     dead_after: usize,
+    dead_min_gap_hours: u64,
     dead_file: Option<PathBuf>,
     sweep: bool,
     probe_scarce: bool,
@@ -34,10 +35,13 @@ struct Options {
     budget_file: PathBuf,
     recent_success: Duration,
     daily_cap: u64,
+    targets_file: PathBuf,
+    learn_targets: bool,
+    sweep_max: usize,
 }
 
 fn usage() -> &'static str {
-    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--budget-file PATH] [--recent-success-minutes N] [--daily-cap N]"
+    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-min-gap-hours N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--budget-file PATH] [--recent-success-minutes N] [--daily-cap N] [--targets-file PATH] [--sweep-max N]"
 }
 fn display_args(args: &[OsString]) -> String {
     args.iter()
@@ -48,7 +52,7 @@ fn display_args(args: &[OsString]) -> String {
 fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         println!(
-            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
+            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\n--dead-min-gap-hours N (default 0, no gap) requires N hours between the\nfirst and last qualifying 404 before a lane counts as dead, and no buyer\nattempt on that lane inside the same window; the scheduled sweep passes it\nso two 404s seconds apart cannot condemn a lane. A 404 counts only when the\ngateway passed it through from the provider: the gateway's own \"Unknown\nmodel\" 404 says the name is no longer declared, which is not death\nevidence.\n--targets-file (default probe-targets.json next to --state-file) keeps the\nfree lanes a sweep has seen, so a lane a park or a quarantine hid from the\ncatalog is still probed. --sweep-max N (default 25, 0 disables) bounds the\ninference calls one sweep run makes.\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
             usage()
         );
         return Ok(None);
@@ -66,6 +70,7 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
         timeout: Duration::from_secs(30),
         all_formats: false,
         dead_after: 2,
+        dead_min_gap_hours: 0,
         dead_file: None,
         sweep: false,
         probe_scarce: false,
@@ -73,6 +78,9 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
         budget_file: PathBuf::new(),
         recent_success: Duration::from_secs(60 * 60),
         daily_cap: 4,
+        targets_file: PathBuf::new(),
+        learn_targets: false,
+        sweep_max: 25,
     };
     let mut index = 0;
     while index < args.len() {
@@ -129,6 +137,11 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
                 }
                 options.all_formats = true;
             }
+            "--dead-min-gap-hours" => {
+                options.dead_min_gap_hours = take(&mut index, flag)?.parse().map_err(|_| {
+                    "argument --dead-min-gap-hours: expected a whole number".to_string()
+                })?
+            }
             "--dead-after" => {
                 options.dead_after = take(&mut index, flag)?
                     .parse::<usize>()
@@ -172,6 +185,15 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
                     .parse()
                     .map_err(|_| "argument --daily-cap: invalid value".to_string())?
             }
+            "--targets-file" => {
+                options.targets_file = take(&mut index, flag)?.into();
+                options.learn_targets = true;
+            }
+            "--sweep-max" => {
+                options.sweep_max = take(&mut index, flag)?
+                    .parse()
+                    .map_err(|_| "argument --sweep-max: invalid value".to_string())?
+            }
             _ => {
                 return Err(format!(
                     "unrecognized arguments: {}",
@@ -189,6 +211,13 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
             .parent()
             .unwrap_or(std::path::Path::new("."))
             .join("probe-budget.json");
+    }
+    if options.targets_file.as_os_str().is_empty() {
+        options.targets_file = options
+            .state_file
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("probe-targets.json");
     }
     if options.sweep && options.models.is_some() {
         return Err("unrecognized arguments: --sweep cannot be combined with --models".to_string());
@@ -583,9 +612,17 @@ fn budget_skip(
     lane: &Value,
     routed: Option<&Vec<u64>>,
     now: u64,
+    pending_404: bool,
 ) -> Option<Value> {
-    if let Some(ts) = buyer_success(lane, routed) {
-        return Some(json!({"skipped": "recent_success", "last_success_ms": ts}));
+    // Buyer traffic proves the model answers, not that every leg behind it
+    // does. A lane with an unresolved 404 may hide a leg a park or a
+    // quarantine took out, and only that leg's own attempt can show it back;
+    // a sibling's success must not silence the probe. Once the lane's next
+    // probe succeeds the streak is gone and the skip applies again.
+    if !pending_404 {
+        if let Some(ts) = buyer_success(lane, routed) {
+            return Some(json!({"skipped": "recent_success", "last_success_ms": ts}));
+        }
     }
     let own = probe_windows(lane);
     if let Some(until) = lane["parked_until_ms"]
@@ -652,10 +689,28 @@ fn spend(lane: &mut Value, start: u64, end: u64, retry_after: Option<u64>) {
 const OBSERVATION_TTL_MS: u64 = 8 * DAY_MS;
 
 /// Publishes the lane's latest route evidence for units that cannot probe it
-/// this run: when it was observed and the consecutive-404 count it left.
-fn observe(lane: &mut Value, at: u64, not_found: u64) {
+/// this run: when it was observed, the consecutive-404 count it left, and the
+/// window those 404s span. The window travels with the count because the rule
+/// that turns a count into a confirmation is a gap between two answers, and a
+/// unit that skipped the lane for spacing cannot measure it again itself. A
+/// lane that recovered publishes no window, or the old times would outlive
+/// the streak they described.
+fn observe(lane: &mut Value, at: u64, not_found: u64, window: Option<(u64, u64)>) {
     lane["observed_ms"] = json!(at);
     lane["not_found"] = json!(not_found);
+    let Some(fields) = lane.as_object_mut() else {
+        return;
+    };
+    match window {
+        Some((first, last)) => {
+            fields.insert("first_ms".into(), json!(first));
+            fields.insert("last_ms".into(), json!(last));
+        }
+        None => {
+            fields.remove("first_ms");
+            fields.remove("last_ms");
+        }
+    }
 }
 
 /// Exclusive advisory lock on `<ledger>.lock`, released when dropped. Without
@@ -684,6 +739,20 @@ fn retry_after(response: &Response) -> Option<u64> {
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
         .and_then(|(_, value)| value.trim().parse().ok())
+}
+
+/// True when a 404 body is the gateway's own "Unknown model" answer, which
+/// says the name is no longer declared rather than that the provider does
+/// not serve it. Only the full signature counts; a provider body that merely
+/// reuses one of these fields stays evidence.
+fn gateway_local_404(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = &value["error"];
+    error["type"] == "invalid_request_error"
+        && error["code"] == "model_not_found"
+        && error["message"] == "Unknown model"
 }
 
 pub(crate) fn scarce_claude(model: &str) -> bool {
@@ -847,14 +916,38 @@ fn run(options: &Options) -> Result<bool> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| json!({"next": 0}));
+    // The learned free lanes: names an earlier sweep saw advertised as free.
+    // A lane a 404 park or a quarantine hid from the catalog keeps its
+    // evidence path here. Only an explicit --targets-file turns this on, so
+    // every other unit's target set stays exactly the catalog it read.
+    let learned: Vec<String> = if options.sweep && options.learn_targets {
+        fs::read_to_string(&options.targets_file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| {
+                value["targets"].as_array().map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let selected: Vec<String> = match &options.models {
         Some(models) => models.clone(),
         None => {
             if options.sweep {
-                // A sweep probes every advertised route in one run; the
-                // rotation cursor is untouched so routine probes keep
-                // their place.
-                listed.clone()
+                // A sweep probes every advertised free route plus the lanes
+                // it has learned, in one run; the rotation cursor is
+                // untouched so routine probes keep their place.
+                let mut targets = listed.clone();
+                targets.extend(learned.iter().cloned());
+                targets.sort_unstable();
+                targets.dedup();
+                targets
             } else if listed.is_empty() || options.per_run == 0 {
                 Vec::new()
             } else {
@@ -879,9 +972,20 @@ fn run(options: &Options) -> Result<bool> {
     // the time of the newest shared observation it has folded in.
     let mut failures = state["failures"].as_object().cloned().unwrap_or_default();
     let mut observed = state["observed"].as_object().cloned().unwrap_or_default();
+    // Exclusions this unit already confirmed. They outlive the streak that
+    // earned them: after prune removes the name from the declaration the probe
+    // only hears the gateway's own "Unknown model", which is not evidence
+    // either way, and dropping the name from the dead file would let the next
+    // snapshot import put the dead model back.
+    let mut confirmed = state["confirmed"].as_object().cloned().unwrap_or_default();
+    // When each lane last got a sweep turn. The run cap is spread by time
+    // waited, not by a lane name: buyer traffic reshuffles the coldest-first
+    // order between runs, so a saved name can point at a lane that already
+    // had its turn and leave the rest unprobed.
+    let mut turns = state["turns"].as_object().cloned().unwrap_or_default();
     // Another unit's newer evidence supersedes this unit's streak for every
     // lane, before any gate: a lane this run skips (billed, scarce, budget)
-    // still follows recoveries and 404s observed elsewhere.
+    // still follows recoveries and 404s observed elsewhere, window included.
     for (lane, shared) in &budget {
         let Some(at) = shared["observed_ms"].as_u64() else {
             continue;
@@ -892,8 +996,25 @@ fn run(options: &Options) -> Result<bool> {
             .is_none_or(|seen| seen < at)
         {
             match shared["not_found"].as_u64().unwrap_or(0) {
-                0 => failures.remove(lane),
-                count => failures.insert(lane.clone(), json!({"count": count, "status": 404})),
+                0 => {
+                    failures.remove(lane);
+                }
+                count => {
+                    // The window travels with the count: a unit that skipped
+                    // the lane for spacing cannot measure the gap itself, and
+                    // the death gate below cannot confirm a streak that only
+                    // holds a number. A ledger entry written before the window
+                    // travelled folds in without one and stays as conservative
+                    // as it was.
+                    let mut streak = json!({"count": count, "status": 404});
+                    if let (Some(first), Some(last)) =
+                        (shared["first_ms"].as_u64(), shared["last_ms"].as_u64())
+                    {
+                        streak["first_ms"] = json!(first);
+                        streak["last_ms"] = json!(last);
+                    }
+                    failures.insert(lane.clone(), streak);
+                }
             };
             observed.insert(lane.clone(), json!(at));
         }
@@ -902,6 +1023,27 @@ fn run(options: &Options) -> Result<bool> {
     // streak described a route that no longer exists, so it neither prunes
     // the alias nor carries over to the root.
     failures.retain(|name, _| lane_of(name) == *name);
+    confirmed.retain(|name, _| lane_of(name) == *name);
+    // A serve another unit published lifts a confirmation older than it: the
+    // lane answered after we wrote it off, so keeping it in the dead file
+    // would prune a live model on the next import. Only a real provider
+    // answer counts; `not_found: 0` also describes the gateway's own
+    // "Unknown model", a 429 and a 500, so it is not a serve. A newer streak
+    // that still meets the death gate's own rules is re-confirmed below, so a
+    // serve lifts only when nothing after it earned the exclusion again.
+    let revived: Vec<String> = confirmed
+        .iter()
+        .filter(|(lane, at)| {
+            budget
+                .get(lane.as_str())
+                .and_then(|shared| shared["served_ms"].as_u64())
+                .is_some_and(|served| served > at.as_u64().unwrap_or(0))
+        })
+        .map(|(lane, _)| lane.clone())
+        .collect();
+    for lane in revived {
+        confirmed.remove(&lane);
+    }
     let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
     if !options.recent_success.is_zero() {
         let since = now_ms().saturating_sub(options.recent_success.as_millis() as u64);
@@ -909,11 +1051,54 @@ fn run(options: &Options) -> Result<bool> {
             routed.entry(lane_of(&name)).or_default().extend(stamps);
         }
     }
-    for model in &selected {
+    // Death needs a longer view than the skip: the two 404s may be a week
+    // apart, and a buyer served between them proves the lane answered. Read
+    // from the oldest pending first 404, so that traffic is not invisible
+    // merely because it aged out of --recent-success-minutes.
+    let mut routed_death: HashMap<String, Vec<u64>> = HashMap::new();
+    if let Some(since) = failures
+        .values()
+        .filter(|failure| failure["status"].as_u64() == Some(404))
+        .filter_map(|failure| failure["first_ms"].as_u64())
+        .min()
+    {
+        for (name, stamps) in routed_since(&options.request_log, since) {
+            routed_death
+                .entry(lane_of(&name))
+                .or_default()
+                .extend(stamps);
+        }
+    }
+    // A sweep spends its run cap on the coldest lanes first: the lane whose
+    // buyer traffic is oldest (never served counts as oldest), then name order.
+    let mut ordered: Vec<&String> = selected.iter().collect();
+    if options.sweep {
+        // Lanes that have waited longest for a turn go first, so a target set
+        // wider than the cap rotates across runs whatever the interval between
+        // them (the sweep runs weekly). Buyer traffic only breaks ties among
+        // lanes that have waited the same time.
+        ordered.sort_by_key(|model| {
+            let lane = lane_of(model);
+            let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
+            (
+                turns.get(&lane).and_then(Value::as_u64).unwrap_or(0),
+                buyer_success(&shared, routed.get(&lane)).unwrap_or(0),
+                model.to_string(),
+            )
+        });
+    }
+    let mut calls: usize = 0;
+    // Lanes the billed gate turns away this run. They were never called, so
+    // their only streak comes from the shared ledger, and that streak belongs
+    // to the unit which made the calls: it may confirm a free lane this run
+    // skipped for spacing, never a paid one.
+    let mut billed_skipped: HashSet<String> = HashSet::new();
+    for model in ordered {
         let name = format!("chat:{model}");
-        if options.sweep && !free.contains(model) {
+        if options.sweep && !free.contains(model) && !learned.contains(model) {
             // Paid and quota-capped legs are never probed; a missing marker
             // counts as billed.
+            billed_skipped.insert(lane_of(model));
             checks.push(json!({
                 "name": name,
                 "ok": true,
@@ -945,12 +1130,18 @@ fn run(options: &Options) -> Result<bool> {
         let now = now_ms();
         let lane = lane_of(model);
         let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
-        if let Some(skip) = budget_skip(options, &shared, routed.get(&lane), now) {
+        let pending_404 = failures
+            .get(&lane)
+            .and_then(|failure| failure["count"].as_u64())
+            .unwrap_or(0)
+            > 0
+            || shared["not_found"].as_u64().unwrap_or(0) > 0;
+        if let Some(skip) = budget_skip(options, &shared, routed.get(&lane), now, pending_404) {
             if skip["skipped"] == "recent_success" {
                 // Live buyer traffic proves the route exists.
                 failures.remove(&lane);
                 let entry = budget.entry(lane.clone()).or_insert_with(|| json!({}));
-                observe(entry, now, 0);
+                observe(entry, now, 0, None);
                 observed.insert(lane.clone(), json!(now));
             }
             let mut check = json!({"name": name, "ok": true, "latency_ms": 0});
@@ -961,6 +1152,20 @@ fn run(options: &Options) -> Result<bool> {
             checks.push(check);
             continue;
         }
+        if options.sweep && options.sweep_max > 0 && calls >= options.sweep_max {
+            // Widening the target set must not widen the spend: the rest wait
+            // for the next run instead of quietly probing every free lane.
+            // Their turn stamps stay where they were, so the next run starts
+            // with them.
+            checks.push(json!({
+                "name": name,
+                "ok": true,
+                "skipped": "over_cap",
+                "latency_ms": 0,
+            }));
+            continue;
+        }
+        calls += 1;
         let start = Instant::now();
         let result = probe(
             options,
@@ -989,28 +1194,117 @@ fn run(options: &Options) -> Result<bool> {
             end,
             result.as_ref().ok().and_then(retry_after),
         );
+        // Read the body before `entry` consumes the response: the same 404
+        // status means different things depending on who wrote the body.
+        let local_404 = result
+            .as_ref()
+            .ok()
+            .is_some_and(|response| gateway_local_404(&response.body));
         let entry = entry(&name, start, result, ok, "chat", !explicit);
         if entry["skipped"].is_string() {
             // Key-restricted models leave no evidence either way.
         } else {
-            // Successes and transient failures alike break the consecutive
-            // 404 streak; only deterministic 404s accumulate.
-            let count = if ok || entry["status"].as_u64() != Some(404) {
+            // Only a 404 the gateway passed through from the provider is
+            // death evidence; the gateway's own "Unknown model" 404 means the
+            // name left the declaration, so it clears the streak instead. A
+            // success and every other status clear it too.
+            let provider_404 = entry["status"].as_u64() == Some(404) && !local_404;
+            if ok && !local_404 {
+                // The provider answered: the lane is serving, so a stale
+                // exclusion must not keep it out of the catalog.
+                confirmed.remove(&lane);
+            }
+            let count = if !provider_404 {
                 failures.remove(&lane);
                 0
             } else {
-                let count = failures
+                // The window of consecutive 404s is what later decides
+                // whether they were far enough apart, so keep both ends.
+                // A buyer served after the window opened describes the route
+                // before this answer, not after it: restart the window here,
+                // or that one serve would block every later pair forever and
+                // a lane that answered once weeks ago would never prune.
+                // The serve still blocks the probes it should (the lane is
+                // probed while its 404 is unresolved either way).
+                let first = failures
                     .get(&lane)
-                    .and_then(|failure| failure["count"].as_u64())
-                    .unwrap_or(0)
-                    + 1;
-                failures.insert(lane.clone(), json!({"count": count, "status": 404}));
+                    .and_then(|failure| failure["first_ms"].as_u64())
+                    .unwrap_or(end);
+                let served_before = first > 0
+                    && routed_death
+                        .get(lane.as_str())
+                        .into_iter()
+                        .flatten()
+                        .any(|at| *at >= first);
+                let (first, previous) = if served_before {
+                    (end, 0)
+                } else {
+                    (
+                        first,
+                        failures
+                            .get(&lane)
+                            .and_then(|failure| failure["count"].as_u64())
+                            .unwrap_or(0),
+                    )
+                };
+                let count = previous + 1;
+                failures.insert(
+                    lane.clone(),
+                    json!({"count": count, "status": 404, "first_ms": first, "last_ms": end}),
+                );
                 count
             };
-            observe(budget.get_mut(&lane).unwrap(), end, count);
+            let lane_entry = budget.get_mut(&lane).unwrap();
+            if ok && !local_404 {
+                // Publish when a provider last answered here, so units that
+                // skip this lane this run can still lift an exclusion older
+                // than the answer. `observe`'s `not_found: 0` is not enough:
+                // the gateway's own 404, a 429 and a 500 publish that too.
+                lane_entry["served_ms"] = json!(end);
+            }
+            let window = failures.get(&lane).and_then(|failure| {
+                Some((failure["first_ms"].as_u64()?, failure["last_ms"].as_u64()?))
+            });
+            observe(lane_entry, end, count, window);
             observed.insert(lane.clone(), json!(end));
         }
+        // The lane got its answer, so this is the time it last had a turn.
+        turns.insert(lane.clone(), json!(end));
         checks.push(entry);
+    }
+    if options.sweep && options.learn_targets {
+        // Remember the free lanes this run saw advertised. A lane the catalog
+        // now marks billed left the free set, so the marker wins and the
+        // memory drops it; a lane the catalog does not list at all is kept,
+        // because being hidden is exactly what the evidence floor is for.
+        let mut remembered: Vec<String> = listed
+            .iter()
+            .filter(|model| free.contains(model.as_str()))
+            .cloned()
+            .collect();
+        for model in &learned {
+            if !listed.contains(model) || free.contains(model) {
+                remembered.push(model.clone());
+            }
+        }
+        remembered.sort_unstable();
+        remembered.dedup();
+        let body = json!({"targets": remembered}).to_string();
+        let current = fs::read_to_string(&options.targets_file).ok();
+        if current.as_deref() != Some(body.as_str()) {
+            if let Err(error) = atomic_write(
+                &options.targets_file,
+                |file| file.write_all(body.as_bytes()),
+                0o600,
+            ) {
+                checks.push(record(
+                    "probe-targets",
+                    Instant::now(),
+                    Err(Box::new(error)),
+                    false,
+                ));
+            }
+        }
     }
     // A route is dead only after consecutive deterministic 404 failures:
     // transient cooldowns and credit outages never prune an advertised model.
@@ -1018,18 +1312,69 @@ fn run(options: &Options) -> Result<bool> {
     // model by its own name and its aliases by their target.
     // A lane buyers just used is alive whatever its streak says, even when
     // this run never visited it (a sweep skips billed lanes).
+    let gap_ms = options.dead_min_gap_hours.saturating_mul(3_600_000);
     let mut dead: Vec<String> = failures
         .iter()
-        .filter(|(_, failure)| {
-            failure["count"].as_u64().unwrap_or(0) >= options.dead_after as u64
-                && failure["status"].as_u64() == Some(404)
+        .filter(|(lane, failure)| {
+            // A lane the billed gate skipped was not called here at all. Its
+            // folded streak is another unit's evidence, and the sweep has no
+            // probe of its own to keep it in date, so it never prunes a paid
+            // model. A free lane skipped for budget or spacing still confirms:
+            // the sweep is the unit that owns those lanes' evidence.
+            if billed_skipped.contains(lane.as_str()) {
+                return false;
+            }
+            if failure["count"].as_u64().unwrap_or(0) < options.dead_after as u64
+                || failure["status"].as_u64() != Some(404)
+            {
+                return false;
+            }
+            let (first, last) = (
+                failure["first_ms"].as_u64().unwrap_or(0),
+                failure["last_ms"].as_u64().unwrap_or(0),
+            );
+            // Two 404s closer together than the gap are one incident, not a
+            // confirmation: a provider can answer 404 briefly and recover.
+            if last.saturating_sub(first) < gap_ms {
+                return false;
+            }
+            // No buyer attempt after the 404s began: buyer traffic during or
+            // after the window may be describing a different cause, so hold.
+            // The window opens at the first 404, which can be far older than
+            // the skip window. A streak with no window at all (an old ledger
+            // entry, or one folded in before the window travelled) keeps the
+            // older rule: any recent buyer request blocks death.
+            let served = if first > 0 {
+                routed_death
+                    .get(lane.as_str())
+                    .into_iter()
+                    .flatten()
+                    .any(|at| *at >= first)
+            } else {
+                buyer_success(
+                    budget.get(lane.as_str()).unwrap_or(&Value::Null),
+                    routed.get(lane.as_str()),
+                )
+                .is_some()
+            };
+            !served
         })
         .map(|(lane, _)| lane.clone())
-        .filter(|lane| {
-            buyer_success(budget.get(lane).unwrap_or(&Value::Null), routed.get(lane)).is_none()
-        })
         .collect();
     dead.sort();
+    // A confirmation is sticky until the provider answers again: the answer
+    // after prune is the gateway's own 404, which neither proves death nor
+    // proves life, so it must not revive the model.
+    for lane in &dead {
+        confirmed.insert(lane.clone(), json!(now_ms()));
+    }
+    for lane in confirmed.keys() {
+        if !dead.contains(lane) {
+            dead.push(lane.clone());
+        }
+    }
+    dead.sort();
+    dead.dedup();
     if options.all_formats {
         let candidates: Vec<String> = options
             .models
@@ -1107,6 +1452,14 @@ fn run(options: &Options) -> Result<bool> {
                 .is_some_and(|at| at + OBSERVATION_TTL_MS > horizon)
         });
         state["observed"] = Value::Object(observed);
+        state["confirmed"] = Value::Object(confirmed);
+        if options.sweep {
+            // Turns only matter for the sweep, so keep them bounded by the
+            // target set of this run.
+            let targets: HashSet<String> = selected.iter().map(|model| lane_of(model)).collect();
+            turns.retain(|lane, _| targets.contains(lane));
+            state["turns"] = Value::Object(turns);
+        }
         // A cursor that cannot be saved must not hide this run's results:
         // report it as its own failed check and still print the report.
         if let Err(error) = atomic_write(
