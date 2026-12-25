@@ -416,10 +416,7 @@ fn decide(
             let balance_402_scoped =
                 parked_reason != Some(ParkReason::Balance402) || leg.probe_scope;
             if was_parked && free_row_lifts(parked_reason) && balance_402_scoped {
-                diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
-                next.state = LegState::Active;
-                next.reason = None;
-                next.parked_until = None;
+                lift(&mut next, diff);
             }
             next
         }
@@ -480,14 +477,30 @@ fn decide(
                 && row.park_reason.is_none()
                 && reason == NO_FREE_SIGNAL_IN_CATALOG
             {
-                diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
-                next.state = LegState::Active;
-                next.reason = None;
-                next.parked_until = None;
+                lift(&mut next, diff);
             }
             next
         }
     }
+}
+
+/// A scan ends the park its own fact answers. A quarantine is the exception:
+/// its marker names no end, and only a request that served releases it, so
+/// the scan clears the reason the marker absorbed and leaves the leg parked
+/// behind the marker instead of handing it back to buyers.
+fn lift(next: &mut LegRow, diff: &mut Vec<OverlayDiff>) {
+    next.reason = None;
+    next.park_cause = None;
+    next.drift_cause = None;
+    next.parked_until = None;
+    if next.quarantine {
+        next.state = LegState::Parked;
+        return;
+    }
+    next.state = LegState::Active;
+    diff.push(OverlayDiff::Recovered {
+        id: next.id.clone(),
+    });
 }
 
 /// The parks a free catalog row lifts: those whose recovery signal in
