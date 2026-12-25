@@ -414,7 +414,9 @@ passes 6, the binary default is 0 for the legacy pinned list) and no buyer
 attempt reached that lane from the first 404 on — the lookback opens at that
 404, not at the shorter `--recent-success-minutes` skip window, because a
 sweep run may be a week after the 404 it is confirming. Two answers seconds
-apart may describe one outage. One sweep sends one token-bearing request per free
+apart may describe one outage. A buyer served after a window opened
+describes the route before a later 404, not after it, so that later 404
+restarts the window instead of being blocked by the older serve. One sweep sends one token-bearing request per free
 advertised model, so keep its cadence low; the curated `--models` pin on
 `llmux2-probe.service` never builds streaks for the long tail — the sweep is
 what feeds `--dead-file` for the full catalog.
@@ -426,15 +428,17 @@ entries plus the free ids it remembers in `--targets-file`
 billed leaves the set, a lane the catalog does not list at all stays).
 That is why a lane a 404 park or a PR #398 quarantine hid from `/v1/models`
 still gets its evidence collected instead of waiting for a buyer who will
-never come. `--sweep-max` (25) bounds one run: the coldest lanes (oldest
-buyer traffic, then name) go first and the rest report
-`skipped = "over_cap"`, so widening the set never widens the spend. The lane
-the cap turned away is saved as `sweep_after` in the sweep state file and
-the next run starts there, so a set wider than the cap rotates across runs
-whatever the interval between them (the shipped timer is weekly). A
-confirmed exclusion stays in `--dead-file` through the gateway's own
-`Unknown model` answer that follows a prune: that answer is not death
-evidence, but it cannot revive a lane either, only a provider success can.
+never come. `--sweep-max` (25) bounds one run: the lanes that have waited
+longest for a turn go first, then the coldest buyer traffic, then name, and
+the rest report `skipped = "over_cap"`, so widening the set never widens the
+spend. Each probe stamps the lane's turn in the sweep state file, so a set
+wider than the cap rotates across runs whatever the interval between them
+(the shipped timer is weekly) and live buyer traffic cannot reshuffle a
+rotation into starving the tail. A confirmed exclusion stays in
+`--dead-file` through the gateway's own `Unknown model` answer that follows
+a prune: that answer is not death evidence, but it cannot revive a lane
+either. Only a provider success lifts it, including one another unit
+recorded in the shared ledger while this run was spaced out or over its cap.
 
 `llmux2-prune.timer` (weekly) then re-runs the import with
 `--exclude-models dead-models.json` and deploys through `llmux2-deploy`, so
