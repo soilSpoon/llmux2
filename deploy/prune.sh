@@ -25,6 +25,28 @@ snapshot_uses_legacy_export() {
     [[ "$snapshot" == "$dir/export.json" || "$snapshot" -ef "$dir/export.json" ]]
 }
 
+# The file the importer actually reads, when the site names it in
+# IMPORT_FLAGS as `--input PATH` or `--input=PATH`. The environment default is
+# a different file here, so holding the drift against it would bind the plan
+# to bytes the import never consumed.
+flags_snapshot() {
+    local index
+    for ((index = 0; index < ${#IMPORT_FLAGS[@]}; index++)); do
+        case "${IMPORT_FLAGS[index]}" in
+            --input=*)
+                printf '%s' "${IMPORT_FLAGS[index]#--input=}"
+                return 0
+                ;;
+            --input)
+                ((index + 1 < ${#IMPORT_FLAGS[@]})) || return 1
+                printf '%s' "${IMPORT_FLAGS[index + 1]}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
 shred_legacy_export() {
     if use_legacy_export; then
         if [[ "$(stat -c %h -- "$dir/export.json" 2>/dev/null)" == 1 ]] && command -v shred >/dev/null; then
@@ -90,6 +112,9 @@ fi
 source_snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
 if use_legacy_export; then
     source_snapshot="$dir/export.json"
+fi
+if explicit_snapshot="$(flags_snapshot)"; then
+    source_snapshot="$explicit_snapshot"
 fi
 [[ -f "$source_snapshot" ]] || { echo "llmux2-prune: no import snapshot at $source_snapshot" >&2; exit 1; }
 hold_args=(

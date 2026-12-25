@@ -1,5 +1,5 @@
 use crate::Result;
-use llmux_types::Billing;
+use llmux_types::{quota_states_an_allowance, Billing, QuotaSpec};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,9 +22,53 @@ struct Leg {
     id: String,
     #[serde(default)]
     billing: Billing,
+    /// The supply this leg is, apart from the sequence id the importer
+    /// renumbers on every run: a nested leg that dies shifts the id onto
+    /// another leg, so a class may only move to the same supply.
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    upstream_model: Option<String>,
+    #[serde(default)]
+    credential: Option<String>,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    /// What can make a free claim stand. The importer stamps an expiry or an
+    /// allowance on a free leg only, so a billed regeneration carries neither.
+    #[serde(default)]
+    expires_at: Option<toml::value::Datetime>,
+    #[serde(default)]
+    quota: QuotaSpec,
+    #[serde(default)]
+    shared_quota: Option<String>,
 }
 
-pub(crate) fn classes(bytes: &[u8]) -> Result<BTreeMap<String, Billing>> {
+impl Leg {
+    /// Whether two legs are one supply: the same upstream address, the same
+    /// upstream model, and the same credential — or, keyless, the same
+    /// provider.
+    fn same_supply(&self, other: &Leg) -> bool {
+        self.base_url == other.base_url
+            && self.upstream_model == other.upstream_model
+            && self.credential == other.credential
+            && self.auth == other.auth
+            && self.provider == other.provider
+    }
+
+    /// Whether the leg still states what limits a free claim. The router
+    /// itself reads allowance this way, so a free class the hold cannot see a
+    /// limit for is not free supply: the hold refuses rather than inventing
+    /// one.
+    fn states_a_free_limit(&self) -> bool {
+        self.expires_at.is_some()
+            || quota_states_an_allowance(&self.quota)
+            || self.shared_quota.is_some()
+    }
+}
+
+fn legs(bytes: &[u8]) -> Result<BTreeMap<String, Leg>> {
     let config: BillingConfig = std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| toml::from_str(text).ok())
@@ -48,12 +92,19 @@ pub(crate) fn classes(bytes: &[u8]) -> Result<BTreeMap<String, Billing>> {
                 .id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-            || legs.insert(leg.id, leg.billing).is_some()
+            || legs.insert(leg.id.clone(), leg).is_some()
         {
             return Err("invalid or duplicate deployment ID".into());
         }
     }
     Ok(legs)
+}
+
+pub(crate) fn classes(bytes: &[u8]) -> Result<BTreeMap<String, Billing>> {
+    Ok(legs(bytes)?
+        .into_iter()
+        .map(|(id, leg)| (id, leg.billing))
+        .collect())
 }
 
 pub(crate) fn name(billing: Billing) -> &'static str {
@@ -114,33 +165,57 @@ pub(crate) struct Hold {
     pub bytes: Option<Vec<u8>>,
     /// Leg id, active class, candidate class before the hold.
     pub changes: Vec<(String, Billing, Billing)>,
-    /// New free legs the active slot never carried. They are recorded and
-    /// left in the candidate; stage A does not admit or remove them.
-    pub deferred: Vec<String>,
+    /// New free-pool legs the active slot never carried, with the class each
+    /// claims. They are recorded and left in the candidate; stage A does not
+    /// admit or remove them.
+    pub deferred: Vec<(String, Billing)>,
 }
 
 /// Stage A of the billing drift design: keep the active class on every leg
 /// whose class differs, so `check` sees no change and a deploy needs no
 /// acknowledgement. Only billing values move; the rewritten configuration is
 /// re-read and compared with the active slot before it is returned.
+///
+/// A class belongs to a supply, not to an id: the importer renumbers legs on
+/// every run, so a matching id whose upstream, address or credential changed
+/// is a different leg, and the hold refuses before anything is written. A
+/// free class also belongs to a leg that still states its limit, because the
+/// billed regeneration drops the expiry and the allowance with the class.
 pub(crate) fn hold(candidate: &[u8], live: &[u8]) -> Result<Hold> {
-    let live_classes = classes(live).map_err(|error| format!("active slot: {error}"))?;
-    let candidate_classes =
-        classes(candidate).map_err(|error| format!("candidate configuration: {error}"))?;
+    let live_legs = legs(live).map_err(|error| format!("active slot: {error}"))?;
+    let candidate_legs =
+        legs(candidate).map_err(|error| format!("candidate configuration: {error}"))?;
     let mut changes: Vec<(String, Billing, Billing)> = Vec::new();
-    let mut deferred: Vec<String> = Vec::new();
-    for (id, after) in &candidate_classes {
-        match live_classes.get(id) {
-            Some(before) if before != after => changes.push((id.clone(), *before, *after)),
-            Some(_) => {}
+    let mut deferred: Vec<(String, Billing)> = Vec::new();
+    for (id, leg) in &candidate_legs {
+        let Some(active) = live_legs.get(id) else {
             // A new leg the active slot never carried is not one of the
             // classes the gate compares. Stage A records the free claim and
             // leaves it in the candidate: dropping it would invalidate a
             // model whose only deployment it is, and the free-pool hole it
             // leaves is a later stage's problem, not this one's.
-            None if free_pool(*after) => deferred.push(id.clone()),
-            None => {}
+            if free_pool(leg.billing) {
+                deferred.push((id.clone(), leg.billing));
+            }
+            continue;
+        };
+        if active.billing == leg.billing {
+            continue;
         }
+        if !active.same_supply(leg) {
+            return Err(format!(
+                "candidate leg {id} is a different leg from the active slot's leg {id}: the id was re-used after a nested leg was pruned, so the {} class is not this leg's to inherit",
+                name(active.billing)
+            )
+            .into());
+        }
+        if active.billing == Billing::Free && !leg.states_a_free_limit() {
+            return Err(format!(
+                "candidate leg {id} states no expiry, allowance or shared group, so its free class would have no limit: the billed regeneration dropped them and stage A does not invent a free claim"
+            )
+            .into());
+        }
+        changes.push((id.clone(), active.billing, leg.billing));
     }
     if changes.is_empty() {
         return Ok(Hold {
@@ -189,29 +264,37 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8]) -> Result<Hold> {
         .into_bytes();
 
     // Prove the rewrite did what the plan says, and that nothing else moved:
-    // every candidate leg reads its active class where the active slot has it
-    // and its own class where it does not.
-    let mut expected = candidate_classes;
+    // every leg keeps the supply it had, every candidate leg reads its active
+    // class where the active slot has it, and its own class where it does not.
+    let mut expected: BTreeMap<String, Billing> = candidate_legs
+        .iter()
+        .map(|(id, leg)| (id.clone(), leg.billing))
+        .collect();
     for (id, before, _) in &changes {
         expected.insert(id.clone(), *before);
     }
-    let held_classes =
-        classes(&bytes).map_err(|error| format!("held candidate configuration: {error}"))?;
+    let held_legs =
+        legs(&bytes).map_err(|error| format!("held candidate configuration: {error}"))?;
     for (id, planned) in &expected {
-        match held_classes.get(id) {
-            Some(class) if class == planned => {}
-            Some(class) => {
-                return Err(format!(
-                    "held leg {id} reads {} instead of {}",
-                    name(*class),
-                    name(*planned)
-                )
-                .into())
-            }
-            None => return Err(format!("the held candidate dropped leg {id}").into()),
+        let Some(held) = held_legs.get(id) else {
+            return Err(format!("the held candidate dropped leg {id}").into());
+        };
+        if &held.billing != planned {
+            return Err(format!(
+                "held leg {id} reads {} instead of {}",
+                name(held.billing),
+                name(*planned)
+            )
+            .into());
+        }
+        if candidate_legs
+            .get(id)
+            .is_some_and(|original| !original.same_supply(held))
+        {
+            return Err(format!("the hold changed the supply of leg {id}").into());
         }
     }
-    if held_classes.len() != expected.len() {
+    if held_legs.len() != expected.len() {
         return Err("the held candidate gained a deployment".into());
     }
     Ok(Hold {

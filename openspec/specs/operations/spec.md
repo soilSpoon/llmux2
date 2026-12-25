@@ -153,13 +153,21 @@ class differs from the class the active slot serves
 THEN `llmux2-deploy hold-drift` SHALL keep the active class for that
 deployment, so the following deploy needs no `--ack-billing-change`, and
 SHALL record the plan, the classes it read on both sides and the build inputs
-it consumed under the ops root before the slot is staged.
-A leg absent from the active slot that claims free capacity SHALL be recorded
-as `deferred_new_leg` and SHALL be left in the candidate rather than admitted
-or removed unreviewed, and a deployment the candidate no longer carries SHALL
-be left to the deploy gate, which compares only legs present on both sides. The
-step SHALL NOT synthesise an acknowledgement, and prune SHALL NOT stage a
-candidate whose hold step failed.
+it consumed under the ops root before the slot is staged. The class SHALL move
+only to the same supply: the importer renumbers legs on every run, so a leg
+whose base URL, upstream model or credential (or keyless provider) differs
+from the active slot's leg with that id SHALL stop the step before the
+candidate is written, rather than inherit a class under a re-used id. Holding a
+`free` class SHALL require the candidate leg to state the limit that makes it
+free — an `expires_at`, a quota allowance or a `shared_quota` — and the step
+SHALL stop rather than restore a free leg whose billed regeneration dropped
+them. A leg absent from the active slot that claims free capacity (`free` or
+`included`) SHALL be recorded as `deferred_new_leg` with the class it claims
+and SHALL be left in the candidate rather than admitted or removed unreviewed,
+and a deployment the candidate no longer carries SHALL be left to the deploy
+gate, which compares only legs present on both sides. The step SHALL NOT
+synthesise an acknowledgement, and prune SHALL NOT stage a candidate whose
+hold step failed.
 
 #### Scenario: Failed handoff before old-slot stop
 
@@ -1076,7 +1084,10 @@ row — this is how a site marks an emitted credential `disabled`), and SHALL
 never delete secrets
 the deployed config still references. Prune SHALL accept a retained export
 snapshot without refreshing it from OmniRoute. The import CLI SHALL use
-`LLMUX_IMPORT_SNAPSHOT` as its input path when `--input` is omitted. Prune
+`LLMUX_IMPORT_SNAPSHOT` as its input path when `--input` is omitted. When the
+site's supplemental importer options name the input with `--input`, prune SHALL
+record that file as the snapshot the hold step consumed instead of the
+environment default. Prune
 SHALL reserve `export.json` for the legacy transient export and reject a
 snapshot resolving to that file without deleting it. Prune SHALL clean up
 the transient export on every exit — success, failure, or abort — when

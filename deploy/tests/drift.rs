@@ -536,8 +536,8 @@ fn hold_restores_a_free_class_that_still_states_its_limit() {
     assert!(
         rows.iter().any(|row| row["action"] == "hold"
             && row["leg"] == "m-0"
-            && row["from"] == "billed"
-            && row["to"] == "free"),
+            && row["from"] == "free"
+            && row["to"] == "billed"),
         "the importer's claim was not recorded: {rows:?}"
     );
 }

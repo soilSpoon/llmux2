@@ -3,10 +3,11 @@
 //! prune deploy needs no `--ack-billing-change`, and record what was held,
 //! why it was seen that way, and which build inputs produced the candidate.
 //!
-//! Widening is never invented here. A new leg that claims free capacity and
-//! the active slot never carried is recorded, not admitted: stage A names the
-//! claim and leaves it in the candidate, because removing it would invalidate
-//! a model whose only deployment it is. Closing that hole is a later stage.
+//! Widening is never invented here. A new leg that claims free capacity (`free`
+//! or `included`) and the active slot never carried is recorded with the class
+//! it claims, not admitted: stage A names the claim and leaves it in the
+//! candidate, because removing it would invalidate a model whose only
+//! deployment it is. Closing that hole is a later stage.
 
 use crate::{billing, Result};
 use serde_json::{json, Value};
@@ -167,7 +168,7 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
     let mut untouched = 0;
     for (id, class) in &before {
         if live_classes.get(id) == Some(class)
-            && !held.deferred.iter().any(|deferred| deferred == id)
+            && !held.deferred.iter().any(|(deferred, _)| deferred == id)
         {
             untouched += 1;
         }
@@ -246,12 +247,13 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
         }));
     }
     // Recorded, not removed: stage A leaves a new free claim in the
-    // candidate and only names it for the review that still has to happen.
-    for id in &held.deferred {
+    // candidate and only names the class it claims for the review that still
+    // has to happen.
+    for (id, class) in &held.deferred {
         plan_rows.push(json!({
             "leg": id,
             "from": Value::Null,
-            "to": "free",
+            "to": billing::name(*class),
             "action": "deferred_new_leg",
             "reason_code": "unknown",
             "observed_at": inputs.observed_at,
@@ -302,10 +304,11 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
             .into());
         }
     }
-    for id in &held.deferred {
-        if written.get(id).map(|class| billing::name(*class)) != Some("free") {
+    for (id, class) in &held.deferred {
+        if written.get(id) != Some(class) {
             return Err(format!(
-                "recorded new free leg {id} is not left as a free leg in the candidate"
+                "recorded new {} leg {id} is not left with the class the candidate claims",
+                billing::name(*class)
             )
             .into());
         }
@@ -336,11 +339,12 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
             "held_config_sha256": held_sha256,
         }));
     }
-    for id in &held.deferred {
+    for (id, class) in &held.deferred {
         ledger.push(json!({
             "action": "deferred_new_leg",
             "run": plan_name,
             "leg": id,
+            "to": billing::name(*class),
             "reason_code": "unknown",
             "observed_at": inputs.observed_at,
             "held_config_sha256": held_sha256,
