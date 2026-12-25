@@ -1155,14 +1155,15 @@ fn run(options: &Options) -> Result<bool> {
             if last.saturating_sub(first) < gap_ms {
                 return false;
             }
-            // No buyer attempt anywhere: not just outside the recent-success
-            // window, but also inside the 404 window itself, or the two
-            // observations may describe different causes.
+            // No buyer attempt after the 404s began: buyer traffic during or
+            // after the window may be describing a different cause, so hold.
+            // An unknown window (a streak folded in from the shared ledger)
+            // keeps the older rule: any recent buyer request blocks death.
             buyer_success(
                 budget.get(lane.as_str()).unwrap_or(&Value::Null),
                 routed.get(lane.as_str()),
             )
-            .is_none_or(|at| at < first || at > last)
+            .is_none_or(|at| first > 0 && at < first)
         })
         .map(|(lane, _)| lane.clone())
         .collect();
