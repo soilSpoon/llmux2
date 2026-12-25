@@ -1056,6 +1056,12 @@ fn run(options: &Options) -> Result<bool> {
             end,
             result.as_ref().ok().and_then(retry_after),
         );
+        // Read the body before `entry` consumes the response: the same 404
+        // status means different things depending on who wrote the body.
+        let local_404 = result
+            .as_ref()
+            .ok()
+            .is_some_and(|response| gateway_local_404(&response.body));
         let entry = entry(&name, start, result, ok, "chat", !explicit);
         if entry["skipped"].is_string() {
             // Key-restricted models leave no evidence either way.
@@ -1064,11 +1070,7 @@ fn run(options: &Options) -> Result<bool> {
             // death evidence; the gateway's own "Unknown model" 404 means the
             // name left the declaration, so it clears the streak instead. A
             // success and every other status clear it too.
-            let provider_404 = entry["status"].as_u64() == Some(404)
-                && result
-                    .as_ref()
-                    .ok()
-                    .is_some_and(|response| !gateway_local_404(&response.body));
+            let provider_404 = entry["status"].as_u64() == Some(404) && !local_404;
             let count = if !provider_404 {
                 failures.remove(&lane);
                 0

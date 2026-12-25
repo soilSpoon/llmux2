@@ -408,11 +408,25 @@ from a model's `free` flag; sweep probes send `x-llmux-free-only`, under
 which billed legs are never candidates. Only an upstream's own
 model-not-found counts as dead evidence — a free-only request with no
 usable free leg answers 429, so cooling or rate-limited free legs and
-OmniRoute-only models are never pruned by the skip alone. One sweep
-sends one token-bearing request per free advertised model, so keep its
-cadence low; the curated `--models` pin on `llmux2-probe.service` never
-builds streaks for the long tail — the sweep is what feeds `--dead-file`
-for the full catalog.
+OmniRoute-only models are never pruned by the skip alone. Two 404s only
+confirm death when they are `--dead-min-gap-hours` apart (the shipped sweep
+passes 6, the binary default is 0 for the legacy pinned list) and no buyer
+attempt reached that lane inside the same window; two answers seconds apart
+may describe one outage. One sweep sends one token-bearing request per free
+advertised model, so keep its cadence low; the curated `--models` pin on
+`llmux2-probe.service` never builds streaks for the long tail — the sweep is
+what feeds `--dead-file` for the full catalog.
+
+The sweep's target set is the free lanes it can see *declared*, never the
+lanes that happen to be servable right now: the catalog's `billing = "free"`
+entries plus the free ids it remembers in `--targets-file`
+(`probe-sweep-targets.json`, rewritten each run — a lane the catalog marks
+billed leaves the set, a lane the catalog does not list at all stays).
+That is why a lane a 404 park or a PR #398 quarantine hid from `/v1/models`
+still gets its evidence collected instead of waiting for a buyer who will
+never come. `--sweep-max` (25) bounds one run: the coldest lanes (oldest
+buyer traffic, then name) go first and the rest report
+`skipped = "over_cap"`, so widening the set never widens the spend.
 
 `llmux2-prune.timer` (weekly) then re-runs the import with
 `--exclude-models dead-models.json` and deploys through `llmux2-deploy`, so

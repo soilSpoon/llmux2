@@ -8,5 +8,8 @@ WorkingDirectory=%h/llmux2
 # default. The sweep uses its own state file so the rotation cursor and the
 # curated --models pin on llmux2-probe.service are unaffected. --dead-file
 # feeds llmux-import --exclude-models (see llmux2-prune.service).
-ExecStart=%h/llmux2/bin/llmux2-probe --listen 127.0.0.1:8090 --sweep --state-file %h/llmux2/probe-sweep-state.json --dead-file %h/llmux2/dead-models.json
+# --targets-file remembers the free lanes the sweep has seen, so a lane a
+# 404 park or a quarantine hid from /v1/models keeps its evidence path;
+# --dead-min-gap-hours spreads two 404s far enough apart to mean death.
+ExecStart=%h/llmux2/bin/llmux2-probe --listen 127.0.0.1:8090 --sweep --state-file %h/llmux2/probe-sweep-state.json --targets-file %h/llmux2/probe-sweep-targets.json --dead-min-gap-hours 6 --dead-file %h/llmux2/dead-models.json
 UMask=0077
