@@ -162,9 +162,13 @@ legs, and writes `~/llmux2/billing-provenance.json`, a slot-bound copy,
 `~/llmux2/import-inputs.json` with the source snapshot, importer flags, overlay,
 dead list and importer binary hashes. The class belongs to the supply, not to
 the id: the importer renumbers legs on every run, so a matching id whose
-address, upstream model or credential differs is a different leg and the step
-refuses before it writes anything, rather than hand it the served class. A
-leg the active slot never carried that claims free capacity (`free` or
+address, upstream model or credential differs is a different leg. The step
+never hands it the served class: that lane keeps the class the candidate wrote
+and its own supply, is recorded as `unheld_needs_ack` with `reason_code`
+`supply_changed`, and the rest of the hold continues, because one re-used id
+must not discard the plan and ledger the other lanes need. The deploy gate
+demands `--ack-billing-change` for it, so prune still stops before the swap.
+A leg the active slot never carried that claims free capacity (`free` or
 `included`) is recorded as `deferred_new_leg` with the class it claims and
 left where the importer put it: this step neither admits nor removes an
 unreviewed claim, and closing that gap is a later stage. A leg whose active

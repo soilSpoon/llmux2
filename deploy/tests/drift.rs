@@ -1,8 +1,10 @@
 //! `llmux2-deploy hold-drift`: stage A of the billing drift design keeps the
-//! active class on every changed leg, so the deploy gate needs no
-//! acknowledgement, and records the plan, provenance and build inputs the
-//! later stages read. A hold that silently wrote nothing would also pass
-//! `prune`, so every assertion here reads the files the next stage reads.
+//! active class on a changed leg whose supply did not change, so the deploy
+//! gate needs no acknowledgement for it; a leg whose id now carries another
+//! supply keeps the candidate class and is left for an acknowledgement. The
+//! step records the plan, provenance and build inputs the later stages read.
+//! A hold that silently wrote nothing would also pass `prune`, so every
+//! assertion here reads the files the next stage reads.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -462,12 +464,14 @@ fn hold_drift_keeps_a_model_whose_only_leg_is_a_new_free_claim() {
 }
 
 #[test]
-fn hold_refuses_the_active_class_for_a_reused_leg_id() {
+fn hold_records_a_reused_leg_id_as_unheld_without_rewriting_it() {
     let fixture = Fixture::new();
     // A nested free leg died, so the importer renumbered the paid leg that
     // survived into its id: the id matches, the supply does not. Handing that
     // leg the free class would install a paid route as free supply before
-    // anyone reviewed it.
+    // anyone reviewed it. The lane keeps the class the importer wrote and its
+    // own supply, is recorded for the gate's acknowledgement, and the file is
+    // not rewritten at all.
     fixture.write(
         "llmux-a.toml",
         &leg(
@@ -492,23 +496,47 @@ fn hold_refuses_the_active_class_for_a_reused_leg_id() {
     );
     let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
     let output = fixture.run();
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success(),
-        "hold moved a free class onto a different leg: {stderr}"
-    );
-    assert!(
-        stderr.contains("m-0") && stderr.contains("different leg"),
-        "the refusal does not name the re-used id and the supply: {stderr}"
+        output.status.success(),
+        "one re-used id stopped the hold: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
         fs::read(fixture.root().join("llmux-next.toml")).unwrap(),
         candidate,
-        "a refused hold rewrote the candidate"
+        "the hold rewrote a lane it must leave for an acknowledgement"
     );
+    assert_eq!(
+        classes(&fixture.root().join("llmux-next.toml"))
+            .get("m-0")
+            .map(String::as_str),
+        Some("billed"),
+        "the re-used id was handed the served free class"
+    );
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 0, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 1, "summary: {summary}");
+    let rows = ledger(&fixture);
     assert!(
-        !fixture.root().join("billing-drift/ledger.jsonl").exists(),
-        "a refused hold wrote ledger rows"
+        rows.iter().any(|row| row["action"] == "unheld_needs_ack"
+            && row["leg"] == "m-0"
+            && row["from"] == "free"
+            && row["to"] == "billed"
+            && row["reason_code"] == "supply_changed"),
+        "the re-used id was not recorded as a supply change: {rows:?}"
+    );
+    let plan = plan(&fixture);
+    assert_eq!(plan["counts"]["unheld"], 1, "plan: {plan}");
+    assert_eq!(plan["counts"]["held"], 0, "plan: {plan}");
+    assert!(
+        plan["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["leg"] == "m-0"
+                && row["action"] == "unheld_needs_ack"
+                && row["reason_code"] == "supply_changed"),
+        "the plan did not record the re-used id as a supply change: {plan}"
     );
 }
 

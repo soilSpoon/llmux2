@@ -11,6 +11,11 @@
 //! candidate, because removing it would invalidate a model whose only
 //! deployment it is. Closing that hole is a later stage.
 //!
+//! A leg whose id now carries another supply is not this id's class to
+//! inherit: the hold leaves it at the class the importer wrote, records it for
+//! an acknowledgement with reason `supply_changed`, and keeps holding the rest,
+//! so one re-used id does not throw away the plan and ledger the others need.
+//!
 //! The hold also never undoes a change that would keep a class that may serve
 //! a free-only request on a leg the importer now says spends money. Such a leg
 //! is left as the importer wrote it, recorded as left for acknowledgement, and
@@ -274,16 +279,17 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
             "observed_at": inputs.observed_at,
         }));
     }
-    // Left for the gate: keeping the active class here would keep free-only
-    // traffic on a leg the importer now says spends money, so the change is
-    // recorded and the deploy gate asks for an acknowledgement for it.
-    for (id, from, to) in &held.unheld {
+    // Left for the gate: a leg the hold may not take back — its active class
+    // could carry free-only traffic the importer now bills, or its id now
+    // carries another supply — stays at the class the importer wrote and the
+    // deploy gate asks for an acknowledgement for it.
+    for unheld in &held.unheld {
         plan_rows.push(json!({
-            "leg": id,
-            "from": billing::name(*from),
-            "to": billing::name(*to),
+            "leg": unheld.id,
+            "from": billing::name(unheld.from),
+            "to": billing::name(unheld.to),
             "action": "unheld_needs_ack",
-            "reason_code": "unknown",
+            "reason_code": unheld.reason.code(),
             "observed_at": inputs.observed_at,
         }));
     }
@@ -325,11 +331,16 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
         let Some(active) = live_classes.get(id) else {
             continue;
         };
-        if let Some((_, _, claimed)) = held.unheld.iter().find(|(unheld, _, _)| unheld == id) {
+        if let Some(unheld) = held
+            .unheld
+            .iter()
+            .find(|unheld| unheld.id.as_str() == id.as_str())
+        {
+            let claimed = unheld.to;
             if class != claimed {
                 return Err(format!(
                     "leg {id} was left for acknowledgement and must read the importer's {}, but {} reads {}",
-                    billing::name(*claimed),
+                    billing::name(claimed),
                     inputs.config.display(),
                     billing::name(*class)
                 )
@@ -393,14 +404,14 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
             "held_config_sha256": held_sha256,
         }));
     }
-    for (id, from, to) in &held.unheld {
+    for unheld in &held.unheld {
         ledger.push(json!({
             "action": "unheld_needs_ack",
             "run": plan_name,
-            "leg": id,
-            "from": billing::name(*from),
-            "to": billing::name(*to),
-            "reason_code": "unknown",
+            "leg": unheld.id,
+            "from": billing::name(unheld.from),
+            "to": billing::name(unheld.to),
+            "reason_code": unheld.reason.code(),
             "observed_at": inputs.observed_at,
             "held_config_sha256": held_sha256,
         }));

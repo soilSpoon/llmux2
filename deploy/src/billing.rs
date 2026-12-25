@@ -177,12 +177,50 @@ fn admits_free_only(billing: Billing) -> bool {
     billing.eligible(true, true)
 }
 
+/// Why the hold left a leg at the class the importer wrote, for the
+/// acknowledgement the deploy gate will demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnheldReason {
+    /// The id now carries a supply the active slot's leg with that id does not
+    /// have: the importer renumbered surviving legs after a nested leg was
+    /// pruned, so the active class is not this leg's to inherit.
+    SupplyChanged,
+    /// The active class may serve a free-only request and the candidate says
+    /// one more request on this leg costs money. The importer records no
+    /// reason for that, so the code stays `unknown`, as it was before the two
+    /// cases could be told apart.
+    CostsMoney,
+}
+
+impl UnheldReason {
+    /// The `reason_code` the plan and ledger rows carry, so a reader can tell
+    /// a re-used id from a class that changed on the same supply.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::SupplyChanged => "supply_changed",
+            Self::CostsMoney => "unknown",
+        }
+    }
+}
+
+/// A leg the hold left at the class the importer wrote, with the active class
+/// and the candidate class, and why it was left: the deploy gate lists it and
+/// demands an acknowledgement, so the change is reviewed instead of undone.
+#[derive(Debug)]
+pub(crate) struct Unheld {
+    pub id: String,
+    pub from: Billing,
+    pub to: Billing,
+    pub reason: UnheldReason,
+}
+
 /// A held candidate: the classes the deploy gate will compare, plus what the
 /// hold changed so the plan and ledger can record it.
 #[derive(Debug)]
 pub(crate) struct Hold {
-    /// The candidate with every changed leg at its active class, or `None`
-    /// when nothing changed and the file must stay byte for byte.
+    /// The candidate with every changed leg the hold took back at its active
+    /// class, or `None` when nothing was rewritten and the file must stay
+    /// byte for byte. A leg left for an acknowledgement is not rewritten.
     pub bytes: Option<Vec<u8>>,
     /// Leg id, active class, candidate class before the hold.
     pub changes: Vec<(String, Billing, Billing)>,
@@ -190,12 +228,11 @@ pub(crate) struct Hold {
     /// claims. They are recorded and left in the candidate; stage A does not
     /// admit or remove them.
     pub deferred: Vec<(String, Billing)>,
-    /// Legs the hold left at the class the importer wrote, with the active
-    /// class and the candidate class: the active class may serve a free-only
-    /// request and the candidate says one more request on the leg costs
-    /// money. The deploy gate lists each of them and demands an
-    /// acknowledgement, so the change is reviewed instead of undone.
-    pub unheld: Vec<(String, Billing, Billing)>,
+    /// Legs the hold left at the class the importer wrote, so the deploy gate
+    /// lists each of them and demands an acknowledgement: the active class
+    /// may serve a free-only request and the candidate says one more request
+    /// on the leg costs money, or the id now carries a different supply.
+    pub unheld: Vec<Unheld>,
 }
 
 /// Stage A of the billing drift design: keep the active class on a leg whose
@@ -207,13 +244,16 @@ pub(crate) struct Hold {
 ///
 /// A class belongs to a supply, not to an id: the importer renumbers legs on
 /// every run, so a matching id whose upstream, address or credential changed
-/// is a different leg, and the hold refuses before anything is written. A
-/// free class also belongs to a leg the gateway would still treat as stating
-/// an allowance — a token or priced cap on the leg, on its credential, on its
-/// shared group or on the budget of its credit pool, and no expiry passed —
-/// because the billed regeneration drops the leg's own expiry and allowance
-/// with the class. `observed_at` is the instant the run recorded, so a rerun
-/// of the same observation decides the same way.
+/// is a different leg. The hold never hands such a leg the active class: it
+/// keeps the class the importer wrote, records it as left for an
+/// acknowledgement with reason `supply_changed`, and keeps holding the other
+/// legs, because one re-used id must not discard the plan and ledger the
+/// others still need. A free class also belongs to a leg the gateway would
+/// still treat as stating an allowance — a token or priced cap on the leg, on
+/// its credential, on its shared group or on the budget of its credit pool,
+/// and no expiry passed — because the billed regeneration drops the leg's own
+/// expiry and allowance with the class. `observed_at` is the instant the run
+/// recorded, so a rerun of the same observation decides the same way.
 ///
 /// The hold never puts a class that may serve a free-only request back on a
 /// leg the importer now says spends money. The configuration records no
@@ -251,7 +291,7 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
     };
     let mut changes: Vec<(String, Billing, Billing)> = Vec::new();
     let mut deferred: Vec<(String, Billing)> = Vec::new();
-    let mut unheld: Vec<(String, Billing, Billing)> = Vec::new();
+    let mut unheld: Vec<Unheld> = Vec::new();
     for (id, leg) in &candidate_legs {
         let Some(active) = live_legs.get(id) else {
             // A new leg the active slot never carried is not one of the
@@ -268,11 +308,18 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
             continue;
         }
         if !active.same_supply(leg) {
-            return Err(format!(
-                "candidate leg {id} is a different leg from the active slot's leg {id}: the id was re-used after a nested leg was pruned, so the {} class is not this leg's to inherit",
-                name(active.billing)
-            )
-            .into());
+            // The id now carries another supply: a nested leg was pruned and
+            // the importer renumbered the survivors. The active class belongs
+            // to the supply, not to the id, so this lane keeps the class the
+            // importer wrote and the gate asks for an acknowledgement. It must
+            // not stop the lanes that can still be held.
+            unheld.push(Unheld {
+                id: id.clone(),
+                from: active.billing,
+                to: leg.billing,
+                reason: UnheldReason::SupplyChanged,
+            });
+            continue;
         }
         if admits_free_only(active.billing) && leg.billing.spends_money() {
             // The importer's reading of the current evidence says one more
@@ -283,7 +330,12 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
             // an allowance proves nothing: the importer writes a credential's
             // daily token cap on paid accounts too. The leg stays as the
             // importer wrote it and the gate asks for an acknowledgement.
-            unheld.push((id.clone(), active.billing, leg.billing));
+            unheld.push(Unheld {
+                id: id.clone(),
+                from: active.billing,
+                to: leg.billing,
+                reason: UnheldReason::CostsMoney,
+            });
             continue;
         }
         if active.billing == Billing::Free {
@@ -349,8 +401,11 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
         .into_bytes();
 
     // Prove the rewrite did what the plan says, and that nothing else moved:
-    // every leg keeps the supply it had, every candidate leg reads its active
-    // class where the active slot has it, and its own class where it does not.
+    // every leg keeps the supply it had, every leg the hold took back reads
+    // its active class, and every leg the hold left — one the active slot
+    // never carried, or one left for an acknowledgement because its id now
+    // carries another supply or its candidate class costs money — reads the
+    // class the importer wrote.
     let mut expected: BTreeMap<String, Billing> = candidate_legs
         .iter()
         .map(|(id, leg)| (id.clone(), leg.billing))
