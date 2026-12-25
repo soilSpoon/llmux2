@@ -1077,3 +1077,133 @@ billing = \"billed\"
         );
     }
 }
+
+#[test]
+fn hold_records_lost_credentials_as_supply_changes_and_leaves_equal_classes_alone() {
+    let fixture = Fixture::new();
+    // The OCI census of 2026-12-26, shape 2: the serving slot's `vibe` lanes
+    // use the site credential `upstream-mistral-vibe`, and the regeneration
+    // carries no such credential, so 13 of them come back under the same id
+    // on the paid `upstream-eb94287c` and claim `billed`. The id matches, the
+    // supply does not. One more lane went billed -> free on the same paid
+    // credential, and one stayed billed on a credential that changed under a
+    // class that did not. The step must leave the 14 changed supplies at the
+    // class the importer wrote, record exactly those 14 for an
+    // acknowledgement, and not record the lane whose class did not change,
+    // because the gate asks for no acknowledgement there. The 13 duplicate
+    // `-1` siblings the regeneration dropped are gone, not changed.
+    const SITE: &str = "upstream-mistral-vibe";
+    const PAID: &str = "upstream-eb94287c";
+    let head = format!(
+        "[server]\n\n[[credentials]]\nkind = \"api_key\"\nid = \"{SITE}\"\nprovider = \"openai\"\nkey = \"test\"\n\n[[credentials]]\nkind = \"api_key\"\nid = \"{PAID}\"\nprovider = \"openai\"\nkey = \"test\"\n\n[[models]]\nname = \"vibe\"\naliases = []\n"
+    );
+    let lane = |id: &str, credential: &str, class: &str, extra: &str| {
+        format!(
+            "\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"https://api.mistral.ai/v1\"\nupstream_model = \"mistral-vibe\"\ncredential = \"{credential}\"\nbilling = \"{class}\"\n{extra}"
+        )
+    };
+    let free = "expires_at = 2027-01-01T00:00:00Z\nquota = { tpm = 1000 }\n";
+    let mut active = head.clone();
+    for i in 0..13 {
+        active.push_str(&lane(&format!("vibe-{i}"), SITE, "free", free));
+        active.push_str(&lane(&format!("vibe-{i}-1"), SITE, "free", free));
+    }
+    active.push_str(&lane("vibe-paid-0", SITE, "billed", ""));
+    active.push_str(&lane("vibe-steady-0", SITE, "billed", ""));
+    let mut candidate = head;
+    for i in 0..13 {
+        candidate.push_str(&lane(&format!("vibe-{i}"), PAID, "billed", ""));
+    }
+    candidate.push_str(&lane("vibe-paid-0", PAID, "free", free));
+    candidate.push_str(&lane("vibe-steady-0", PAID, "billed", ""));
+    fixture.write("llmux-a.toml", &active);
+    let imported = candidate.clone();
+    fixture.write("llmux-next.toml", &imported);
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "a lost credential stopped the whole hold: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("llmux-next.toml")).unwrap(),
+        imported,
+        "the hold rewrote a lane it must leave for an acknowledgement"
+    );
+    let written = classes(&fixture.root().join("llmux-next.toml"));
+    for i in 0..13 {
+        assert_eq!(
+            written.get(&format!("vibe-{i}")).map(String::as_str),
+            Some("billed"),
+            "the lost-credential lane was handed the served free class: {written:?}"
+        );
+    }
+    assert_eq!(
+        written.get("vibe-paid-0").map(String::as_str),
+        Some("free"),
+        "the billed -> free lane was handed the served billed class: {written:?}"
+    );
+    assert_eq!(
+        written.get("vibe-steady-0").map(String::as_str),
+        Some("billed"),
+        "the equal-class lane changed class: {written:?}"
+    );
+    let supply = supplies(&fixture.root().join("llmux-next.toml"));
+    for id in (0..13)
+        .map(|i| format!("vibe-{i}"))
+        .chain(["vibe-paid-0".to_owned(), "vibe-steady-0".to_owned()])
+    {
+        assert_eq!(
+            supply
+                .get(&id)
+                .map(|(_, _, credential)| credential.as_str()),
+            Some(PAID),
+            "the re-used id kept a credential that is not the candidate's: {supply:?}"
+        );
+    }
+
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 0, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 14, "summary: {summary}");
+    assert_eq!(summary["deferred_new_leg"], 0, "summary: {summary}");
+    assert_eq!(summary["changed"], 14, "summary: {summary}");
+
+    let plan = plan(&fixture);
+    assert_eq!(plan["counts"]["unheld"], 14, "plan: {plan}");
+    assert_eq!(plan["counts"]["held"], 0, "plan: {plan}");
+    assert_eq!(plan["counts"]["changed"], 14, "plan: {plan}");
+    let rows = plan["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 14, "plan rows: {plan}");
+    for row in rows {
+        assert_eq!(row["action"], "unheld_needs_ack", "plan row: {row}");
+        assert_eq!(row["reason_code"], "supply_changed", "plan row: {row}");
+        let leg = row["leg"].as_str().unwrap();
+        assert!(
+            leg != "vibe-steady-0" && !leg.ends_with("-1"),
+            "the plan counted a leg that is not a changed supply: {row}"
+        );
+    }
+    for i in 0..13 {
+        assert!(
+            rows.iter().any(|row| row["leg"] == format!("vibe-{i}")),
+            "the lost-credential lane is missing from the plan: {plan}"
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|row| row["leg"] == "vibe-paid-0" && row["to"] == "free"),
+        "the billed -> free lane is missing from the plan: {plan}"
+    );
+
+    let rows = ledger(&fixture);
+    assert_eq!(rows.len(), 14, "ledger rows: {rows:?}");
+    for row in &rows {
+        assert_eq!(row["action"], "unheld_needs_ack", "ledger row: {row}");
+        assert_eq!(row["reason_code"], "supply_changed", "ledger row: {row}");
+        let leg = row["leg"].as_str().unwrap();
+        assert!(
+            leg != "vibe-steady-0" && !leg.ends_with("-1"),
+            "the ledger counted a leg that is not a changed supply: {row}"
+        );
+    }
+}
