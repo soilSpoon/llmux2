@@ -11597,16 +11597,31 @@ async fn a_recovered_quarantine_keeps_the_providers_free_offer_deadline() {
         Some(deadline),
         "routing reads this row's deadline"
     );
-    // Past the deadline the leg is closed by it alone, with no park written.
+    // Past the deadline the leg is closed by that instant alone, with no
+    // park written: a park is a different fact, so the route's expiry and
+    // the availability are what may say it.
+    let lapsed_at = SystemTime::now() - Duration::from_secs(1);
     let mut lapsed = row;
-    lapsed.free_until = Some(SystemTime::now() - Duration::from_secs(1));
+    lapsed.free_until = Some(lapsed_at);
     let file = llmux_types::LegStateFile {
         leg: vec![lapsed],
         ..Default::default()
     };
     executor.sync_leg_state(&file);
-    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
-    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    assert_eq!(
+        executor.leg_expiry(&executor.cfg.deployments[0]),
+        Some(lapsed_at),
+        "the lapsed deadline is the route's close"
+    );
+    assert!(
+        !executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0),
+        "a route past its deadline takes no buyer"
+    );
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "an expiry is not a park"
+    );
 }
 
 /// A quarantine names no end a client could wait for: the only recovery is a
