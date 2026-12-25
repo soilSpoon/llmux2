@@ -11873,7 +11873,7 @@ async fn a_restart_keeps_a_refused_probes_window_on_a_quarantined_leg() {
         leg: vec![row],
         ..Default::default()
     };
-    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(file));
+    let rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(file));
     assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
     *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
     let before = adapter.calls.lock().unwrap().len();

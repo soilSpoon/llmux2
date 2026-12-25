@@ -3474,14 +3474,22 @@ impl Executor {
                 continue;
             }
             if row.quarantine {
-                // A quarantine parks buyers until a real success, in its own
-                // slot: the file's timed slot stays clear so the probe that
-                // can produce that success still reaches the leg.
+                // A quarantine parks buyers until a real success, and the
+                // open end that says so is what its slot gets. The row's own
+                // end, when it has one, is a refused probe's: taking it here
+                // would lift the buyers' block without a success. That end is
+                // the probe's gate alone, in the file's timed slot, exactly as
+                // a poll applies it.
                 binding
                     .quarantine_parked_until
-                    .store(until, Ordering::Relaxed);
+                    .store(epoch_nanos(park_until(None)), Ordering::Relaxed);
+                let refused_probe_window = if row.park_reason().is_some() {
+                    until
+                } else {
+                    0
+                };
+                Self::set_file_park(binding, refused_probe_window);
                 Self::seed_automatic_park(binding, row, &deployments[idx]);
-                Self::set_file_park(binding, 0);
                 continue;
             }
             Self::set_file_park(binding, until);
