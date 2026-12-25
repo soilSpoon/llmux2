@@ -27,6 +27,7 @@ struct Options {
     timeout: Duration,
     all_formats: bool,
     dead_after: usize,
+    dead_min_gap_hours: u64,
     dead_file: Option<PathBuf>,
     sweep: bool,
     probe_scarce: bool,
@@ -40,7 +41,7 @@ struct Options {
 }
 
 fn usage() -> &'static str {
-    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--budget-file PATH] [--recent-success-minutes N] [--daily-cap N] [--targets-file PATH] [--sweep-max N]"
+    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-min-gap-hours N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--budget-file PATH] [--recent-success-minutes N] [--daily-cap N] [--targets-file PATH] [--sweep-max N]"
 }
 fn display_args(args: &[OsString]) -> String {
     args.iter()
@@ -51,7 +52,7 @@ fn display_args(args: &[OsString]) -> String {
 fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         println!(
-            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\n--targets-file (default probe-targets.json next to --state-file) keeps the\nfree lanes a sweep has seen, so a lane a park or a quarantine hid from the\ncatalog is still probed. --sweep-max N (default 25, 0 disables) bounds the\ninference calls one sweep run makes.\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
+            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\n--dead-min-gap-hours N (default 0, no gap) requires N hours between the\nfirst and last qualifying 404 before a lane counts as dead, and no buyer\nattempt on that lane inside the same window; the scheduled sweep passes it\nso two 404s seconds apart cannot condemn a lane. A 404 counts only when the\ngateway passed it through from the provider: the gateway's own \"Unknown\nmodel\" 404 says the name is no longer declared, which is not death\nevidence.\n--targets-file (default probe-targets.json next to --state-file) keeps the\nfree lanes a sweep has seen, so a lane a park or a quarantine hid from the\ncatalog is still probed. --sweep-max N (default 25, 0 disables) bounds the\ninference calls one sweep run makes.\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
             usage()
         );
         return Ok(None);
@@ -69,6 +70,7 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
         timeout: Duration::from_secs(30),
         all_formats: false,
         dead_after: 2,
+        dead_min_gap_hours: 0,
         dead_file: None,
         sweep: false,
         probe_scarce: false,
@@ -134,6 +136,11 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
                     ));
                 }
                 options.all_formats = true;
+            }
+            "--dead-min-gap-hours" => {
+                options.dead_min_gap_hours = take(&mut index, flag)?.parse().map_err(|_| {
+                    "argument --dead-min-gap-hours: expected a whole number".to_string()
+                })?
             }
             "--dead-after" => {
                 options.dead_after = take(&mut index, flag)?
@@ -708,6 +715,20 @@ fn retry_after(response: &Response) -> Option<u64> {
         .and_then(|(_, value)| value.trim().parse().ok())
 }
 
+/// True when a 404 body is the gateway's own "Unknown model" answer, which
+/// says the name is no longer declared rather than that the provider does
+/// not serve it. Only the full signature counts; a provider body that merely
+/// reuses one of these fields stays evidence.
+fn gateway_local_404(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = &value["error"];
+    error["type"] == "invalid_request_error"
+        && error["code"] == "model_not_found"
+        && error["message"] == "Unknown model"
+}
+
 pub(crate) fn scarce_claude(model: &str) -> bool {
     model.to_ascii_lowercase().contains("claude")
 }
@@ -771,9 +792,6 @@ fn entry(
 }
 
 fn run(options: &Options) -> Result<bool> {
-    // Both flags are parsed now; the target widening and the run cap land in
-    // the next change. Reading them here keeps this step lint-clean.
-    let _ = (&options.targets_file, options.sweep_max);
     let mut checks = Vec::new();
     let start = Instant::now();
     let health = probe(options, None, "GET", "/healthz", None, None).map(|response| {
@@ -1042,18 +1060,34 @@ fn run(options: &Options) -> Result<bool> {
         if entry["skipped"].is_string() {
             // Key-restricted models leave no evidence either way.
         } else {
-            // Successes and transient failures alike break the consecutive
-            // 404 streak; only deterministic 404s accumulate.
-            let count = if ok || entry["status"].as_u64() != Some(404) {
+            // Only a 404 the gateway passed through from the provider is
+            // death evidence; the gateway's own "Unknown model" 404 means the
+            // name left the declaration, so it clears the streak instead. A
+            // success and every other status clear it too.
+            let provider_404 = entry["status"].as_u64() == Some(404)
+                && result
+                    .as_ref()
+                    .ok()
+                    .is_some_and(|response| !gateway_local_404(&response.body));
+            let count = if !provider_404 {
                 failures.remove(&lane);
                 0
             } else {
+                // The window of consecutive 404s is what later decides
+                // whether they were far enough apart, so keep both ends.
+                let first = failures
+                    .get(&lane)
+                    .and_then(|failure| failure["first_ms"].as_u64())
+                    .unwrap_or(end);
                 let count = failures
                     .get(&lane)
                     .and_then(|failure| failure["count"].as_u64())
                     .unwrap_or(0)
                     + 1;
-                failures.insert(lane.clone(), json!({"count": count, "status": 404}));
+                failures.insert(
+                    lane.clone(),
+                    json!({"count": count, "status": 404, "first_ms": first, "last_ms": end}),
+                );
                 count
             };
             observe(budget.get_mut(&lane).unwrap(), end, count);
@@ -1101,16 +1135,34 @@ fn run(options: &Options) -> Result<bool> {
     // model by its own name and its aliases by their target.
     // A lane buyers just used is alive whatever its streak says, even when
     // this run never visited it (a sweep skips billed lanes).
+    let gap_ms = options.dead_min_gap_hours.saturating_mul(3_600_000);
     let mut dead: Vec<String> = failures
         .iter()
-        .filter(|(_, failure)| {
-            failure["count"].as_u64().unwrap_or(0) >= options.dead_after as u64
-                && failure["status"].as_u64() == Some(404)
+        .filter(|(lane, failure)| {
+            if failure["count"].as_u64().unwrap_or(0) < options.dead_after as u64
+                || failure["status"].as_u64() != Some(404)
+            {
+                return false;
+            }
+            let (first, last) = (
+                failure["first_ms"].as_u64().unwrap_or(0),
+                failure["last_ms"].as_u64().unwrap_or(0),
+            );
+            // Two 404s closer together than the gap are one incident, not a
+            // confirmation: a provider can answer 404 briefly and recover.
+            if last.saturating_sub(first) < gap_ms {
+                return false;
+            }
+            // No buyer attempt anywhere: not just outside the recent-success
+            // window, but also inside the 404 window itself, or the two
+            // observations may describe different causes.
+            buyer_success(
+                budget.get(lane.as_str()).unwrap_or(&Value::Null),
+                routed.get(lane.as_str()),
+            )
+            .is_none_or(|at| at < first || at > last)
         })
         .map(|(lane, _)| lane.clone())
-        .filter(|lane| {
-            buyer_success(budget.get(lane).unwrap_or(&Value::Null), routed.get(lane)).is_none()
-        })
         .collect();
     dead.sort();
     if options.all_formats {
