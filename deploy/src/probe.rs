@@ -984,6 +984,24 @@ fn run(options: &Options) -> Result<bool> {
     // the alias nor carries over to the root.
     failures.retain(|name, _| lane_of(name) == *name);
     confirmed.retain(|name, _| lane_of(name) == *name);
+    // A serve another unit published lifts a confirmation older than it: the
+    // lane answered after we wrote it off, so keeping it in the dead file
+    // would prune a live model on the next import. Only a real provider
+    // answer counts; `not_found: 0` also describes the gateway's own
+    // "Unknown model", a 429 and a 500, so it is not a serve.
+    let revived: Vec<String> = confirmed
+        .iter()
+        .filter(|(lane, at)| {
+            budget
+                .get(lane.as_str())
+                .and_then(|shared| shared["served_ms"].as_u64())
+                .is_some_and(|served| served > at.as_u64().unwrap_or(0))
+        })
+        .map(|(lane, _)| lane.clone())
+        .collect();
+    for lane in revived {
+        confirmed.remove(&lane);
+    }
     let mut routed: HashMap<String, Vec<u64>> = HashMap::new();
     if !options.recent_success.is_zero() {
         let since = now_ms().saturating_sub(options.recent_success.as_millis() as u64);
@@ -1204,7 +1222,15 @@ fn run(options: &Options) -> Result<bool> {
                 );
                 count
             };
-            observe(budget.get_mut(&lane).unwrap(), end, count);
+            let lane_entry = budget.get_mut(&lane).unwrap();
+            if ok && !local_404 {
+                // Publish when a provider last answered here, so units that
+                // skip this lane this run can still lift an exclusion older
+                // than the answer. `observe`'s `not_found: 0` is not enough:
+                // the gateway's own 404, a 429 and a 500 publish that too.
+                lane_entry["served_ms"] = json!(end);
+            }
+            observe(lane_entry, end, count);
             observed.insert(lane.clone(), json!(end));
         }
         checks.push(entry);
