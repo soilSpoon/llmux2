@@ -2287,7 +2287,8 @@ fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
         ok_chat(),
     ]);
     let args = ["--sweep", "--sweep-max", "2", "--daily-cap", "0"];
-    sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    let first = sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    let state1 = fs::read_to_string(home.0.join("probe-sweep-state.json")).unwrap();
     // The lane the first run turned away answers a buyer between the runs.
     age_ledger(&home, 1);
     write_request_log(&home, &[routed("gamma", now_ms() - 60_000)]);
@@ -2299,7 +2300,8 @@ fn buyer_traffic_does_not_starve_a_capped_sweep_tail() {
     // gamma is proven alive by its buyer; zeta and eta still need a turn.
     let raw = gateway.chat_models();
     panic!(
-        "DIAG raw={raw:?} dedup={probed:?} state={} report={}",
+        "DIAG raw={raw:?} dedup={probed:?} state1={state1} first={} state2={} report={}",
+        summary(&first),
         fs::read_to_string(home.0.join("probe-sweep-state.json")).unwrap(),
         summary(&output)
     );
