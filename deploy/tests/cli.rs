@@ -1140,6 +1140,110 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
 }
 
 #[test]
+fn held_drift_still_makes_the_gate_demand_the_acknowledgment() {
+    let home = Home::new();
+    let root = home.0.join("llmux2");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(
+        root.join("active.json"),
+        b"{\"slot\":\"a\",\"listen\":\"127.0.0.1:8090\"}",
+    )
+    .unwrap();
+    fs::write(root.join("import.env"), b"IMPORT_FLAGS=()\n").unwrap();
+    fs::write(root.join("site.toml"), b"[server]\n").unwrap();
+    fs::write(root.join("export.snapshot.json"), b"{\"credentials\":[]}").unwrap();
+    fs::write(root.join("dead-models.json"), b"[]").unwrap();
+    fs::write(root.join("bin/llmux-import"), b"stub").unwrap();
+    home.systemctl("#!/bin/sh\ncase \"$2:$3\" in\nis-active:llmux2@a.service) echo active; exit 0;;\nis-active:llmux2@b.service) echo inactive; exit 3;;\nstart:llmux2@b.service) exit 4;;\nesac\n");
+    executable(
+        &root.join("bin/llmux-server"),
+        "#!/bin/sh\necho 127.0.0.1:8080\n",
+    );
+    let credential = "[[credentials]]\nkind = \"api_key\"\nid = \"runcrate\"\nprovider = \"openai\"\nkey = \"test\"\n";
+    let config = |reused_url: &str, reused_class: &str| {
+        format!(
+            "[server]\n\n{credential}\n[[models]]\nname = 'model'\naliases = []\n\n[[models.deployments]]\nid = 'reused-0'\nbase_url = '{reused_url}'\nupstream_model = 'u'\ncredential = 'runcrate'\nbilling = '{reused_class}'\n\n[[models.deployments]]\nid = 'steady-0'\nbase_url = 'http://127.0.0.1:9000'\nupstream_model = 'steady'\ncredential = 'runcrate'\nbilling = 'billed'\n"
+        )
+    };
+    fs::write(
+        root.join("llmux-a.toml"),
+        config("https://api.runcrate.ai/v1", "billed"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("llmux-next.toml"),
+        config(
+            "https://api.cloudflare.com/client/v4/accounts/a/ai/v1",
+            "free",
+        ),
+    )
+    .unwrap();
+    let config = root.join("llmux-next.toml");
+    let observe = |args: &[&str]| {
+        home.run(
+            false,
+            &[
+                "hold-drift",
+                "--config",
+                config.to_str().unwrap(),
+                "--observed-at",
+                "1766700000",
+                "--import-env",
+                root.join("import.env").to_str().unwrap(),
+                "--snapshot",
+                root.join("export.snapshot.json").to_str().unwrap(),
+                "--site",
+                root.join("site.toml").to_str().unwrap(),
+                "--dead-models",
+                root.join("dead-models.json").to_str().unwrap(),
+                "--importer",
+                root.join("bin/llmux-import").to_str().unwrap(),
+            ]
+            .iter()
+            .copied()
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>(),
+        )
+    };
+    // The hold leaves the re-used id as the importer wrote it; the deploy
+    // gate is the step that must refuse to stage it without an
+    // acknowledgement, and the untouched lane must not be part of that ask.
+    let output = observe(&[]);
+    assert!(
+        output.status.success(),
+        "hold-drift failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deploy = |acks: &[&str]| {
+        home.run(
+            false,
+            &["deploy"]
+                .iter()
+                .copied()
+                .chain(["--config", config.to_str().unwrap()])
+                .chain(acks.iter().copied())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let output = deploy(&[]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("reused-0: billed -> free"),
+        "the gate did not ask for the re-used id: {error}"
+    );
+    assert!(
+        !error.contains("steady-0"),
+        "the gate asked for a lane the hold never changed: {error}"
+    );
+    assert!(!root.join("llmux-b.toml").exists());
+    let output = deploy(&["--ack-billing-change=reused-0:billed:free"]);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(error.contains("systemctl start b failed"), "{error}");
+}
+
+#[test]
 fn cli_preserves_non_utf8_binary_and_config_paths() {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
     let home = Home::new();

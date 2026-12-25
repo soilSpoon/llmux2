@@ -144,6 +144,33 @@ fn classes(path: &Path) -> BTreeMap<String, String> {
     out
 }
 
+/// The supply each leg is, apart from the class: what a re-used id must not
+/// silently change. Read from the file the next stage will deploy.
+fn supplies(path: &Path) -> BTreeMap<String, (String, String, String)> {
+    let text = fs::read_to_string(path).unwrap();
+    let value: toml::Value = toml::from_str(&text).unwrap();
+    let mut out = BTreeMap::new();
+    for model in value.get("models").unwrap().as_array().unwrap() {
+        for leg in model.get("deployments").unwrap().as_array().unwrap() {
+            let field = |name: &str| {
+                leg.get(name)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            out.insert(
+                leg.get("id").unwrap().as_str().unwrap().to_owned(),
+                (
+                    field("base_url"),
+                    field("upstream_model"),
+                    field("credential"),
+                ),
+            );
+        }
+    }
+    out
+}
+
 fn sha256(path: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(fs::read(path).unwrap());
@@ -852,4 +879,173 @@ fn hold_leaves_an_owned_subscription_leg_the_importer_now_bills_for_acknowledgem
     );
     let plan = plan(&fixture);
     assert_eq!(plan["counts"]["unheld"], 1, "plan: {plan}");
+}
+
+#[test]
+fn hold_records_a_reused_leg_id_for_ack_and_still_holds_the_rest() {
+    let fixture = Fixture::new();
+    // The production shape of 2026-12-26: a nested free leg was pruned, the
+    // Cloudflare lane moved up onto `runcrate-gpt-oss-120b-0` and the paid
+    // runcrate lane moved down to `-1`. Both ids match the active slot and
+    // neither carries its supply any more, so neither class is theirs to
+    // inherit. The step must not hand `-0` the served `billed` class (that
+    // would install a free Cloudflare lane as paid supply) and must not stop
+    // the whole run because of one such lane: both are left as the importer
+    // wrote them, recorded for the gate's acknowledgement, and the unrelated
+    // hold and untouched lane go through.
+    let credentials = "\
+[[credentials]]
+kind = \"api_key\"
+id = \"runcrate\"
+provider = \"openai\"
+key = \"test\"
+
+[[credentials]]
+kind = \"api_key\"
+id = \"cloudflare\"
+provider = \"openai\"
+key = \"test\"
+
+";
+    let lanes =
+        |zero: (&str, &str, &str, &str), one: (&str, &str, &str, &str), other_zero: &str| {
+            format!(
+                "[server]\n\n{credentials}\
+[[models]]
+name = \"gpt-oss-120b\"
+aliases = []
+
+[[models.deployments]]
+id = \"runcrate-gpt-oss-120b-0\"
+base_url = \"{0}\"
+upstream_model = \"{1}\"
+credential = \"{2}\"
+billing = \"{3}\"
+
+[[models.deployments]]
+id = \"runcrate-gpt-oss-120b-1\"
+base_url = \"{4}\"
+upstream_model = \"{5}\"
+credential = \"{6}\"
+billing = \"{7}\"
+
+[[models]]
+name = \"other\"
+aliases = []
+
+[[models.deployments]]
+id = \"other-0\"
+base_url = \"http://127.0.0.1:9000\"
+upstream_model = \"upstream-other-0\"
+credential = \"runcrate\"
+billing = \"{other_zero}\"
+
+[[models.deployments]]
+id = \"other-1\"
+base_url = \"http://127.0.0.1:9001\"
+upstream_model = \"upstream-other-1\"
+credential = \"runcrate\"
+billing = \"billed\"
+",
+                zero.0, zero.1, zero.2, zero.3, one.0, one.1, one.2, one.3
+            )
+        };
+    const RUNCARTE: &str = "https://api.runcrate.ai/v1";
+    const RUNCARTE_MODEL: &str = "openai/gpt-oss-120b";
+    const CLOUDFLARE: &str = "https://api.cloudflare.com/client/v4/accounts/account/ai/v1";
+    const CLOUDFLARE_MODEL: &str = "@cf/openai/gpt-oss-120b";
+    // The active slot: the paid runcrate lane up at `-0`, the Cloudflare free
+    // lane down at `-1`; `other-0` was billed and `other-1` billed.
+    fixture.write(
+        "llmux-a.toml",
+        &lanes(
+            (RUNCARTE, RUNCARTE_MODEL, "runcrate", "billed"),
+            (CLOUDFLARE, CLOUDFLARE_MODEL, "cloudflare", "free"),
+            "billed",
+        ),
+    );
+    // The regeneration: Cloudflare free at `-0`, runcrate billed at `-1` — the
+    // ids moved, the supplies did not — while `other-0` came back free on the
+    // same supply (a hold the step may take) and `other-1` did not move.
+    let candidate = lanes(
+        (CLOUDFLARE, CLOUDFLARE_MODEL, "cloudflare", "free"),
+        (RUNCARTE, RUNCARTE_MODEL, "runcrate", "billed"),
+        "free",
+    );
+    fixture.write("llmux-next.toml", &candidate);
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "one re-used id stopped the whole hold: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The two re-used ids read the class the importer wrote, never the served
+    // class, and the supply the importer wrote — the Cloudflare lane keeps
+    // Cloudflare, the runcrate lane keeps runcrate.
+    let written = classes(&fixture.root().join("llmux-next.toml"));
+    assert_eq!(
+        written.get("runcrate-gpt-oss-120b-0").map(String::as_str),
+        Some("free"),
+        "the re-used id was handed the served class: {written:?}"
+    );
+    assert_eq!(
+        written.get("runcrate-gpt-oss-120b-1").map(String::as_str),
+        Some("billed"),
+        "the re-used id was handed the served class: {written:?}"
+    );
+    let supply = supplies(&fixture.root().join("llmux-next.toml"));
+    assert_eq!(
+        supply.get("runcrate-gpt-oss-120b-0"),
+        Some(&(
+            "https://api.cloudflare.com/client/v4/accounts/account/ai/v1".to_owned(),
+            "@cf/openai/gpt-oss-120b".to_owned(),
+            "cloudflare".to_owned()
+        )),
+        "the re-used id kept a supply that is not its own: {supply:?}"
+    );
+    // The rest still went through: the safe hold on `other-0` took back the
+    // served billed class, and the untouched lane was not touched.
+    assert_eq!(
+        written.get("other-0").map(String::as_str),
+        Some("billed"),
+        "the safe hold did not happen: {written:?}"
+    );
+    assert_eq!(
+        written.get("other-1").map(String::as_str),
+        Some("billed"),
+        "the untouched lane was rewritten: {written:?}"
+    );
+
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 1, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 2, "summary: {summary}");
+    assert_eq!(summary["deferred_new_leg"], 0, "summary: {summary}");
+
+    let plan = plan(&fixture);
+    let rows = plan["rows"].as_array().unwrap();
+    for id in ["runcrate-gpt-oss-120b-0", "runcrate-gpt-oss-120b-1"] {
+        assert!(
+            rows.iter().any(|row| row["leg"] == id
+                && row["action"] == "unheld_needs_ack"
+                && row["reason_code"] == "supply_changed"),
+            "the re-used id was not recorded for an ack as a supply change: {plan}"
+        );
+    }
+    assert!(
+        rows.iter().any(|row| row["leg"] == "other-0"
+            && row["action"] == "hold"
+            && row["from"] == "billed"
+            && row["to"] == "free"),
+        "the safe hold was not recorded: {plan}"
+    );
+    let rows = ledger(&fixture);
+    for id in ["runcrate-gpt-oss-120b-0", "runcrate-gpt-oss-120b-1"] {
+        assert!(
+            rows.iter().any(|row| row["leg"] == id
+                && row["action"] == "unheld_needs_ack"
+                && row["reason_code"] == "supply_changed"),
+            "the ledger has no supply change row for the re-used id: {rows:?}"
+        );
+    }
 }
