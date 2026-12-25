@@ -1256,7 +1256,9 @@ fn run(options: &Options) -> Result<bool> {
                 // the gateway's own 404, a 429 and a 500 publish that too.
                 lane_entry["served_ms"] = json!(end);
             }
-            let window = None::<(u64, u64)>;
+            let window = failures.get(&lane).and_then(|failure| {
+                Some((failure["first_ms"].as_u64()?, failure["last_ms"].as_u64()?))
+            });
             observe(lane_entry, end, count, window);
             observed.insert(lane.clone(), json!(end));
         }
