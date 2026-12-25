@@ -11540,6 +11540,75 @@ async fn a_probe_reaches_a_quarantined_leg_and_its_success_releases_it() {
     );
 }
 
+/// A recovery ends the park, not the provider's free-offer deadline. The
+/// discovery overlay's row is the only record of when this leg stops being
+/// free, and a row that also parks the leg must not take that deadline with
+/// it: after the release, the next poll publishes the leg without it and the
+/// route it should have closed at that instant stays open.
+#[tokio::test]
+async fn a_recovered_quarantine_keeps_the_providers_free_offer_deadline() {
+    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    let deadline = SystemTime::now() + Duration::from_secs(3600);
+    let mut row = llmux_types::LegRow::quarantined("dep0", "upstream", SystemTime::now());
+    row.free_until = Some(deadline);
+    std::fs::write(
+        &path,
+        llmux_types::LegStateFile {
+            leg: vec![row],
+            ..Default::default()
+        }
+        .to_toml(),
+    )
+    .unwrap();
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // One real success on the probe is the release.
+    assert_eq!(
+        executor
+            .execute(GatewayRequest {
+                probe: true,
+                ..request()
+            })
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep0"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    super::park_writes_idle(&path).await;
+    // The row the next poll reads is still the same leg and still carries the
+    // deadline the provider recorded.
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file
+        .leg("dep0")
+        .cloned()
+        .expect("the deadline keeps a row of its own");
+    assert_eq!(row.state, LegState::Active, "{row:?}");
+    assert_eq!(row.free_until, Some(deadline), "{row:?}");
+    assert!(row.park_reason().is_none(), "{row:?}");
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_expiry(&executor.cfg.deployments[0]),
+        Some(deadline),
+        "routing reads this row's deadline"
+    );
+    // Past the deadline the leg is closed by it alone, with no park written.
+    let mut lapsed = row;
+    lapsed.free_until = Some(SystemTime::now() - Duration::from_secs(1));
+    let file = llmux_types::LegStateFile {
+        leg: vec![lapsed],
+        ..Default::default()
+    };
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
 /// The repeat evidence is one upstream model's. A leg the file quarantines
 /// under a model it no longer sends is a corrected leg, and the correction
 /// is the recovery; the same row under the model it does send still parks.
