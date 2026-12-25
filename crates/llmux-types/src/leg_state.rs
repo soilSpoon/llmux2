@@ -1724,6 +1724,35 @@ mod tests {
     }
 
     #[test]
+    fn a_few_automatic_parks_end_on_a_served_request() {
+        // Only the parks this leg's own traffic wrote end on a success; every
+        // other park waits for the fact that wrote it. A variant that starts
+        // or stops ending that way shows up in this row first.
+        let table = [
+            (ParkReason::ModelMissing, true),
+            (ParkReason::Server5xx, true),
+            (ParkReason::FreeTierRefused, true),
+            (ParkReason::Balance402, true),
+            (ParkReason::Gone, false),
+            (ParkReason::PaidNow, false),
+            (ParkReason::Quota90, false),
+            (ParkReason::HourlyCap, false),
+            (ParkReason::Expired, false),
+            (ParkReason::Auth, false),
+            (ParkReason::SubscriptionOnly, false),
+            (ParkReason::CheckinRequired, false),
+            (ParkReason::CanonicalDrift, false),
+            (ParkReason::Allowance, false),
+            (ParkReason::Manual, false),
+            (ParkReason::CorrectionToFree, false),
+            (ParkReason::OutOfSubstitutionRange, false),
+        ];
+        for (reason, ends) in table {
+            assert_eq!(reason.ends_on_a_served_request(), ends, "{reason:?}");
+        }
+    }
+
+    #[test]
     fn a_quarantine_survives_a_timed_park_of_the_same_target_and_is_replaced_by_another() {
         // The same target's next automatic park keeps the quarantine, and
         // writes no end: the evidence that ended the window is the repeat
