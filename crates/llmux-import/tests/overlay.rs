@@ -348,6 +348,37 @@ fn a_relisted_id_does_not_lift_a_quarantine() {
     );
 }
 
+/// The scan's later free end revives the expiry park it wrote, but not a
+/// quarantine the marker sits on: the marker names no end, and only a
+/// request that served releases it. The scan clears the reason and leaves
+/// the leg parked behind the marker, so neither an operator's reviewed end
+/// nor a provider's extension hands a 404 leg back to buyers.
+#[test]
+fn a_later_free_end_does_not_lift_a_quarantine() {
+    let now = observed();
+    for (config_end, scan_end) in [(Some(at(3600)), None), (None, Some(at(3600)))] {
+        let mut leg = kilo_leg("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free");
+        leg.free_until = config_end;
+        let scan_row = match scan_end {
+            Some(end) => free_until(free("kimi/kimi-k3.1-pro:free"), end, "expiration_date"),
+            None => free("kimi/kimi-k3.1-pro:free"),
+        };
+        let mut prior = LegRow::quarantined("numes-kimi-k31-pro", "kimi/kimi-k3.1-pro:free", now);
+        prior.reason = Some(ParkReason::Expired);
+        let mut previous = LegStateFile::default();
+        previous.leg.push(prior);
+        let (file, diff) = reconcile_with_diff(&[leg], &[scan_row], &previous, now);
+        let row = file.leg("numes-kimi-k31-pro").expect("the marker stays");
+        assert_eq!(row.state, LegState::Parked, "{row:?}");
+        assert!(row.quarantine, "only a success ends the marker: {row:?}");
+        assert_eq!(row.reason, None, "the later end answers the expiry: {row:?}");
+        assert!(
+            !diff.iter().any(|d| matches!(d, OverlayDiff::Recovered { .. })),
+            "the leg is still hidden, so no recovery is reported: {diff:?}"
+        );
+    }
+}
+
 /// A free id that now costs money parks as `paid_now` until the price is
 /// zero again.
 #[test]
