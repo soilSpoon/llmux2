@@ -1894,3 +1894,88 @@ fn old_404s_of_a_name_that_became_an_alias_never_prune_it() {
     assert_eq!(dead_file(&home), json!([]));
     stop.send(()).unwrap();
 }
+
+// --- WO-LLMUX2-DEAD-FREE-PROBE-COVERAGE-20261225: evidence floor for a dead
+// free lane that no longer appears in the catalog (PR #398 design 5.1 D8) ---
+
+#[test]
+fn a_free_lane_hidden_from_the_catalog_is_still_swept_from_the_learned_targets() {
+    // A lane that a 404 park (or PR #398's quarantine) hid from the free-only
+    // catalog still has to be probed: otherwise its 404s never accumulate, the
+    // prune never sees it, and the buyer catalog keeps a dead id forever. The
+    // name was learned while it was still advertised, so --targets-file must
+    // keep it in the evidence set even though this catalog omits it.
+    let home = Home::new();
+    let targets = home.0.join("probe-targets.json");
+    fs::write(&targets, json!({"targets": ["omega"]}).to_string()).unwrap();
+    let catalog = Reply::json(
+        200,
+        json!({"object":"list","data":[{"id":"alpha","object":"model","billing":"billed"}]}),
+    );
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        catalog,
+        Reply::json(
+            404,
+            json!({"error":{"type":"not_found_error","message":"model does not exist"}}),
+        ),
+    ]);
+    let output = listen_flag(
+        &home,
+        &gateway,
+        &["--sweep", "--targets-file", &targets.to_string_lossy()],
+    );
+    assert_eq!(gateway.chat_models(), ["omega"], "{:?}", summary(&output));
+    assert_eq!(check(&summary(&output), "chat:omega")["status"], json!(404));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_gateway_unknown_model_404_is_not_dead_evidence() {
+    // The gateway's own "Unknown model" 404 says the name is no longer
+    // declared; it is not the provider saying "this model is not here".
+    // Counting it would prune a lane that only left the catalog or config.
+    let home = Home::new();
+    let unknown = || {
+        Reply::json(
+            404,
+            json!({"error":{"message":"Unknown model","type":"invalid_request_error","param":null,"code":"model_not_found"}}),
+        )
+    };
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        unknown(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        unknown(),
+    ]);
+    for _ in 0..2 {
+        let output = listen_flag(&home, &gateway, &["--models", "alpha", "--dead-after", "1"]);
+        assert_eq!(summary(&output)["dead"], json!([]), "{:?}", summary(&output));
+    }
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_sweep_probes_no_more_lanes_than_the_run_cap() {
+    // Widening the evidence set must not widen the provider spend: one run
+    // makes at most --sweep-max inference calls and reports the rest as
+    // `over_cap` instead of quietly probing every free lane.
+    let home = Home::new();
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        ok_chat(),
+    ]);
+    let output = listen_flag(&home, &gateway, &["--sweep", "--sweep-max", "1"]);
+    assert_eq!(gateway.chat_models(), ["alpha"], "{:?}", summary(&output));
+    let over_cap = summary(&output)["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["skipped"] == "over_cap")
+        .count();
+    assert_eq!(over_cap, 2, "{:?}", summary(&output));
+    stop.send(()).unwrap();
+}
