@@ -11857,6 +11857,82 @@ async fn a_probe_success_releases_a_quarantine_that_carries_a_refusal_deadline()
     assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
 }
 
+/// The release ends the marker, not a park another fact wrote on it. A scan
+/// records the price restriction on the row the marker is on, and its
+/// recovery is the price returning to zero, not a request that served: a
+/// probe success that lands before the gateway polls that record must not
+/// take it away, or free-only routing admits a model the catalog reports as
+/// priced.
+#[tokio::test]
+async fn a_probe_success_keeps_the_price_park_the_scan_wrote_on_the_marker() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    let marker = llmux_types::LegRow::quarantined("dep0", "upstream", SystemTime::now());
+    std::fs::write(
+        &path,
+        llmux_types::LegStateFile {
+            leg: vec![marker.clone()],
+            ..Default::default()
+        }
+        .to_toml(),
+    )
+    .unwrap();
+    let loaded = llmux_types::LegStateFile::load(&path).unwrap();
+    executor.sync_leg_state(&loaded);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The scan's write: the same target, the marker kept, the price park with
+    // its own signal (no end) merged onto the row. The gateway has not polled
+    // it yet, so its running state is still the marker alone.
+    let mut priced = marker;
+    priced.reason = Some(ParkReason::PaidNow);
+    priced.parked_until = None;
+    std::fs::write(
+        &path,
+        llmux_types::LegStateFile {
+            leg: vec![priced],
+            ..Default::default()
+        }
+        .to_toml(),
+    )
+    .unwrap();
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the probe reaches the marked leg"
+    );
+    super::park_writes_idle(&path).await;
+    // The success answers the marker; the price park waits for its own
+    // signal and stays on the row.
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file
+        .leg("dep0")
+        .cloned()
+        .expect("the price park survives the success");
+    assert_eq!(row.state, LegState::Parked, "{row:?}");
+    assert_eq!(row.park_reason(), Some(ParkReason::PaidNow), "{row:?}");
+    assert!(
+        !row.quarantine,
+        "the marker the success answers is gone: {row:?}"
+    );
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Parked),
+        "the price park still parks the leg"
+    );
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
 /// A restart reads the same two facts a poll applies: the marker parks buyers
 /// until a success, and the refused probe's own end gates the probe alone.
 /// Putting that end into the marker's slot would open the buyers' block
