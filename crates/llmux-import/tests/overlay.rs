@@ -371,9 +371,14 @@ fn a_later_free_end_does_not_lift_a_quarantine() {
         let row = file.leg("numes-kimi-k31-pro").expect("the marker stays");
         assert_eq!(row.state, LegState::Parked, "{row:?}");
         assert!(row.quarantine, "only a success ends the marker: {row:?}");
-        assert_eq!(row.reason, None, "the later end answers the expiry: {row:?}");
+        assert_eq!(
+            row.reason, None,
+            "the later end answers the expiry: {row:?}"
+        );
         assert!(
-            !diff.iter().any(|d| matches!(d, OverlayDiff::Recovered { .. })),
+            !diff
+                .iter()
+                .any(|d| matches!(d, OverlayDiff::Recovered { .. })),
             "the leg is still hidden, so no recovery is reported: {diff:?}"
         );
     }

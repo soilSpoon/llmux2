@@ -343,14 +343,13 @@ fn decide(
     // what it expired, and an undated scan states no expiry fact.
     // A legacy park with no recorded provider end carries no contrary
     // evidence. An expired park that does carry an end stays until a
-    // later end revives it.
+    // later end revives it. The revival is `lift`, the one ending every
+    // recovery path goes through: a later end is a scan fact, and the
+    // marker on this row ends only on a request that served.
     let recovery_free_until = leg.free_until.or(scan_free_until);
     let recovery_end_is_future = recovery_free_until.is_some_and(|end| end > now);
     if parked_reason == Some(ParkReason::Expired) && recovery_end_is_future {
-        diff.push(OverlayDiff::Recovered { id: leg.id.clone() });
-        next.state = LegState::Active;
-        next.reason = None;
-        next.parked_until = None;
+        lift(&mut next, diff);
     }
 
     // 3. A billing park from the scan (a 402): park with a lapse, never
