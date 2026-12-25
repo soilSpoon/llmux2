@@ -101,10 +101,11 @@ hold_args=(
     --dead-models "$dir/dead-models.json"
     --importer "$dir/bin/llmux-import"
 )
-[[ -f "$dir/import.env" ]] && hold_args+=(--import-env "$dir/import.env")
+if [[ -f "$dir/import.env" ]]; then
+    hold_args+=(--import-env "$dir/import.env")
+fi
 "$dir/bin/llmux2-deploy" "${hold_args[@]}"
 
 # A short canary window keeps the old slot sharing the port while the new
 # slot proves stable; a bad regenerated config never takes the port alone.
 "$dir/bin/llmux2-deploy" deploy --binary "$dir/bin/llmux-server" --config "$dir/llmux-next.toml" --canary 300
-

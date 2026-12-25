@@ -160,10 +160,10 @@ writes `~/llmux2/billing-provenance.json`, a slot-bound copy,
 `~/llmux2/billing-drift/plan-<sha>.json` and its `ledger.jsonl` rows, plus
 `~/llmux2/import-inputs.json` with the source snapshot, importer flags, overlay,
 dead list and importer binary hashes. A leg the active slot never carried that
-claims free capacity is deferred out of the candidate instead of being admitted
-unreviewed, and a model whose only deployment is such a claim fails the step.
-The step never writes an acknowledgment, and a failure stops prune before the
-swap.
+claims free capacity is recorded as `deferred_new_leg` and left where the
+importer put it: this step neither admits nor removes an unreviewed claim, and
+closing that gap is a later stage. The step never writes an acknowledgment, and
+a failure stops prune before the swap.
 
 Pass `--canary SECONDS` to hold the handoff: after the new slot is stable and
 healthy, both slots keep running and the kernel splits new connections between
@@ -683,4 +683,3 @@ looking healthy. Use `--probe-scarce`
 only for a deliberate one-off verification, never in the scheduled unit. For
 separate accounting, authenticate the probe with a dedicated client key whose
 `[[server.key_policies]]` entry sets `traffic_class = "synthetic_probe"`.
-

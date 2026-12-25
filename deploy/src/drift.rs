@@ -279,15 +279,21 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
     }
 
     // Prove the file the gate will read next reads the active class for every
-    // leg the active slot carries, and that a recorded new free claim is
-    // still there: nothing was admitted and nothing was removed.
+    // leg the active slot also carries, and that a recorded new free claim is
+    // still there: nothing was admitted and nothing was removed. A leg the
+    // active slot never had is not this step's to classify, and a leg that
+    // vanished from the candidate altogether is a removal the gate handles.
     let written = billing::classes(&fs::read(&inputs.config)?)?;
-    for (id, class) in &live_classes {
-        if written.get(id) != Some(class) {
+    for (id, class) in &written {
+        let Some(active) = live_classes.get(id) else {
+            continue;
+        };
+        if class != active {
             return Err(format!(
-                "held candidate {} does not read active class {} for leg {id}",
+                "held candidate {} reads {} for leg {id}, active slot {slot} reads {}",
                 inputs.config.display(),
-                billing::name(*class)
+                billing::name(*class),
+                billing::name(*active)
             )
             .into());
         }

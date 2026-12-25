@@ -172,9 +172,10 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8]) -> Result<Hold> {
             else {
                 continue;
             };
-            let Some(&(_, before, _)) = changes.iter().find(|(held, _, _)| held == &id) else {
+            let Some(change) = changes.iter().find(|(held, _, _)| held == &id) else {
                 continue;
             };
+            let before = change.1;
             if let Some(table) = leg.as_table_mut() {
                 table.insert(
                     "billing".to_owned(),

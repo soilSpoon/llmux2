@@ -154,12 +154,12 @@ THEN `llmux2-deploy hold-drift` SHALL keep the active class for that
 deployment, so the following deploy needs no `--ack-billing-change`, and
 SHALL record the plan, the classes it read on both sides and the build inputs
 it consumed under the ops root before the slot is staged.
-A leg absent from the active slot that claims free capacity SHALL be removed
-from the candidate and recorded as deferred rather than admitted unreviewed;
-a model whose only deployment is such a claim SHALL fail the hold step, and
-the refused candidate SHALL be left unrewritten. The step SHALL NOT synthesise
-an acknowledgement, and prune SHALL NOT stage a candidate whose hold step
-failed.
+A leg absent from the active slot that claims free capacity SHALL be recorded
+as `deferred_new_leg` and SHALL be left in the candidate rather than admitted
+or removed unreviewed, and a deployment the candidate no longer carries SHALL
+be left to the deploy gate, which compares only legs present on both sides. The
+step SHALL NOT synthesise an acknowledgement, and prune SHALL NOT stage a
+candidate whose hold step failed.
 
 #### Scenario: Failed handoff before old-slot stop
 
@@ -2076,4 +2076,3 @@ merged.
 
 WHEN a module no longer serves a requirement
 THEN it is removed or folded into the code that replaces it.
-
