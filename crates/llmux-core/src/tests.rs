@@ -11366,6 +11366,72 @@ async fn a_model_not_here_park_expires_and_the_leg_is_a_candidate_again() {
     );
 }
 
+/// A free leg that earns a second automatic missing-model park without
+/// having answered one request in between is not given another window: the
+/// leg state file says its last automatic park was never followed by a
+/// success, so the second park is a quarantine that ends only on a real
+/// success. The buyer listing and buyer routing lose the leg until that
+/// success arrives.
+#[tokio::test]
+async fn a_repeated_model_not_here_park_with_no_success_between_is_quarantined() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    // The first park is the timed park this unit already had, and it ends by itself.
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    let first = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        first
+            .leg("dep0")
+            .is_some_and(|row| row.parked_until.is_some()),
+        "the first park is timed: {first:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    // No request served the leg in between: the second park of the same model
+    // is a repeat with no success between the two.
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    let row = file.leg("dep0").expect("a quarantine row for the leg");
+    assert_eq!(row.state, LegState::Parked);
+    assert!(
+        row.parked_until.is_none(),
+        "a repeated park names no end to wait for: {row:?}"
+    );
+    assert_eq!(row.reason, None, "the file still names no reason: {row:?}");
+    assert_eq!(row.upstream_model.as_deref(), Some("upstream"));
+    // Past the first park's window again the leg stays out: only a real
+    // success ends a quarantine.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+    // A buyer request does not reach the quarantined leg.
+    let before = adapter.calls.lock().unwrap().len();
+    assert_eq!(
+        executor
+            .execute(request())
+            .await
+            .unwrap()
+            .deployment
+            .as_ref(),
+        "dep1"
+    );
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        before + 1,
+        "the quarantined leg sent nothing"
+    );
+}
+
 /// The catalog overlay registers a free leg at runtime from the provider's
 /// own list, so there is no config row for an operator to expire. When that
 /// leg answers the same plain 404 for a model the aggregator has stopped
