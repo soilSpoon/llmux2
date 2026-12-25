@@ -11,9 +11,9 @@ use bytes::Bytes;
 
 use super::{
     cache_seed_for_request, cool_credential, cool_deployment, deny_reason, draining_before_expiry,
-    effective_priority, fits_context, fits_output, hold_permit, index, materialize_attempt_request,
-    rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace, RoutedResponse,
-    FREE_5XX_PARK_AFTER, FREE_MODEL_MISSING_PARK_AFTER,
+    effective_priority, epoch_nanos, fits_context, fits_output, hold_permit, index,
+    materialize_attempt_request, rate_limited, skip_reason_log_key, Binding, Executor, RouteTrace,
+    RoutedResponse, FREE_5XX_PARK_AFTER, FREE_MODEL_MISSING_PARK_AFTER,
 };
 use crate::limits::{AdmissionDenial, CreditLedger, Permit};
 use crate::machine::{Built, Effect, Event, Outcome, State};
@@ -346,9 +346,20 @@ impl Executor {
                 let dep = &self.cfg.deployments[index(idx)];
                 dep.priority_boost_until.is_some() || draining_before_expiry(dep, now)
             });
+        // A probe is for the leg buyers cannot reach, and the day's order can
+        // put a healthy sibling ahead of it: the probe then succeeds on the
+        // sibling and no run produces the success the quarantine needs. So a
+        // probe orders itself by the quarantine, even when nothing else
+        // reorders.
+        let probe_quarantined = plan.req.probe
+            && self
+                .cfg
+                .deployment_candidates(model_idx)
+                .any(|idx| quarantine_in_force(&self.bindings[index(idx)], now));
         let (deployments, groups): (Vec<DeploymentIdx>, Vec<Range<usize>>) = if boosted
             || plan.billed_allowed
             || has_configured_upgrades
+            || probe_quarantined
             || (plan.req.free_only && order.has_unknown_free)
         {
             let mut legs: Vec<DeploymentIdx> = model
@@ -385,6 +396,10 @@ impl Executor {
                 } else {
                     None
                 };
+                // Only a probe reorders a quarantined leg to the front; a
+                // buyer request never reaches it anyway.
+                let quarantined =
+                    plan.req.probe && quarantine_in_force(&self.bindings[index(idx)], now);
                 // A free leg without a stated allowance remains visible, but
                 // ranks behind supply whose free allowance is known.
                 let unknown_free = plan.req.free_only
@@ -409,6 +424,7 @@ impl Executor {
                 if has_configured_upgrades {
                     if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                         (
+                            quarantined,
                             !exact.contains(&idx),
                             false,
                             !draining,
@@ -420,6 +436,7 @@ impl Executor {
                         )
                     } else {
                         (
+                            quarantined,
                             dep.billing != Billing::Free,
                             !exact.contains(&idx),
                             !draining,
@@ -433,6 +450,7 @@ impl Executor {
                 } else {
                     let billed = plan.billed_allowed && dep.billing == Billing::Billed;
                     (
+                        quarantined,
                         false,
                         false,
                         !draining,
@@ -466,6 +484,13 @@ impl Executor {
 /// A candidate the route rejects before the machine sees it, with the
 /// request-log key to record.
 struct Prefiltered(&'static str);
+
+/// Whether this leg's quarantine is in force: a repeated automatic
+/// missing-model park, which only a real success ends. It reads the
+/// quarantine's own slot, so no other park's deadline stands in for it.
+fn quarantine_in_force(binding: &Binding, now: SystemTime) -> bool {
+    binding.quarantine_parked_until.load(Ordering::Relaxed) > epoch_nanos(now)
+}
 
 /// The request-log key for a leg a free-only request may not use for
 /// billing: a leg the provider's meter prices although it is marked free
