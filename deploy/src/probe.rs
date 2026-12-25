@@ -984,6 +984,24 @@ fn run(options: &Options) -> Result<bool> {
             routed.entry(lane_of(&name)).or_default().extend(stamps);
         }
     }
+    // Death needs a longer view than the skip: the two 404s may be a week
+    // apart, and a buyer served between them proves the lane answered. Read
+    // from the oldest pending first 404, so that traffic is not invisible
+    // merely because it aged out of --recent-success-minutes.
+    let mut routed_death: HashMap<String, Vec<u64>> = HashMap::new();
+    if let Some(since) = failures
+        .values()
+        .filter(|failure| failure["status"].as_u64() == Some(404))
+        .filter_map(|failure| failure["first_ms"].as_u64())
+        .min()
+    {
+        for (name, stamps) in routed_since(&options.request_log, since) {
+            routed_death
+                .entry(lane_of(&name))
+                .or_default()
+                .extend(stamps);
+        }
+    }
     // A sweep spends its run cap on the coldest lanes first: the lane whose
     // buyer traffic is oldest (never served counts as oldest), then name order.
     let mut ordered: Vec<&String> = selected.iter().collect();
@@ -1197,13 +1215,24 @@ fn run(options: &Options) -> Result<bool> {
             }
             // No buyer attempt after the 404s began: buyer traffic during or
             // after the window may be describing a different cause, so hold.
-            // An unknown window (a streak folded in from the shared ledger)
-            // keeps the older rule: any recent buyer request blocks death.
-            buyer_success(
-                budget.get(lane.as_str()).unwrap_or(&Value::Null),
-                routed.get(lane.as_str()),
-            )
-            .is_none_or(|at| first > 0 && at < first)
+            // The window opens at the first 404, which can be far older than
+            // the skip window. An unknown window (a streak folded in from the
+            // shared ledger) keeps the older rule: any recent buyer request
+            // blocks death.
+            let served = if first > 0 {
+                routed_death
+                    .get(lane.as_str())
+                    .into_iter()
+                    .flatten()
+                    .any(|at| *at >= first)
+            } else {
+                buyer_success(
+                    budget.get(lane.as_str()).unwrap_or(&Value::Null),
+                    routed.get(lane.as_str()),
+                )
+                .is_some()
+            };
+            !served
         })
         .map(|(lane, _)| lane.clone())
         .collect();
