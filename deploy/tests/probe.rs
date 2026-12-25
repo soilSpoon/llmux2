@@ -2005,3 +2005,141 @@ fn a_pending_404_is_probed_even_when_a_buyer_was_served_recently() {
     assert_eq!(check(&summary(&output), "chat:alpha")["status"], json!(200));
     stop.send(()).unwrap();
 }
+
+#[test]
+fn a_buyer_success_between_two_404s_blocks_death() {
+    // Two 404s far enough apart confirm death only when nobody was served in
+    // between. The buyer at -3h sits outside the short recent-success skip
+    // window (60 minutes) but inside the window the 404s opened, so the
+    // confirmation lookup must read from the first 404, not from the skip
+    // window: pruning a lane that answered is worse than keeping a dead id.
+    let home = Home::new();
+    let now = now_ms();
+    fs::write(
+        home.state(),
+        json!({"next": 0, "failures": {"alpha": {
+            "count": 1, "status": 404,
+            "first_ms": now - 7 * HOUR_MS,
+            "last_ms": now - 7 * HOUR_MS
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    write_request_log(&home, &[routed("alpha", now - 3 * HOUR_MS)]);
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), not_found()]);
+    let output = budgeted(
+        &home,
+        &gateway,
+        &[
+            "--models",
+            "alpha",
+            "--daily-cap",
+            "0",
+            "--dead-after",
+            "2",
+            "--dead-min-gap-hours",
+            "6",
+        ],
+    );
+    assert_eq!(
+        summary(&output)["dead"],
+        json!([]),
+        "{:?}",
+        summary(&output)
+    );
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_confirmed_dead_lane_survives_a_gateway_local_404_after_prune() {
+    // Two provider 404s earn the exclusion. Prune then takes the name out of
+    // the declaration, so the next probe receives the gateway's own
+    // "Unknown model" answer: not death evidence, but it must not erase an
+    // exclusion that already exists either, or the snapshot import puts the
+    // dead model back and the lane oscillates prune/import forever.
+    let home = Home::new();
+    let pruned = || {
+        Reply::json(
+            200,
+            json!({"object":"list","data":[
+                {"id":"beta","object":"model","billing":"free"},
+                {"id":"gamma","object":"model","billing":"free"}
+            ]}),
+        )
+    };
+    let unknown = || {
+        Reply::json(
+            404,
+            json!({"error":{"message":"Unknown model","type":"invalid_request_error","param":null,"code":"model_not_found"}}),
+        )
+    };
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        models_reply(),
+        not_found(),
+        Reply::text(200, "ok"),
+        pruned(),
+        unknown(),
+    ]);
+    let args = ["--models", "alpha", "--daily-cap", "0", "--dead-after", "2"];
+    sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    assert_eq!(dead_file(&home), json!(["alpha"]));
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    assert_eq!(dead_file(&home), json!(["alpha"]), "{:?}", summary(&output));
+    stop.send(()).unwrap();
+}
+
+#[test]
+fn a_sweep_rotates_targets_beyond_the_run_cap_across_weekly_runs() {
+    // Six free lanes, a cap of two, and the sweep runs once a week: the lane
+    // budget frees between runs, so nothing but progress kept between runs can
+    // stop the first two names from taking every cap. Without it the tail of
+    // the target set is never probed at all.
+    let home = Home::new();
+    let catalog = || {
+        Reply::json(
+            200,
+            json!({"object":"list","data":[
+                {"id":"alpha","object":"model","billing":"free"},
+                {"id":"beta","object":"model","billing":"free"},
+                {"id":"gamma","object":"model","billing":"free"},
+                {"id":"delta","object":"model","billing":"free"},
+                {"id":"epsilon","object":"model","billing":"free"},
+                {"id":"zeta","object":"model","billing":"free"}
+            ]}),
+        )
+    };
+    let (gateway, stop) = Gateway::start(vec![
+        Reply::text(200, "ok"),
+        catalog(),
+        ok_chat(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        catalog(),
+        ok_chat(),
+        ok_chat(),
+        Reply::text(200, "ok"),
+        catalog(),
+        ok_chat(),
+        ok_chat(),
+    ]);
+    let args = ["--sweep", "--sweep-max", "2"];
+    for _ in 0..2 {
+        sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+        age_ledger(&home, 7 * 24);
+    }
+    let output = sweep_with(&home, &gateway, "probe-sweep-state.json", &args);
+    assert_eq!(output.status.code(), Some(0), "{:?}", summary(&output));
+    let mut probed = gateway.chat_models();
+    probed.sort_unstable();
+    probed.dedup();
+    assert_eq!(
+        probed,
+        ["alpha", "beta", "delta", "epsilon", "gamma", "zeta"]
+    );
+    stop.send(()).unwrap();
+}
