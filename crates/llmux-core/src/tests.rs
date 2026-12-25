@@ -11609,6 +11609,46 @@ async fn a_recovered_quarantine_keeps_the_providers_free_offer_deadline() {
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
 }
 
+/// A quarantine names no end a client could wait for: the only recovery is a
+/// success the health sweep has to produce, and no buyer can schedule that.
+/// Its untimed park is a ten-year instant internally, and handing that to a
+/// client as `Retry-After` is an instruction to stop calling the model.
+#[tokio::test]
+async fn a_quarantine_alone_gives_the_buyer_no_retry_after_hint() {
+    let (executor, _, _, _server) = fixture_full(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("model", &[0])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+    )
+    .await;
+    let file = llmux_types::LegStateFile {
+        leg: vec![llmux_types::LegRow::quarantined(
+            "dep0",
+            "upstream",
+            SystemTime::now(),
+        )],
+        ..Default::default()
+    };
+    executor.sync_leg_state(&file);
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    let Err(GatewayError::AllCandidatesExhausted { retry_after, .. }) =
+        executor.execute(request()).await
+    else {
+        panic!("the only leg is quarantined")
+    };
+    assert_eq!(
+        retry_after, None,
+        "no time-based recovery exists for quarantine: {retry_after:?}"
+    );
+}
+
 /// The repeat evidence is one upstream model's. A leg the file quarantines
 /// under a model it no longer sends is a corrected leg, and the correction
 /// is the recovery; the same row under the model it does send still parks.
