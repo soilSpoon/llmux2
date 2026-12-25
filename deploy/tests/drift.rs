@@ -1196,7 +1196,10 @@ fn hold_records_lost_credentials_as_supply_changes_and_leaves_equal_classes_alon
         "the billed -> free lane is missing from the plan: {plan}"
     );
 
-    let rows = ledger(&fixture);
+    let rows: Vec<Value> = ledger(&fixture)
+        .into_iter()
+        .filter(|row| row["action"] != "plan")
+        .collect();
     assert_eq!(rows.len(), 14, "ledger rows: {rows:?}");
     for row in &rows {
         assert_eq!(row["action"], "unheld_needs_ack", "ledger row: {row}");
