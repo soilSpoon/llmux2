@@ -2468,7 +2468,7 @@ fn a_billed_lane_the_sweep_skips_is_not_confirmed_from_the_shared_ledger() {
     // sweep has none of its own to keep the claim in date. A prune driven by
     // them removes a paid model from a catalog nobody here can probe back.
     let home = Home::new();
-    let (first, last) = (now_ms() - 8 * HOUR_MS, now_ms() - 1 * HOUR_MS);
+    let (first, last) = (now_ms() - 8 * HOUR_MS, now_ms() - HOUR_MS);
     seed_budget(
         &home,
         json!({"delta": {

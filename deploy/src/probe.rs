@@ -1088,11 +1088,17 @@ fn run(options: &Options) -> Result<bool> {
         });
     }
     let mut calls: usize = 0;
+    // Lanes the billed gate turns away this run. They were never called, so
+    // their only streak comes from the shared ledger, and that streak belongs
+    // to the unit which made the calls: it may confirm a free lane this run
+    // skipped for spacing, never a paid one.
+    let mut billed_skipped: HashSet<String> = HashSet::new();
     for model in ordered {
         let name = format!("chat:{model}");
         if options.sweep && !free.contains(model) && !learned.contains(model) {
             // Paid and quota-capped legs are never probed; a missing marker
             // counts as billed.
+            billed_skipped.insert(lane_of(model));
             checks.push(json!({
                 "name": name,
                 "ok": true,
@@ -1310,6 +1316,14 @@ fn run(options: &Options) -> Result<bool> {
     let mut dead: Vec<String> = failures
         .iter()
         .filter(|(lane, failure)| {
+            // A lane the billed gate skipped was not called here at all. Its
+            // folded streak is another unit's evidence, and the sweep has no
+            // probe of its own to keep it in date, so it never prunes a paid
+            // model. A free lane skipped for budget or spacing still confirms:
+            // the sweep is the unit that owns those lanes' evidence.
+            if billed_skipped.contains(lane.as_str()) {
+                return false;
+            }
             if failure["count"].as_u64().unwrap_or(0) < options.dead_after as u64
                 || failure["status"].as_u64() != Some(404)
             {
