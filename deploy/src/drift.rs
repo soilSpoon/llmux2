@@ -9,12 +9,12 @@
 //! candidate, because removing it would invalidate a model whose only
 //! deployment it is. Closing that hole is a later stage.
 //!
-//! The hold also never undoes a change that would keep free-only traffic on a
-//! leg the importer now says spends money. Such a leg is left as the importer
-//! wrote it, recorded as left for acknowledgement, and the deploy gate asks
-//! for it: the configuration records no evidence, so a hold cannot tell a
-//! reclassification our own rules caused from one an account that stopped
-//! being free caused.
+//! The hold also never undoes a change that would keep a class that may serve
+//! a free-only request on a leg the importer now says spends money. Such a leg
+//! is left as the importer wrote it, recorded as left for acknowledgement, and
+//! the deploy gate asks for it: the configuration records no evidence, so a
+//! hold cannot tell a reclassification our own rules caused from one an
+//! account that stopped being free caused.
 
 use crate::{billing, Result};
 use serde_json::{json, Value};

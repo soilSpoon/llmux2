@@ -162,6 +162,15 @@ fn free_pool(billing: Billing) -> bool {
     matches!(billing, Billing::Free | Billing::Included)
 }
 
+/// Whether a leg billed this way may serve a free-only request. This is the
+/// gateway's own question, asked with a key that opted in to owned
+/// subscriptions, so a class that can carry free-only traffic is placed by
+/// that answer rather than by a list of names: `free` and `included` always
+/// can, `owned_subscription` can for a key that opted in, and `billed` cannot.
+fn admits_free_only(billing: Billing) -> bool {
+    billing.eligible(true, true)
+}
+
 /// A held candidate: the classes the deploy gate will compare, plus what the
 /// hold changed so the plan and ledger can record it.
 #[derive(Debug)]
@@ -176,8 +185,8 @@ pub(crate) struct Hold {
     /// admit or remove them.
     pub deferred: Vec<(String, Billing)>,
     /// Legs the hold left at the class the importer wrote, with the active
-    /// class and the candidate class: the active class admits free-only
-    /// traffic and the candidate says one more request on the leg costs
+    /// class and the candidate class: the active class may serve a free-only
+    /// request and the candidate says one more request on the leg costs
     /// money. The deploy gate lists each of them and demands an
     /// acknowledgement, so the change is reviewed instead of undone.
     pub unheld: Vec<(String, Billing, Billing)>,
@@ -198,10 +207,10 @@ pub(crate) struct Hold {
 /// with the class. `observed_at` is the instant the run recorded, so a rerun
 /// of the same observation decides the same way.
 ///
-/// The hold never puts a class that admits free-only traffic back on a leg
-/// the importer now says spends money. The configuration records no evidence,
-/// so the hold cannot tell a reclassification our own rules caused from one
-/// an account that stopped being free caused, and an allowance proves
+/// The hold never puts a class that may serve a free-only request back on a
+/// leg the importer now says spends money. The configuration records no
+/// evidence, so the hold cannot tell a reclassification our own rules caused
+/// from one an account that stopped being free caused, and an allowance proves
 /// nothing: the importer writes a credential's daily token cap on paid
 /// accounts too. Such a leg is left as the importer wrote it, recorded, and
 /// the deploy gate asks for an acknowledgement for it.
@@ -257,10 +266,10 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
             )
             .into());
         }
-        if free_pool(active.billing) && leg.billing.spends_money() {
+        if admits_free_only(active.billing) && leg.billing.spends_money() {
             // The importer's reading of the current evidence says one more
             // request on this leg costs money, and the class the hold would
-            // put back admits free-only traffic. The hold cannot see the
+            // put back may serve a free-only request. The hold cannot see the
             // evidence, so it cannot tell a reclassification our own rules
             // caused from one an account that stopped being free caused, and
             // an allowance proves nothing: the importer writes a credential's

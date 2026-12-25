@@ -151,17 +151,27 @@ candidate. With no active slot, deployment SHALL not require a billing baseline.
 WHEN prune regenerates the candidate and an existing deployment's billing
 class differs from the class the active slot serves
 THEN `llmux2-deploy hold-drift` SHALL keep the active class for that
-deployment, so the following deploy needs no `--ack-billing-change`, and
-SHALL record the plan, the classes it read on both sides and the build inputs
-it consumed under the ops root before the slot is staged. The class SHALL move
-only to the same supply: the importer renumbers legs on every run, so a leg
-whose base URL, upstream model or credential (or keyless provider) differs
-from the active slot's leg with that id SHALL stop the step before the
-candidate is written, rather than inherit a class under a re-used id. Holding a
-`free` class SHALL require the candidate leg to state the limit that makes it
-free — an `expires_at`, a quota allowance or a `shared_quota` — and the step
-SHALL stop rather than restore a free leg whose billed regeneration dropped
-them. A leg absent from the active slot that claims free capacity (`free` or
+deployment where the active class cannot send a free-only request to a leg
+that now costs money, so the following deploy needs no
+`--ack-billing-change` for those legs, and SHALL record the plan, the classes
+it read on both sides and the build inputs it consumed under the ops root
+before the slot is staged. The class SHALL move only to the same supply: the
+importer renumbers legs on every run, so a leg whose base URL, upstream model
+or credential (or keyless provider) differs from the active slot's leg with
+that id SHALL stop the step before the candidate is written, rather than
+inherit a class under a re-used id. A leg whose active class may serve a
+free-only request (`free`, `included`, or `owned_subscription` for a key that
+opted in) and whose candidate class spends money (`billed`) SHALL NOT be put
+back: the configuration records no evidence of why the class changed, so the
+step SHALL leave the leg at the candidate class, record it as
+`unheld_needs_ack`, and let the deploy gate demand `--ack-billing-change` for
+it. Where the candidate class costs nothing per request, holding a `free`
+class SHALL require the candidate leg to state the allowance the gateway
+enforces — a token or priced cap on the leg, on its credential, on its shared
+group or on the budget of the credit pool it draws on, with no expiry already
+passed at the instant the run recorded; an expiry alone is not an allowance —
+and the step SHALL stop rather than restore a free leg whose regeneration
+dropped it. A leg absent from the active slot that claims free capacity (`free` or
 `included`) SHALL be recorded as `deferred_new_leg` with the class it claims
 and SHALL be left in the candidate rather than admitted or removed unreviewed,
 and a deployment the candidate no longer carries SHALL be left to the deploy
