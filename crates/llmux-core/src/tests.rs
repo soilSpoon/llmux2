@@ -11767,6 +11767,96 @@ async fn a_free_tier_402_on_a_probe_does_not_lift_the_quarantine() {
     assert!(!executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
 }
 
+/// A quarantine row that also carries the refused probe's own end is still
+/// this rule's row: the refusal merged onto the marker, it is not a person's
+/// decision. A success on its target therefore takes the row with it. A row
+/// no success can drop would rebuild the quarantine at the next poll and hide
+/// a healthy leg from every buyer for good.
+#[tokio::test]
+async fn a_probe_success_releases_a_quarantine_that_carries_a_refusal_deadline() {
+    let (mut executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    executor.free_model_missing_park = Duration::from_millis(400);
+    executor.ledger_recheck = Duration::from_millis(100);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llmux-leg-state.toml");
+    executor.set_leg_state_path(path.clone());
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    super::park_writes_idle(&path).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..FREE_MODEL_MISSING_PARK_AFTER {
+        one_refusal(&mut executor, &adapter, model_not_here()).await;
+    }
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Parked));
+    // The probe meets a free-tier refusal: the marker stays, and the refusal
+    // merged onto it states when the probe may try again.
+    adapter
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(UpstreamError::BalanceSpent {
+            subscription_only: false,
+            body: Bytes::from_static(
+                br#"{"error":{"code":400,"message":"..._free_tier_input_token_count, limit: 0"}}"#,
+            ),
+        });
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed.deployment.as_ref(), "dep1");
+    super::park_writes_idle(&path).await;
+    {
+        let row = llmux_types::LegStateFile::load(&path)
+            .unwrap()
+            .leg("dep0")
+            .cloned()
+            .expect("the refusal writes a row");
+        assert!(row.quarantine, "{row:?}");
+        assert!(
+            row.park_reason().is_some(),
+            "the refusal names its own family on the marker row: {row:?}"
+        );
+    }
+    // The refused window lapses, and the probe answers: that success is the
+    // release, marker and refused row alike.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    executor.sync_leg_state(&llmux_types::LegStateFile::load(&path).unwrap());
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let routed = executor
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep0",
+        "the probe produces the success that ends the quarantine"
+    );
+    assert_eq!(executor.leg_state("dep0"), Some(LegState::Active));
+    super::park_writes_idle(&path).await;
+    let file = llmux_types::LegStateFile::load(&path).unwrap();
+    assert!(
+        file.leg
+            .iter()
+            .all(|row| row.id != "dep0" || row.state != LegState::Parked),
+        "a success on the target drops the row it answers: {file:?}"
+    );
+    executor.sync_leg_state(&file);
+    assert_eq!(
+        executor.leg_state("dep0"),
+        Some(LegState::Active),
+        "the next poll does not rebuild the quarantine"
+    );
+    assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
+}
+
 /// The repeat evidence is one upstream model's. A leg the file quarantines
 /// under a model it no longer sends is a corrected leg, and the correction
 /// is the recovery; the same row under the model it does send still parks.
