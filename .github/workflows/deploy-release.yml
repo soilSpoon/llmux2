@@ -48,6 +48,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binutils
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          # Temporary: the release build that last succeeded used this Rust
+          # version. Unpin once the pinned zigbuild accepts rustc's flag.
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Install pinned zigbuild toolchain
         run: |
