@@ -1980,3 +1980,23 @@ fn a_sweep_probes_no_more_lanes_than_the_run_cap() {
     assert_eq!(over_cap, 2, "{:?}", summary(&output));
     stop.send(()).unwrap();
 }
+
+#[test]
+fn a_pending_404_is_probed_even_when_a_buyer_was_served_recently() {
+    // A buyer served by a healthy sibling leg proves the model answers, not
+    // that the leg a 404 parked (or a quarantine hid) came back. Skipping the
+    // probe on that buyer traffic leaves the unresolved leg without the only
+    // evidence that can reach it: its own attempt.
+    let home = Home::new();
+    fs::write(
+        home.state(),
+        json!({"next": 0, "failures": {"alpha": {"count": 1, "status": 404}}}).to_string(),
+    )
+    .unwrap();
+    write_request_log(&home, &[routed("alpha", now_ms() - 5 * 60_000)]);
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
+    let output = budgeted(&home, &gateway, &["--models", "alpha", "--daily-cap", "0"]);
+    assert_eq!(gateway.chat_models(), ["alpha"], "{:?}", summary(&output));
+    assert_eq!(check(&summary(&output), "chat:alpha")["status"], json!(200));
+    stop.send(()).unwrap();
+}
