@@ -1354,7 +1354,7 @@ impl Executor {
     /// file, through the writer and the merge rule the spent-balance row
     /// uses, so a shorter automatic park never replaces a longer one already
     /// in the file.
-    fn count_model_missing(
+    pub(crate) fn count_model_missing(
         &self,
         dep: &Deployment,
         binding: &Binding,

@@ -4234,14 +4234,14 @@ async fn binding_send_and_repair_share_the_observed_budget() {
         Duration::from_secs(86_400),
     );
     let first = binding.admit(0).expect("first send");
-    assert!(binding.admit_repair(0), "repair resend");
+    assert!(binding.admit_repair(0, false), "repair resend");
     drop(first);
     assert_eq!(
         binding.admit(0).err(),
         Some(limits::AdmissionDenial::ObservedQuota)
     );
     let now = Instant::now();
-    assert!(binding.available_at(now, 0) > now + Duration::from_secs(50));
+    assert!(binding.available_at(now, 0, false) > now + Duration::from_secs(50));
 }
 
 /// An explicit quota-exhaustion reset is recorded as an error-sourced empty
