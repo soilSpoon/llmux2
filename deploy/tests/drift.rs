@@ -802,3 +802,54 @@ fn hold_leaves_a_free_leg_the_importer_now_bills_for_acknowledgement() {
         "the plan did not record the leg left for acknowledgement: {plan}"
     );
 }
+
+#[test]
+fn hold_leaves_an_owned_subscription_leg_the_importer_now_bills_for_acknowledgement() {
+    let fixture = Fixture::new();
+    // An owned subscription is not free, but a free-only key that opted in
+    // routes to it, so putting the class back on a leg the importer now bills
+    // would send that traffic to an account that charges per request. The
+    // credential's cap proves nothing here either: the importer writes it on
+    // paid accounts too. The hold leaves the leg as the importer wrote it and
+    // the deploy gate asks for an acknowledgement for it.
+    let credential = "[[credentials]]\nkind = \"api_key\"\nid = \"c\"\nprovider = \"openai\"\nkey = \"test\"\nquota = { tpm = 1000 }\n";
+    let config = |class: &str| {
+        format!(
+            "[server]\n\n{credential}\n[[models]]\nname = \"m\"\naliases = []\n\n[[models.deployments]]\nid = \"m-0\"\nbase_url = \"https://free.example/v1\"\nupstream_model = \"u\"\ncredential = \"c\"\nbilling = \"{class}\"\n"
+        )
+    };
+    fixture.write("llmux-a.toml", &config("owned_subscription"));
+    fixture.write("llmux-next.toml", &config("billed"));
+    let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "hold-drift failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(fixture.root().join("llmux-next.toml")).unwrap(),
+        candidate,
+        "the hold rewrote a leg it must leave for acknowledgement"
+    );
+    assert_eq!(
+        classes(&fixture.root().join("llmux-next.toml"))
+            .get("m-0")
+            .map(String::as_str),
+        Some("billed"),
+        "the leg the importer bills was put back to owned_subscription"
+    );
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 0, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 1, "summary: {summary}");
+    let rows = ledger(&fixture);
+    assert!(
+        rows.iter().any(|row| row["action"] == "unheld_needs_ack"
+            && row["leg"] == "m-0"
+            && row["from"] == "owned_subscription"
+            && row["to"] == "billed"),
+        "the leg left for acknowledgement was not recorded: {rows:?}"
+    );
+    let plan = plan(&fixture);
+    assert_eq!(plan["counts"]["unheld"], 1, "plan: {plan}");
+}
