@@ -1508,13 +1508,19 @@ fn aliases_of_one_route_share_its_budget_and_evidence() {
 }
 
 /// Moves every recorded probe window `hours` into the past, as if the units
-/// had run that long ago; streak evidence is untouched.
+/// had run that long ago. The published 404 window ages with the units that
+/// published it; a streak a unit still holds in its own state does not.
 fn age_ledger(home: &Home, hours: u64) {
     let mut lanes = read_ledger(home);
     for lane in lanes.as_object_mut().unwrap().values_mut() {
         for window in lane["probes"].as_array_mut().into_iter().flatten() {
             for edge in window.as_array_mut().unwrap() {
                 *edge = json!(edge.as_u64().unwrap() - hours * HOUR_MS);
+            }
+        }
+        for key in ["first_ms", "last_ms"] {
+            if let Some(at) = lane[key].as_u64() {
+                lane[key] = json!(at.saturating_sub(hours * HOUR_MS));
             }
         }
     }
