@@ -194,9 +194,9 @@ fn plan(fixture: &Fixture) -> Value {
 }
 
 #[test]
-fn hold_drift_keeps_the_active_class_and_records_the_plan() {
+fn hold_drift_holds_what_is_safe_and_leaves_the_money_direction_for_an_ack() {
     let fixture = Fixture::new();
-    // a narrowed, b widened, c narrowed, d untouched.
+    // a: free -> billed, b: billed -> free, c: included -> billed, d: untouched.
     fixture.write(
         "llmux-a.toml",
         &limited_model(
@@ -228,42 +228,54 @@ fn hold_drift_keeps_the_active_class_and_records_the_plan() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // The gate compares these two files and demands an ack per difference;
-    // every leg must read as the active slot so the later deploy needs none.
-    assert_eq!(
-        classes(&fixture.root().join("llmux-next.toml")),
-        classes(&fixture.root().join("llmux-a.toml")),
-        "held candidate still differs from the active slot"
-    );
+    // b is the only change the hold may take back: its active class spends
+    // money, so keeping it cannot send free-only traffic anywhere new. For a
+    // and c the class the hold would put back admits free-only traffic and
+    // the importer says one more request on the leg costs money, so they stay
+    // as the importer wrote them and the gate asks for an acknowledgement.
+    let written = classes(&fixture.root().join("llmux-next.toml"));
+    for (id, class) in [
+        ("a", "billed"),
+        ("b", "billed"),
+        ("c", "billed"),
+        ("d", "billed"),
+    ] {
+        assert_eq!(
+            written.get(id).map(String::as_str),
+            Some(class),
+            "leg {id} reads the wrong class: {written:?}"
+        );
+    }
 
     let summary = summary(&output);
-    assert_eq!(summary["held"], 3, "summary: {summary}");
+    assert_eq!(summary["held"], 1, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 2, "summary: {summary}");
     assert_eq!(summary["deferred_new_leg"], 0, "summary: {summary}");
 
     let rows = ledger(&fixture);
-    assert_eq!(rows.len(), 4, "one plan row and three hold rows: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        4,
+        "one plan row, one hold row and two unheld rows: {rows:?}"
+    );
     assert_eq!(rows[0]["action"], "plan");
     let held: Vec<_> = rows
         .iter()
         .filter(|row| row["action"] == "hold")
         .map(|row| row["leg"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(held, vec!["a", "b", "c"], "held legs: {rows:?}");
-
-    let plans: Vec<_> = fs::read_dir(fixture.root().join("billing-drift"))
-        .unwrap()
-        .filter_map(|entry| {
-            let name = entry.unwrap().file_name().into_string().unwrap();
-            (name.starts_with("plan-") && name.ends_with(".json")).then_some(name)
-        })
+    assert_eq!(held, vec!["b"], "held legs: {rows:?}");
+    let unheld: Vec<_> = rows
+        .iter()
+        .filter(|row| row["action"] == "unheld_needs_ack")
+        .map(|row| row["leg"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(plans.len(), 1, "one plan file: {plans:?}");
-    let plan: Value = serde_json::from_str(
-        &fs::read_to_string(fixture.root().join("billing-drift").join(&plans[0])).unwrap(),
-    )
-    .unwrap();
+    assert_eq!(unheld, vec!["a", "c"], "legs left for an ack: {rows:?}");
+
+    let plan = plan(&fixture);
     assert_eq!(plan["counts"]["changed"], 3, "plan: {plan}");
-    assert_eq!(plan["counts"]["held"], 3, "plan: {plan}");
+    assert_eq!(plan["counts"]["held"], 1, "plan: {plan}");
+    assert_eq!(plan["counts"]["unheld"], 2, "plan: {plan}");
     assert_eq!(plan["counts"]["untouched"], 1, "plan: {plan}");
 }
 
@@ -476,9 +488,11 @@ fn hold_refuses_the_active_class_for_a_reused_leg_id() {
 #[test]
 fn hold_refuses_to_restore_a_free_class_that_states_no_limit() {
     let fixture = Fixture::new();
-    // The same supply, but the billed regeneration dropped the expiry the
-    // importer only stamps on a free leg. Holding the free class back would
-    // leave a free leg with no end and no allowance: unbounded free supply.
+    // The same supply, regenerated as `included`: one more request on it costs
+    // nothing, so the hold may consider keeping the free class, and it
+    // refuses because the regeneration dropped the expiry the importer only
+    // stamps on a free leg. Holding the free class back would leave a free
+    // leg with no end and no allowance: unbounded free supply.
     fixture.write(
         "llmux-a.toml",
         &leg(
@@ -492,7 +506,7 @@ fn hold_refuses_to_restore_a_free_class_that_states_no_limit() {
     );
     fixture.write(
         "llmux-next.toml",
-        &leg("m-0", "https://free.example/v1", "u", "c", "billed", ""),
+        &leg("m-0", "https://free.example/v1", "u", "c", "included", ""),
     );
     let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
     let output = fixture.run();
@@ -519,9 +533,9 @@ fn hold_refuses_to_restore_a_free_class_that_states_no_limit() {
 #[test]
 fn hold_restores_a_free_class_that_still_states_its_limit() {
     let fixture = Fixture::new();
-    // The billed copy still states the allowance the free class stands on, so
-    // the hold may keep the served class; it is a refusal of a missing limit,
-    // not of every narrowing.
+    // The regenerated leg costs nothing per request and still states the
+    // allowance the free class stands on, so the hold may keep the served
+    // class; it is a refusal of a missing limit, not of every change.
     let config = |class: &str| {
         leg(
             "m-0",
@@ -533,7 +547,7 @@ fn hold_restores_a_free_class_that_still_states_its_limit() {
         )
     };
     fixture.write("llmux-a.toml", &config("free"));
-    fixture.write("llmux-next.toml", &config("billed"));
+    fixture.write("llmux-next.toml", &config("included"));
     let output = fixture.run();
     assert!(
         output.status.success(),
@@ -550,7 +564,7 @@ fn hold_restores_a_free_class_that_still_states_its_limit() {
         rows.iter().any(|row| row["action"] == "hold"
             && row["leg"] == "m-0"
             && row["from"] == "free"
-            && row["to"] == "billed"),
+            && row["to"] == "included"),
         "the importer's claim was not recorded: {rows:?}"
     );
 }
@@ -601,11 +615,11 @@ fn hold_records_a_new_included_leg_as_included() {
 #[test]
 fn hold_keeps_a_free_class_whose_only_cap_is_on_its_credential() {
     let fixture = Fixture::new();
-    // The billed regeneration drops the leg's own expiry and quota, but the
+    // The regeneration drops the leg's own expiry and quota, but the
     // credential the leg runs on still states a token cap, and the gateway
     // enforces that cap for free-only traffic. A hold that reads only the leg
-    // row refuses here, so prune stops on every cycle for a leg that is in
-    // fact limited.
+    // row refuses here, so a leg that is in fact limited would stop prune on
+    // every cycle.
     let credential = "[[credentials]]\nkind = \"api_key\"\nid = \"c\"\nprovider = \"openai\"\nkey = \"test\"\nquota = { tpm = 1000 }\n";
     let config = |class: &str| {
         format!(
@@ -613,7 +627,7 @@ fn hold_keeps_a_free_class_whose_only_cap_is_on_its_credential() {
         )
     };
     fixture.write("llmux-a.toml", &config("free"));
-    fixture.write("llmux-next.toml", &config("billed"));
+    fixture.write("llmux-next.toml", &config("included"));
     let output = fixture.run();
     assert!(
         output.status.success(),
@@ -630,7 +644,7 @@ fn hold_keeps_a_free_class_whose_only_cap_is_on_its_credential() {
         rows.iter().any(|row| row["action"] == "hold"
             && row["leg"] == "m-0"
             && row["from"] == "free"
-            && row["to"] == "billed"),
+            && row["to"] == "included"),
         "the importer's claim was not recorded: {rows:?}"
     );
 }
@@ -641,8 +655,9 @@ fn hold_refuses_a_free_class_whose_only_limit_is_an_expiry() {
     // An expiry alone is not an allowance: the gateway offers a free leg to
     // free-only traffic only when a token or priced cap is stated on the leg,
     // on its credential, on its shared group or on the budget of the credit
-    // pool it draws on, and the expiry has not passed. The hold reads the same
-    // places, so an expiry-only leg is not one a free class can stand on.
+    // pool it draws on, and the expiry has not passed. The regenerated leg
+    // costs nothing per request, so the hold may consider keeping the free
+    // class, and it refuses because no cap is stated anywhere.
     let expiry = "expires_at = 2027-01-01T00:00:00Z\n";
     fixture.write(
         "llmux-a.toml",
@@ -650,7 +665,14 @@ fn hold_refuses_a_free_class_whose_only_limit_is_an_expiry() {
     );
     fixture.write(
         "llmux-next.toml",
-        &leg("m-0", "https://free.example/v1", "u", "c", "billed", expiry),
+        &leg(
+            "m-0",
+            "https://free.example/v1",
+            "u",
+            "c",
+            "included",
+            expiry,
+        ),
     );
     let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
     let output = fixture.run();
@@ -693,7 +715,7 @@ fn hold_refuses_a_free_class_whose_expiry_has_passed() {
             "https://free.example/v1",
             "u",
             "c",
-            "billed",
+            "included",
             expired,
         ),
     );
@@ -716,5 +738,67 @@ fn hold_refuses_a_free_class_whose_expiry_has_passed() {
     assert!(
         !fixture.root().join("billing-drift/ledger.jsonl").exists(),
         "a refused hold wrote ledger rows"
+    );
+}
+
+#[test]
+fn hold_leaves_a_free_leg_the_importer_now_bills_for_acknowledgement() {
+    let fixture = Fixture::new();
+    // The account stopped being free, so the importer reclassified the leg as
+    // billed. The credential's daily token cap stayed on the row, because the
+    // importer writes that cap on paid accounts too, and an allowance is not
+    // proof that a leg is free. Putting the free class back would keep
+    // free-only traffic on an account that now bills, so the hold leaves the
+    // leg as the importer wrote it and the deploy gate asks for an
+    // acknowledgement for it.
+    let credential = "[[credentials]]\nkind = \"api_key\"\nid = \"c\"\nprovider = \"openai\"\nkey = \"test\"\nquota = { tpm = 1000 }\n";
+    let config = |class: &str| {
+        format!(
+            "[server]\n\n{credential}\n[[models]]\nname = \"m\"\naliases = []\n\n[[models.deployments]]\nid = \"m-0\"\nbase_url = \"https://free.example/v1\"\nupstream_model = \"u\"\ncredential = \"c\"\nbilling = \"{class}\"\n"
+        )
+    };
+    fixture.write("llmux-a.toml", &config("free"));
+    fixture.write("llmux-next.toml", &config("billed"));
+    let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "hold-drift failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(fixture.root().join("llmux-next.toml")).unwrap(),
+        candidate,
+        "the hold rewrote a leg it must leave for acknowledgement"
+    );
+    assert_eq!(
+        classes(&fixture.root().join("llmux-next.toml"))
+            .get("m-0")
+            .map(String::as_str),
+        Some("billed"),
+        "the leg the importer bills was put back to free"
+    );
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 0, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 1, "summary: {summary}");
+    let rows = ledger(&fixture);
+    assert!(
+        rows.iter().any(|row| row["action"] == "unheld_needs_ack"
+            && row["leg"] == "m-0"
+            && row["from"] == "free"
+            && row["to"] == "billed"),
+        "the leg left for acknowledgement was not recorded: {rows:?}"
+    );
+    let plan = plan(&fixture);
+    assert_eq!(plan["counts"]["unheld"], 1, "plan: {plan}");
+    assert!(
+        plan["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["leg"] == "m-0"
+                && row["action"] == "unheld_needs_ack"
+                && row["to"] == "billed"),
+        "the plan did not record the leg left for acknowledgement: {plan}"
     );
 }
