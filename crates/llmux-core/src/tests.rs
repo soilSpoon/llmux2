@@ -11857,6 +11857,45 @@ async fn a_probe_success_releases_a_quarantine_that_carries_a_refusal_deadline()
     assert!(executor.deployment_available(DeploymentIdx(0), InboundFormat::OpenAiChat, 0));
 }
 
+/// A restart reads the same two facts a poll applies: the marker parks buyers
+/// until a success, and the refused probe's own end gates the probe alone.
+/// Putting that end into the marker's slot would open the buyers' block
+/// without a success, and would let the probe through before the refusal's
+/// window it was given.
+#[tokio::test]
+async fn a_restart_keeps_a_refused_probes_window_on_a_quarantined_leg() {
+    let (executor, adapter, _server) = free_leg_model_not_here_fixture().await;
+    let window = SystemTime::now() + Duration::from_secs(600);
+    let mut row = llmux_types::LegRow::quarantined("dep0", "upstream", SystemTime::now());
+    row.reason = Some(ParkReason::FreeTierRefused);
+    row.parked_until = Some(window);
+    let file = llmux_types::LegStateFile {
+        leg: vec![row],
+        ..Default::default()
+    };
+    let mut rebuilt = rebuild_executor_with_leg_state(&executor, &adapter, Some(file));
+    assert_eq!(rebuilt.leg_state("dep0"), Some(LegState::Parked));
+    *adapter.complete_body.lock().unwrap() = Some(usage_body(1));
+    let before = adapter.calls.lock().unwrap().len();
+    let routed = rebuilt
+        .execute(GatewayRequest {
+            probe: true,
+            ..request()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.deployment.as_ref(),
+        "dep1",
+        "the refused probe's window still gates the probe after a restart"
+    );
+    assert_eq!(
+        adapter.calls.lock().unwrap().len(),
+        before + 1,
+        "the quarantined leg sent nothing"
+    );
+}
+
 /// The repeat evidence is one upstream model's. A leg the file quarantines
 /// under a model it no longer sends is a corrected leg, and the correction
 /// is the recovery; the same row under the model it does send still parks.
