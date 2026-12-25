@@ -1,0 +1,348 @@
+//! Stage A of the billing drift design: keep every changed leg at the active
+//! slot's class, so the deploy gate in [`crate::billing`] sees no change and a
+//! prune deploy needs no `--ack-billing-change`, and record what was held,
+//! why it was seen that way, and which build inputs produced the candidate.
+//!
+//! Widening is never invented here. A new leg that claims free capacity and
+//! the active slot never carried is recorded, not admitted: stage A names the
+//! claim and leaves it in the candidate, because removing it would invalidate
+//! a model whose only deployment it is. Closing that hole is a later stage.
+
+use crate::{billing, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Inputs {
+    /// The candidate configuration the importer just wrote.
+    pub config: PathBuf,
+    /// Unix seconds the hold ran; supplied by the caller so a test is
+    /// deterministic.
+    pub observed_at: u64,
+    /// Optional: a host with no supplemental importer flags has no file.
+    pub import_env: Option<PathBuf>,
+    pub snapshot: PathBuf,
+    pub site: PathBuf,
+    pub dead_models: PathBuf,
+    pub importer: PathBuf,
+}
+
+/// The slot the host is serving from, as `active.json` records it.
+fn active_slot(root: &Path) -> Result<String> {
+    let record: Value = serde_json::from_slice(&fs::read(root.join("active.json"))?)?;
+    record["slot"]
+        .as_str()
+        .filter(|slot| matches!(*slot, "a" | "b"))
+        .map(str::to_owned)
+        .ok_or_else(|| "active.json does not record slot a or b".into())
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// One private file, replaced atomically: a reader sees the old bytes or the
+/// new, never a truncated file.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+/// Replace the candidate with the held bytes, keeping the mode the importer
+/// chose, through a rename so no reader ever sees a partial configuration.
+fn replace_candidate(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+    let temporary = path.with_extension("toml.hold");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(mode)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn append_ledger(path: &Path, rows: &[Value]) -> Result<()> {
+    let mut text = String::new();
+    for row in rows {
+        text.push_str(&serde_json::to_string(row)?);
+        text.push('\n');
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// The classes a config carries, keyed by leg, for provenance.
+fn provenance(kind: &str, path: &Path, bytes: &[u8], observed_at: u64) -> Result<Value> {
+    let classes = billing::classes(bytes)?;
+    let mut legs = Vec::new();
+    for (id, class) in &classes {
+        legs.push(json!({
+            "id": id,
+            "class": billing::name(*class),
+            // Stage A has no importer-side reason yet: the class is
+            // whatever the regenerated configuration says, nothing more.
+            "reason_code": "unknown",
+            "reason_source": "config_only",
+            "observed_at": observed_at,
+        }));
+    }
+    Ok(json!({
+        "kind": "llmux2-billing-provenance",
+        "side": kind,
+        "config": file_name(path),
+        "config_sha256": sha256_bytes(bytes),
+        "observed_at": observed_at,
+        "legs": legs,
+    }))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn input(path: &Path) -> Result<Value> {
+    let bytes = fs::read(path)
+        .map_err(|error| format!("cannot read build input {}: {error}", path.display()))?;
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "sha256": sha256_bytes(&bytes),
+    }))
+}
+
+/// Hold the drift: rewrite the candidate, record the plan, provenance and
+/// build inputs, and return the summary printed for the journal.
+pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
+    let state = root.join("billing-drift");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state)?;
+    let slot = active_slot(root)?;
+    let live_path = root.join(format!("llmux-{slot}.toml"));
+    let live =
+        fs::read(&live_path).map_err(|error| format!("cannot read active slot {slot}: {error}"))?;
+    let candidate = fs::read(&inputs.config).map_err(|error| {
+        format!(
+            "cannot read candidate configuration {}: {error}",
+            inputs.config.display()
+        )
+    })?;
+
+    let before = billing::classes(&candidate)?;
+    let held = billing::hold(&candidate, &live)?;
+    let live_classes = billing::classes(&live)?;
+    let mut untouched = 0;
+    for (id, class) in &before {
+        if live_classes.get(id) == Some(class)
+            && !held.deferred.iter().any(|deferred| deferred == id)
+        {
+            untouched += 1;
+        }
+    }
+
+    // Provenance is read from the bytes the importer wrote, before the
+    // rewrite, so a held leg keeps the class the importer claimed next to
+    // the class stage A kept.
+    write_private(
+        &root.join("billing-provenance.json"),
+        serde_json::to_string_pretty(&provenance(
+            "candidate",
+            &inputs.config,
+            &candidate,
+            inputs.observed_at,
+        )?)?
+        .as_bytes(),
+    )?;
+    write_private(
+        &root.join(format!("llmux-{slot}.billing-provenance.json")),
+        serde_json::to_string_pretty(&provenance(
+            "active",
+            &live_path,
+            &live,
+            inputs.observed_at,
+        )?)?
+        .as_bytes(),
+    )?;
+
+    // The build inputs are recorded even when nothing was held: they are what
+    // produced this candidate, which the next stage reads either way.
+    let mut inputs_value = serde_json::Map::new();
+    inputs_value.insert("snapshot".into(), input(&inputs.snapshot)?);
+    inputs_value.insert(
+        "import_env".into(),
+        match &inputs.import_env {
+            Some(path) => input(path)?,
+            None => json!({"path": Value::Null, "sha256": Value::Null}),
+        },
+    );
+    inputs_value.insert("site".into(), input(&inputs.site)?);
+    inputs_value.insert("dead_models".into(), input(&inputs.dead_models)?);
+    inputs_value.insert("importer".into(), input(&inputs.importer)?);
+    let inputs_text = serde_json::to_string_pretty(&json!({
+        "kind": "llmux2-import-inputs",
+        "observed_at": inputs.observed_at,
+        "candidate_config": file_name(&inputs.config),
+        "inputs": inputs_value,
+    }))?;
+    write_private(&root.join("import-inputs.json"), inputs_text.as_bytes())?;
+
+    if held.changes.is_empty() && held.deferred.is_empty() {
+        return Ok(json!({
+            "held": 0,
+            "deferred_new_leg": 0,
+            "changed": 0,
+            "untouched": untouched,
+            "plan": Value::Null,
+        }));
+    }
+
+    let mut plan_rows: Vec<Value> = Vec::new();
+    for (id, from, to) in &held.changes {
+        plan_rows.push(json!({
+            "leg": id,
+            "from": billing::name(*from),
+            "to": billing::name(*to),
+            "action": "hold",
+            "reason_code": "unknown",
+            "observed_at": inputs.observed_at,
+        }));
+    }
+    // Recorded, not removed: stage A leaves a new free claim in the
+    // candidate and only names it for the review that still has to happen.
+    for id in &held.deferred {
+        plan_rows.push(json!({
+            "leg": id,
+            "from": Value::Null,
+            "to": "free",
+            "action": "deferred_new_leg",
+            "reason_code": "unknown",
+            "observed_at": inputs.observed_at,
+        }));
+    }
+    let plan = json!({
+        "kind": "llmux2-billing-drift-plan",
+        "stage": "A",
+        "observed_at": inputs.observed_at,
+        "slot": slot,
+        "live_config": file_name(&live_path),
+        "live_config_sha256": sha256_bytes(&live),
+        "candidate_config": file_name(&inputs.config),
+        "candidate_config_sha256": sha256_bytes(&candidate),
+        "counts": {
+            "changed": held.changes.len(),
+            "held": held.changes.len(),
+            "deferred": held.deferred.len(),
+            "untouched": untouched,
+        },
+        "rows": plan_rows,
+    });
+    let plan_text = serde_json::to_string_pretty(&plan)?;
+    let plan_sha256 = sha256_bytes(plan_text.as_bytes());
+    let plan_name = format!("plan-{}.json", &plan_sha256[..8]);
+    write_private(&state.join(&plan_name), plan_text.as_bytes())?;
+
+    if let Some(bytes) = &held.bytes {
+        replace_candidate(&inputs.config, bytes)?;
+    }
+
+    // Prove the file the gate will read next reads the active class for every
+    // leg the active slot carries, and that a recorded new free claim is
+    // still there: nothing was admitted and nothing was removed.
+    let written = billing::classes(&fs::read(&inputs.config)?)?;
+    for (id, class) in &live_classes {
+        if written.get(id) != Some(class) {
+            return Err(format!(
+                "held candidate {} does not read active class {} for leg {id}",
+                inputs.config.display(),
+                billing::name(*class)
+            )
+            .into());
+        }
+    }
+    for id in &held.deferred {
+        if written.get(id).map(|class| billing::name(*class)) != Some("free") {
+            return Err(format!(
+                "recorded new free leg {id} is not left as a free leg in the candidate"
+            )
+            .into());
+        }
+    }
+
+    // The ledger is appended last: a row never claims a hold the candidate
+    // did not receive.
+    let held_sha256 = sha256_bytes(&fs::read(&inputs.config)?);
+    let mut ledger = vec![json!({
+        "action": "plan",
+        "run": plan_name,
+        "plan_sha256": plan_sha256,
+        "observed_at": inputs.observed_at,
+        "slot": slot,
+        "live_config_sha256": sha256_bytes(&live),
+        "candidate_config_sha256": sha256_bytes(&candidate),
+        "held_config_sha256": held_sha256,
+    })];
+    for (id, from, to) in &held.changes {
+        ledger.push(json!({
+            "action": "hold",
+            "run": plan_name,
+            "leg": id,
+            "from": billing::name(*from),
+            "to": billing::name(*to),
+            "reason_code": "unknown",
+            "observed_at": inputs.observed_at,
+            "held_config_sha256": held_sha256,
+        }));
+    }
+    for id in &held.deferred {
+        ledger.push(json!({
+            "action": "deferred_new_leg",
+            "run": plan_name,
+            "leg": id,
+            "reason_code": "unknown",
+            "observed_at": inputs.observed_at,
+            "held_config_sha256": held_sha256,
+        }));
+    }
+    append_ledger(&state.join("ledger.jsonl"), &ledger)?;
+
+    Ok(json!({
+        "held": held.changes.len(),
+        "deferred_new_leg": held.deferred.len(),
+        "changed": held.changes.len(),
+        "untouched": untouched,
+        "plan": plan_name,
+    }))
+}

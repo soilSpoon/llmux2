@@ -82,6 +82,29 @@ if ((${#IMPORT_FLAGS[@]})); then
     import_args+=("${IMPORT_FLAGS[@]}")
 fi
 "$dir/bin/llmux-import" "${import_args[@]}"
+
+# Hold every billing class that drifted from the served slot, so the deploy
+# gate needs no acknowledgement and a regenerated catalog is never admitted
+# with a class nobody reviewed. The step also records the held plan and the
+# build inputs it consumed; a failure stops the run before the swap.
+source_snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
+if use_legacy_export; then
+    source_snapshot="$dir/export.json"
+fi
+[[ -f "$source_snapshot" ]] || { echo "llmux2-prune: no import snapshot at $source_snapshot" >&2; exit 1; }
+hold_args=(
+    hold-drift
+    --config "$dir/llmux-next.toml"
+    --observed-at "$(date +%s)"
+    --snapshot "$source_snapshot"
+    --site "$dir/site.toml"
+    --dead-models "$dir/dead-models.json"
+    --importer "$dir/bin/llmux-import"
+)
+[[ -f "$dir/import.env" ]] && hold_args+=(--import-env "$dir/import.env")
+"$dir/bin/llmux2-deploy" "${hold_args[@]}"
+
 # A short canary window keeps the old slot sharing the port while the new
 # slot proves stable; a bad regenerated config never takes the port alone.
 "$dir/bin/llmux2-deploy" deploy --binary "$dir/bin/llmux-server" --config "$dir/llmux-next.toml" --canary 300
+

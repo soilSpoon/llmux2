@@ -1,6 +1,6 @@
 use crate::{
     alert::{self, Thresholds},
-    reload, Deployment, Host, ProbeModels, Result,
+    drift, reload, Deployment, Host, ProbeModels, Result,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -33,6 +33,7 @@ enum Action {
         key_file: PathBuf,
     },
     Status,
+    HoldDrift(drift::Inputs),
     Deploy {
         binary: Option<PathBuf>,
         config: Option<PathBuf>,
@@ -45,6 +46,7 @@ enum Action {
     },
     Help(String),
 }
+const HOLD_DRIFT_OPTIONS: &str = "[-h] --config CONFIG --observed-at SECONDS [--import-env PATH] --snapshot PATH --site PATH --dead-models PATH --importer PATH";
 const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX [--expected-active-alt-slot SLOT --expected-active-alt-binary-sha256 HEX --expected-active-alt-config-sha256 HEX]] [--allow-free-model-drop]";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,7 +60,7 @@ struct ExpectedActive {
 fn usage(tool: Tool) -> &'static str {
     match tool {
         Tool::Guard => "usage: llmux2-guard [-h]",
-        Tool::Deploy => "usage: llmux2-deploy [-h] {deploy,status} ...",
+        Tool::Deploy => "usage: llmux2-deploy [-h] {deploy,status,hold-drift} ...",
         Tool::Alert => "usage: llmux2-alert [-h] [--config CONFIG]",
         Tool::Reload => "usage: llmux2-reload [-h] --listen HOST:PORT --key-file PATH",
     }
@@ -171,9 +173,9 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let Some(command) = args.first() else {
         return Err("the following arguments are required: command".into());
     };
-    if command != "deploy" && command != "status" {
+    if command != "deploy" && command != "status" && command != "hold-drift" {
         return Err(format!(
-            "argument command: invalid choice: '{}' (choose from 'deploy', 'status')",
+            "argument command: invalid choice: '{}' (choose from 'deploy', 'status', 'hold-drift')",
             command.to_string_lossy()
         ));
     }
@@ -181,10 +183,10 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         return Ok(Action::Help(format!(
             "usage: llmux2-deploy {} {}\n",
             command.to_string_lossy(),
-            if command == "deploy" {
-                DEPLOY_OPTIONS
-            } else {
-                "[-h]"
+            match command.to_string_lossy().as_ref() {
+                "deploy" => DEPLOY_OPTIONS,
+                "hold-drift" => HOLD_DRIFT_OPTIONS,
+                _ => "[-h]",
             }
         )));
     }
@@ -197,6 +199,9 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
                 display_args(&args[1..])
             ))
         };
+    }
+    if command == "hold-drift" {
+        return parse_hold_drift(&args[1..]);
     }
     let mut binary = None;
     let mut config = None;
@@ -415,6 +420,94 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         expected_active,
     })
 }
+fn parse_hold_drift(args: &[OsString]) -> std::result::Result<Action, String> {
+    let mut config = None;
+    let mut observed_at = None;
+    let mut import_env = None;
+    let mut snapshot = None;
+    let mut site = None;
+    let mut dead_models = None;
+    let mut importer = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-h" || args[index] == "--help" {
+            return Ok(Action::Help(format!(
+                "usage: llmux2-deploy hold-drift {HOLD_DRIFT_OPTIONS}\n"
+            )));
+        }
+        let (flag, inline) = flag_value(args[index].as_bytes(), &args[index]);
+        let path = match flag.to_str() {
+            Some("--config") => &mut config,
+            Some("--import-env") => &mut import_env,
+            Some("--snapshot") => &mut snapshot,
+            Some("--site") => &mut site,
+            Some("--dead-models") => &mut dead_models,
+            Some("--importer") => &mut importer,
+            Some("--observed-at") => {
+                let value = flag_value_only(args, &mut index, flag, inline)?;
+                if observed_at.is_some() {
+                    return Err("duplicate argument".into());
+                }
+                observed_at = Some(
+                    value
+                        .to_str()
+                        .and_then(|text| text.parse::<u64>().ok())
+                        .ok_or_else(|| {
+                            format!(
+                                "argument --observed-at: invalid value: '{}'",
+                                value.to_string_lossy()
+                            )
+                        })?,
+                );
+                index += 1;
+                continue;
+            }
+            _ => {
+                return Err(format!(
+                    "unrecognized arguments: {}",
+                    display_args(&args[index..])
+                ))
+            }
+        };
+        if path.is_some() {
+            return Err("duplicate argument".into());
+        }
+        let value = flag_value_only(args, &mut index, flag, inline)?;
+        *path = Some(PathBuf::from(value));
+        index += 1;
+    }
+    Ok(Action::HoldDrift(drift::Inputs {
+        config: config
+            .ok_or("required: --config, --snapshot, --site, --dead-models, --importer")?,
+        observed_at: observed_at.ok_or("required: --observed-at")?,
+        import_env,
+        snapshot: snapshot
+            .ok_or("required: --config, --snapshot, --site, --dead-models, --importer")?,
+        site: site.ok_or("required: --config, --snapshot, --site, --dead-models, --importer")?,
+        dead_models: dead_models
+            .ok_or("required: --config, --snapshot, --site, --dead-models, --importer")?,
+        importer: importer
+            .ok_or("required: --config, --snapshot, --site, --dead-models, --importer")?,
+    }))
+}
+
+/// The value of one flag, advancing past it when it was given separately.
+fn flag_value_only<'a>(
+    args: &'a [OsString],
+    index: &mut usize,
+    flag: &OsStr,
+    inline: Option<&'a OsStr>,
+) -> std::result::Result<&'a OsStr, String> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    *index += 1;
+    args.get(*index)
+        .filter(|s| !s.as_bytes().starts_with(b"-"))
+        .map(OsString::as_os_str)
+        .ok_or_else(|| format!("argument {}: expected one argument", flag.to_string_lossy()))
+}
+
 fn flag_value<'a>(bytes: &'a [u8], arg: &'a OsString) -> (&'a OsStr, Option<&'a OsStr>) {
     bytes
         .iter()
@@ -462,6 +555,9 @@ fn execute(action: Action) -> Result<()> {
     lock.lock()?;
     let mut deployment = Deployment::new(root.clone(), Host::new(root.clone()));
     match action {
+        Action::HoldDrift(inputs) => {
+            println!("{}", serde_json::to_string(&drift::run(&root, &inputs)?)?);
+        }
         Action::Guard => deployment.guard()?,
         Action::Status => println!("{}", serde_json::to_string_pretty(&deployment.status()?)?),
         Action::Deploy {

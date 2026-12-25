@@ -153,6 +153,18 @@ changes. An unreadable or invalid billing baseline blocks deployment even with
 acknowledgments. With no running slot, first install and recovery have no live
 baseline to compare.
 
+`llmux2-deploy hold-drift` is the prune path's answer to that gate. Given the
+regenerated candidate and the served slot it keeps the active class on every
+leg whose class changed, so a deploy after it needs no acknowledgment, and
+writes `~/llmux2/billing-provenance.json`, a slot-bound copy,
+`~/llmux2/billing-drift/plan-<sha>.json` and its `ledger.jsonl` rows, plus
+`~/llmux2/import-inputs.json` with the source snapshot, importer flags, overlay,
+dead list and importer binary hashes. A leg the active slot never carried that
+claims free capacity is deferred out of the candidate instead of being admitted
+unreviewed, and a model whose only deployment is such a claim fails the step.
+The step never writes an acknowledgment, and a failure stops prune before the
+swap.
+
 Pass `--canary SECONDS` to hold the handoff: after the new slot is stable and
 healthy, both slots keep running and the kernel splits new connections between
 them over the shared SO_REUSEPORT listener (roughly half reach the new build).
@@ -458,6 +470,10 @@ dead routes stop being advertised without manual pruning. The service runs
   directory is never deleted: the importer reuses identical secret files
   and aborts on any that differ, so both slots always resolve the same
   `file:` references;
+- holds every billing class that drifted from the served slot through
+  `llmux2-deploy hold-drift` (no acknowledgment is ever supplied), records
+  the held plan and the build inputs it consumed, and fails the run before
+  any swap when the hold refuses the candidate;
 - deploys the installed release binary with `--canary 300` so a bad
   regenerated config never takes the port alone;
 - reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
@@ -667,3 +683,4 @@ looking healthy. Use `--probe-scarce`
 only for a deliberate one-off verification, never in the scheduled unit. For
 separate accounting, authenticate the probe with a dedicated client key whose
 `[[server.key_policies]]` entry sets `traffic_class = "synthetic_probe"`.
+

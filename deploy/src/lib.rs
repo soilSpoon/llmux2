@@ -2,6 +2,7 @@ pub mod alert;
 pub mod autodeploy;
 mod billing;
 mod cli;
+mod drift;
 mod handoff;
 mod host;
 pub mod reload;

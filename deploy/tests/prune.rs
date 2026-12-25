@@ -46,15 +46,11 @@ impl Fixture {
     }
 
     /// A deploy stub that logs every invocation, so a test can see whether
-    /// the hold step ran before the swap, and that writes the provenance the
-    /// hold step must have produced.
+    /// the hold step ran before the swap and what inputs prune gave it.
     fn deploy_stub(&self) {
         self.stub(
             "llmux2-deploy",
             r#"printf '%s\n' "$*" >> "$HOME/llmux2/deploy.log"
-if [[ "$1" == "hold-drift" ]]; then
-    printf '{"kind":"llmux2-billing-provenance","legs":[]}\n' > "$HOME/llmux2/billing-provenance.json"
-fi
 exit 0
 "#,
         );
@@ -117,11 +113,26 @@ fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
             "run did not deploy after the hold: {log}"
         );
     }
-    assert!(
-        dir.join("llmux-a.billing-provenance.json").exists(),
-        "the held provenance was not bound to the deployed slot"
-    );
-    assert!(dir.join("billing-drift/ledger.jsonl").exists());
+    // The hold can only bind the drift to the served slot if prune hands it
+    // every input the importer consumed; a missing flag fails the real step.
+    for (hold, _) in [(0, 1), (2, 3)] {
+        for (flag, path) in [
+            ("--config", dir.join("llmux-next.toml")),
+            ("--snapshot", snapshot.clone()),
+            ("--site", dir.join("site.toml")),
+            ("--dead-models", dir.join("dead-models.json")),
+            ("--importer", dir.join("bin/llmux-import")),
+            ("--import-env", dir.join("import.env")),
+        ] {
+            // A trailing space lets the last flag on the line match too; no
+            // path contains one, so a flag/value pair is unambiguous.
+            let line = format!("{} ", lines[hold]);
+            assert!(
+                line.contains(&format!(" {flag} {}", path.display())),
+                "hold step did not receive {flag}: {log}"
+            );
+        }
+    }
     assert!(!dir.join("keysync-ran").exists());
 }
 

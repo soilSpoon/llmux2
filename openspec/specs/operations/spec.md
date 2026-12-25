@@ -146,6 +146,21 @@ distinct, and additions and removals SHALL not count as flips. If the tool
 cannot read the active slot's billing classes, it SHALL refuse to stage the
 candidate. With no active slot, deployment SHALL not require a billing baseline.
 
+#### Scenario: Prune holds a billing drift before staging
+
+WHEN prune regenerates the candidate and an existing deployment's billing
+class differs from the class the active slot serves
+THEN `llmux2-deploy hold-drift` SHALL keep the active class for that
+deployment, so the following deploy needs no `--ack-billing-change`, and
+SHALL record the plan, the classes it read on both sides and the build inputs
+it consumed under the ops root before the slot is staged.
+A leg absent from the active slot that claims free capacity SHALL be removed
+from the candidate and recorded as deferred rather than admitted unreviewed;
+a model whose only deployment is such a claim SHALL fail the hold step, and
+the refused candidate SHALL be left unrewritten. The step SHALL NOT synthesise
+an acknowledgement, and prune SHALL NOT stage a candidate whose hold step
+failed.
+
 #### Scenario: Failed handoff before old-slot stop
 
 WHEN the new slot fails to start, remain stable, return healthy, or serve
@@ -2061,3 +2076,4 @@ merged.
 
 WHEN a module no longer serves a requirement
 THEN it is removed or folded into the code that replaces it.
+

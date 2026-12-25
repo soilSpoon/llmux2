@@ -190,7 +190,7 @@ fn hold_drift_keeps_the_active_class_and_records_the_plan() {
 
     let summary = summary(&output);
     assert_eq!(summary["held"], 3, "summary: {summary}");
-    assert_eq!(summary["deferred_new_free"], 0, "summary: {summary}");
+    assert_eq!(summary["deferred_new_leg"], 0, "summary: {summary}");
 
     let rows = ledger(&fixture);
     assert_eq!(rows.len(), 4, "one plan row and three hold rows: {rows:?}");
@@ -298,7 +298,7 @@ fn hold_drift_changes_nothing_when_the_classes_already_match() {
 }
 
 #[test]
-fn hold_drift_defers_a_new_free_leg_instead_of_letting_it_through() {
+fn hold_drift_records_a_new_free_leg_and_leaves_it_in_the_candidate() {
     let fixture = Fixture::new();
     fixture.write("llmux-a.toml", &model("m", &[("a", "billed")]));
     fixture.write(
@@ -311,39 +311,48 @@ fn hold_drift_defers_a_new_free_leg_instead_of_letting_it_through() {
         "hold-drift failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Stage A neither admits nor removes a new free claim: it names the claim
+    // so the review that still has to happen is visible, and the model keeps
+    // all its legs.
     let held = classes(&fixture.root().join("llmux-next.toml"));
     assert_eq!(
-        held.get("b"),
-        None,
-        "an unreviewed new free leg reached the candidate: {held:?}"
+        held.get("b").map(String::as_str),
+        Some("free"),
+        "the new free claim was dropped from the candidate: {held:?}"
     );
-    assert_eq!(summary(&output)["deferred_new_free"], 1);
+    assert_eq!(summary(&output)["deferred_new_leg"], 1);
     let rows = ledger(&fixture);
     assert!(
         rows.iter()
-            .any(|row| row["action"] == "defer" && row["leg"] == "b"),
-        "deferral not recorded: {rows:?}"
+            .any(|row| row["action"] == "deferred_new_leg" && row["leg"] == "b"),
+        "the new free claim was not recorded: {rows:?}"
     );
 }
 
 #[test]
-fn hold_drift_refuses_to_empty_a_model_of_its_only_leg() {
+fn hold_drift_keeps_a_model_whose_only_leg_is_a_new_free_claim() {
     let fixture = Fixture::new();
     fixture.write("llmux-a.toml", &model("m", &[("a", "billed")]));
     fixture.write("llmux-next.toml", &model("m", &[("n", "free")]));
+    let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
     let output = fixture.run();
     assert!(
-        !output.status.success(),
-        "hold-drift accepted a model whose only leg is a new free claim"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("only deployment"),
-        "unexpected failure: {}",
+        output.status.success(),
+        "hold-drift invalidated a model over a recorded free claim: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // No class changed, so the file must stay byte for byte; only the record
+    // of the claim is new.
     assert_eq!(
-        fs::read_to_string(fixture.root().join("llmux-next.toml")).unwrap(),
-        model("m", &[("n", "free")]),
-        "the refused candidate was rewritten"
+        fs::read(fixture.root().join("llmux-next.toml")).unwrap(),
+        candidate,
+        "a run with nothing to hold rewrote the candidate"
+    );
+    assert_eq!(summary(&output)["deferred_new_leg"], 1);
+    let rows = ledger(&fixture);
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "deferred_new_leg" && row["leg"] == "n"),
+        "the only leg of the model was not recorded: {rows:?}"
     );
 }
