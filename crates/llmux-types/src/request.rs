@@ -136,6 +136,12 @@ fn is_role_only(choice: &serde_json::Value) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,8 +179,3 @@ mod tests {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-}
