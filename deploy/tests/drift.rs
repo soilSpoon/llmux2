@@ -250,7 +250,24 @@ fn hold_drift_records_provenance_and_build_inputs() {
         assert_eq!(legs.len(), 1, "{name}: {provenance}");
         assert_eq!(legs[0]["id"], "a", "{name}: {provenance}");
         assert_eq!(legs[0]["reason_code"], "unknown", "{name}: {provenance}");
+        // Both sides now read the active class, so the record has to say so:
+        // a provenance file that still claimed the importer's class would not
+        // bind to the config a reader opens next to it.
+        assert_eq!(
+            legs[0]["class"], "billed",
+            "{name} does not record the class the file carries: {provenance}"
+        );
     }
+    // The class the importer claimed before the hold is not lost: the plan and
+    // the ledger keep it next to the class stage A kept.
+    let rows = ledger(&fixture);
+    assert!(
+        rows.iter().any(|row| row["action"] == "hold"
+            && row["leg"] == "a"
+            && row["from"] == "billed"
+            && row["to"] == "free"),
+        "the importer's claim was not recorded: {rows:?}"
+    );
 
     let inputs: Value = serde_json::from_str(
         &fs::read_to_string(fixture.root().join("import-inputs.json")).unwrap(),

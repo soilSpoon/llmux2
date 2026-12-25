@@ -173,15 +173,20 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
         }
     }
 
-    // Provenance is read from the bytes the importer wrote, before the
-    // rewrite, so a held leg keeps the class the importer claimed next to
-    // the class stage A kept.
+    // The bytes the candidate will hold once the hold is written, or the
+    // importer's own bytes when there was nothing to hold.
+    let held_bytes: &[u8] = held.bytes.as_deref().unwrap_or(&candidate);
+
+    // Provenance reads the file both sides will be compared from, so a reader
+    // can bind each recorded class to the config sha it found: on the
+    // candidate that is the held class, and the class the importer claimed
+    // before the hold lives in the plan and ledger rows.
     write_private(
         &root.join("billing-provenance.json"),
         serde_json::to_string_pretty(&provenance(
             "candidate",
             &inputs.config,
-            &candidate,
+            held_bytes,
             inputs.observed_at,
         )?)?
         .as_bytes(),
@@ -273,7 +278,6 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
     let plan_sha256 = sha256_bytes(plan_text.as_bytes());
     let plan_name = format!("plan-{}.json", &plan_sha256[..8]);
     write_private(&state.join(&plan_name), plan_text.as_bytes())?;
-
     if let Some(bytes) = &held.bytes {
         replace_candidate(&inputs.config, bytes)?;
     }
