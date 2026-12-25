@@ -397,7 +397,9 @@ impl Executor {
                     None
                 };
                 // Only a probe reorders a quarantined leg to the front; a
-                // buyer request never reaches it anyway.
+                // buyer request never reaches it anyway. The rank tuple's
+                // fields are "false is better", so the leg that should lead
+                // carries `!quarantined`: a self-true flag would sort last.
                 let quarantined =
                     plan.req.probe && quarantine_in_force(&self.bindings[index(idx)], now);
                 // A free leg without a stated allowance remains visible, but
@@ -424,7 +426,7 @@ impl Executor {
                 if has_configured_upgrades {
                     if self.cfg.exact_first_upgrade_requests.contains(&model_idx) {
                         (
-                            quarantined,
+                            !quarantined,
                             !exact.contains(&idx),
                             false,
                             !draining,
@@ -436,7 +438,7 @@ impl Executor {
                         )
                     } else {
                         (
-                            quarantined,
+                            !quarantined,
                             dep.billing != Billing::Free,
                             !exact.contains(&idx),
                             !draining,
@@ -450,7 +452,7 @@ impl Executor {
                 } else {
                     let billed = plan.billed_allowed && dep.billing == Billing::Billed;
                     (
-                        quarantined,
+                        !quarantined,
                         false,
                         false,
                         !draining,
