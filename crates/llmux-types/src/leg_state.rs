@@ -1045,10 +1045,19 @@ impl LegStateFile {
             // because the new timed park is the evidence the quarantine
             // already holds.
             if existing.quarantine {
-                if row.park_reason().is_none() && existing.upstream_model == row.upstream_model {
+                if existing.upstream_model == row.upstream_model {
+                    // Same target: the marker stays, because a quarantine
+                    // ends only on a real success and every other row of this
+                    // target is a different park, not that success. A
+                    // reasonless automatic repeat is the marker itself and
+                    // names no end; a reasoned park keeps its own end, so the
+                    // probe the quarantine lets through is gated for that
+                    // refusal's lifetime while buyers stay out either way.
                     row.quarantine = true;
-                    row.parked_until = None;
-                } else {
+                    if row.park_reason().is_none() {
+                        row.parked_until = None;
+                        row.missing_model_park = false;
+                    }
                     let free_until = existing.free_until;
                     let free_until_source = existing.free_until_source.clone();
                     if row.free_until.is_none() {
@@ -1058,6 +1067,14 @@ impl LegStateFile {
                     file.upsert_leg(row);
                     return;
                 }
+                let free_until = existing.free_until;
+                let free_until_source = existing.free_until_source.clone();
+                if row.free_until.is_none() {
+                    row.free_until = free_until;
+                    row.free_until_source = free_until_source;
+                }
+                file.upsert_leg(row);
+                return;
             }
             // The end of the park is a property of the leg, so a park of
             // another reason keeps the longer end and the reason that

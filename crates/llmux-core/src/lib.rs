@@ -3710,7 +3710,15 @@ impl Executor {
             // slot: it must not fill the file's timed slot, which the probe
             // that can produce that success has to pass.
             let quarantined = row.is_some_and(|row| row.quarantine);
-            let until = if parked && !legacy_auth_row && row_applies && !quarantined {
+            // A quarantine names no end, so nothing may fill the file's timed
+            // slot: that slot is the probe's own gate, and the probe is the
+            // only traffic that can produce the success ending the
+            // quarantine. A quarantine that also carries a reasoned park's
+            // end is the one row that keeps it: the probe is gated for that
+            // refusal's lifetime, and buyers stay blocked by the quarantine
+            // slot either way.
+            let reasoned = row.is_some_and(|row| row.park_reason().is_some());
+            let until = if parked && !legacy_auth_row && row_applies && (!quarantined || reasoned) {
                 epoch_nanos(park_until(row.and_then(|row| row.parked_until)))
             } else {
                 0
