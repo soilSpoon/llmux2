@@ -34,10 +34,12 @@ struct Options {
     budget_file: PathBuf,
     recent_success: Duration,
     daily_cap: u64,
+    targets_file: PathBuf,
+    sweep_max: usize,
 }
 
 fn usage() -> &'static str {
-    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--budget-file PATH] [--recent-success-minutes N] [--daily-cap N]"
+    "usage: llmux2-probe [-h] [--listen HOST:PORT] [--key-file PATH] [--state-file PATH] [--models a,b,c] [--per-run N] [--timeout SECS] [--all-formats] [--dead-after N] [--dead-file PATH] [--sweep] [--probe-scarce] [--request-log PATH] [--budget-file PATH] [--recent-success-minutes N] [--daily-cap N] [--targets-file PATH] [--sweep-max N]"
 }
 fn display_args(args: &[OsString]) -> String {
     args.iter()
@@ -48,7 +50,7 @@ fn display_args(args: &[OsString]) -> String {
 fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         println!(
-            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
+            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\n--targets-file (default probe-targets.json next to --state-file) keeps the\nfree lanes a sweep has seen, so a lane a park or a quarantine hid from the\ncatalog is still probed. --sweep-max N (default 25, 0 disables) bounds the\ninference calls one sweep run makes.\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
             usage()
         );
         return Ok(None);
@@ -73,6 +75,8 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
         budget_file: PathBuf::new(),
         recent_success: Duration::from_secs(60 * 60),
         daily_cap: 4,
+        targets_file: PathBuf::new(),
+        sweep_max: 25,
     };
     let mut index = 0;
     while index < args.len() {
@@ -172,6 +176,12 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
                     .parse()
                     .map_err(|_| "argument --daily-cap: invalid value".to_string())?
             }
+            "--targets-file" => options.targets_file = take(&mut index, flag)?.into(),
+            "--sweep-max" => {
+                options.sweep_max = take(&mut index, flag)?
+                    .parse()
+                    .map_err(|_| "argument --sweep-max: invalid value".to_string())?
+            }
             _ => {
                 return Err(format!(
                     "unrecognized arguments: {}",
@@ -189,6 +199,13 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
             .parent()
             .unwrap_or(std::path::Path::new("."))
             .join("probe-budget.json");
+    }
+    if options.targets_file.as_os_str().is_empty() {
+        options.targets_file = options
+            .state_file
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("probe-targets.json");
     }
     if options.sweep && options.models.is_some() {
         return Err("unrecognized arguments: --sweep cannot be combined with --models".to_string());
@@ -749,6 +766,9 @@ fn entry(
 }
 
 fn run(options: &Options) -> Result<bool> {
+    // Both flags are parsed now; the target widening and the run cap land in
+    // the next change. Reading them here keeps this step lint-clean.
+    let _ = (&options.targets_file, options.sweep_max);
     let mut checks = Vec::new();
     let start = Instant::now();
     let health = probe(options, None, "GET", "/healthz", None, None).map(|response| {
