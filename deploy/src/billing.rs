@@ -175,6 +175,12 @@ pub(crate) struct Hold {
     /// claims. They are recorded and left in the candidate; stage A does not
     /// admit or remove them.
     pub deferred: Vec<(String, Billing)>,
+    /// Legs the hold left at the class the importer wrote, with the active
+    /// class and the candidate class: the active class admits free-only
+    /// traffic and the candidate says one more request on the leg costs
+    /// money. The deploy gate lists each of them and demands an
+    /// acknowledgement, so the change is reviewed instead of undone.
+    pub unheld: Vec<(String, Billing, Billing)>,
 }
 
 /// Stage A of the billing drift design: keep the active class on every leg
@@ -191,18 +197,29 @@ pub(crate) struct Hold {
 /// because the billed regeneration drops the leg's own expiry and allowance
 /// with the class. `observed_at` is the instant the run recorded, so a rerun
 /// of the same observation decides the same way.
+///
+/// The hold never puts a class that admits free-only traffic back on a leg
+/// the importer now says spends money. The configuration records no evidence,
+/// so the hold cannot tell a reclassification our own rules caused from one
+/// an account that stopped being free caused, and an allowance proves
+/// nothing: the importer writes a credential's daily token cap on paid
+/// accounts too. Such a leg is left as the importer wrote it, recorded, and
+/// the deploy gate asks for an acknowledgement for it.
 pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Result<Hold> {
     let live_legs = legs(live).map_err(|error| format!("active slot: {error}"))?;
     let candidate_legs =
         legs(candidate).map_err(|error| format!("candidate configuration: {error}"))?;
     // The gateway's own reading of the candidate, parsed once and only when a
-    // free class has to be kept on a leg whose class changed: nothing else in
-    // the hold depends on the gateway accepting the file.
+    // free class has to be kept on a leg whose class changed to one that
+    // costs nothing per request: nothing else in the hold depends on the
+    // gateway accepting the file.
     let restores_a_free_class = candidate_legs.iter().any(|(id, leg)| {
         let Some(active) = live_legs.get(id) else {
             return false;
         };
-        active.billing == Billing::Free && active.billing != leg.billing
+        active.billing == Billing::Free
+            && active.billing != leg.billing
+            && !leg.billing.spends_money()
     });
     let inventory: Option<ConfigInventory> = if restores_a_free_class {
         let text = std::str::from_utf8(candidate).map_err(|_| "candidate is not UTF-8")?;
@@ -217,6 +234,7 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
     };
     let mut changes: Vec<(String, Billing, Billing)> = Vec::new();
     let mut deferred: Vec<(String, Billing)> = Vec::new();
+    let mut unheld: Vec<(String, Billing, Billing)> = Vec::new();
     for (id, leg) in &candidate_legs {
         let Some(active) = live_legs.get(id) else {
             // A new leg the active slot never carried is not one of the
@@ -239,6 +257,18 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
             )
             .into());
         }
+        if free_pool(active.billing) && leg.billing.spends_money() {
+            // The importer's reading of the current evidence says one more
+            // request on this leg costs money, and the class the hold would
+            // put back admits free-only traffic. The hold cannot see the
+            // evidence, so it cannot tell a reclassification our own rules
+            // caused from one an account that stopped being free caused, and
+            // an allowance proves nothing: the importer writes a credential's
+            // daily token cap on paid accounts too. The leg stays as the
+            // importer wrote it and the gate asks for an acknowledgement.
+            unheld.push((id.clone(), active.billing, leg.billing));
+            continue;
+        }
         if active.billing == Billing::Free {
             // `restores_a_free_class` is true for this leg, so the gateway's
             // reading of the candidate was parsed above.
@@ -259,6 +289,7 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
             bytes: None,
             changes,
             deferred,
+            unheld,
         });
     }
 
@@ -338,5 +369,6 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
         bytes: Some(bytes),
         changes,
         deferred,
+        unheld,
     })
 }

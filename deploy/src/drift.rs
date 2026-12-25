@@ -8,6 +8,13 @@
 //! it claims, not admitted: stage A names the claim and leaves it in the
 //! candidate, because removing it would invalidate a model whose only
 //! deployment it is. Closing that hole is a later stage.
+//!
+//! The hold also never undoes a change that would keep free-only traffic on a
+//! leg the importer now says spends money. Such a leg is left as the importer
+//! wrote it, recorded as left for acknowledgement, and the deploy gate asks
+//! for it: the configuration records no evidence, so a hold cannot tell a
+//! reclassification our own rules caused from one an account that stopped
+//! being free caused.
 
 use crate::{billing, Result};
 use serde_json::{json, Value};
@@ -230,10 +237,11 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
     }))?;
     write_private(&root.join("import-inputs.json"), inputs_text.as_bytes())?;
 
-    if held.changes.is_empty() && held.deferred.is_empty() {
+    if held.changes.is_empty() && held.deferred.is_empty() && held.unheld.is_empty() {
         return Ok(json!({
             "held": 0,
             "deferred_new_leg": 0,
+            "unheld_needs_ack": 0,
             "changed": 0,
             "untouched": untouched,
             "plan": Value::Null,
@@ -264,6 +272,19 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
             "observed_at": inputs.observed_at,
         }));
     }
+    // Left for the gate: keeping the active class here would keep free-only
+    // traffic on a leg the importer now says spends money, so the change is
+    // recorded and the deploy gate asks for an acknowledgement for it.
+    for (id, from, to) in &held.unheld {
+        plan_rows.push(json!({
+            "leg": id,
+            "from": billing::name(*from),
+            "to": billing::name(*to),
+            "action": "unheld_needs_ack",
+            "reason_code": "unknown",
+            "observed_at": inputs.observed_at,
+        }));
+    }
     let plan = json!({
         "kind": "llmux2-billing-drift-plan",
         "stage": "A",
@@ -274,8 +295,9 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
         "candidate_config": file_name(&inputs.config),
         "candidate_config_sha256": sha256_bytes(&candidate),
         "counts": {
-            "changed": held.changes.len(),
+            "changed": held.changes.len() + held.unheld.len(),
             "held": held.changes.len(),
+            "unheld": held.unheld.len(),
             "deferred": held.deferred.len(),
             "untouched": untouched,
         },
@@ -290,15 +312,29 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
     }
 
     // Prove the file the gate will read next reads the active class for every
-    // leg the active slot also carries, and that a recorded new free claim is
-    // still there: nothing was admitted and nothing was removed. A leg the
-    // active slot never had is not this step's to classify, and a leg that
-    // vanished from the candidate altogether is a removal the gate handles.
+    // leg the active slot also carries, except the ones left for an
+    // acknowledgement, which must read the class the importer wrote, and that
+    // a recorded new free claim is still there: nothing was admitted and
+    // nothing was removed. A leg the active slot never had is not this step's
+    // to classify, and a leg that vanished from the candidate altogether is a
+    // removal the gate handles.
     let written = billing::classes(&fs::read(&inputs.config)?)?;
     for (id, class) in &written {
         let Some(active) = live_classes.get(id) else {
             continue;
         };
+        if let Some((_, _, claimed)) = held.unheld.iter().find(|(unheld, _, _)| unheld == id) {
+            if class != claimed {
+                return Err(format!(
+                    "leg {id} was left for acknowledgement and must read the importer's {}, but {} reads {}",
+                    billing::name(*claimed),
+                    inputs.config.display(),
+                    billing::name(*class)
+                )
+                .into());
+            }
+            continue;
+        }
         if class != active {
             return Err(format!(
                 "held candidate {} reads {} for leg {id}, active slot {slot} reads {}",
@@ -355,12 +391,25 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
             "held_config_sha256": held_sha256,
         }));
     }
+    for (id, from, to) in &held.unheld {
+        ledger.push(json!({
+            "action": "unheld_needs_ack",
+            "run": plan_name,
+            "leg": id,
+            "from": billing::name(*from),
+            "to": billing::name(*to),
+            "reason_code": "unknown",
+            "observed_at": inputs.observed_at,
+            "held_config_sha256": held_sha256,
+        }));
+    }
     append_ledger(&state.join("ledger.jsonl"), &ledger)?;
 
     Ok(json!({
         "held": held.changes.len(),
         "deferred_new_leg": held.deferred.len(),
-        "changed": held.changes.len(),
+        "unheld_needs_ack": held.unheld.len(),
+        "changed": held.changes.len() + held.unheld.len(),
         "untouched": untouched,
         "plan": plan_name,
     }))
