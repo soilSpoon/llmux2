@@ -1,10 +1,12 @@
 use crate::Result;
-use llmux_types::{quota_states_an_allowance, Billing, QuotaSpec};
+use llmux_config::ConfigInventory;
+use llmux_types::Billing;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    time::SystemTime,
 };
 
 #[derive(Deserialize)]
@@ -35,14 +37,6 @@ struct Leg {
     auth: Option<String>,
     #[serde(default)]
     provider: Option<String>,
-    /// What can make a free claim stand. The importer stamps an expiry or an
-    /// allowance on a free leg only, so a billed regeneration carries neither.
-    #[serde(default)]
-    expires_at: Option<toml::value::Datetime>,
-    #[serde(default)]
-    quota: QuotaSpec,
-    #[serde(default)]
-    shared_quota: Option<String>,
 }
 
 impl Leg {
@@ -56,16 +50,28 @@ impl Leg {
             && self.auth == other.auth
             && self.provider == other.provider
     }
+}
 
-    /// Whether the leg still states what limits a free claim. The router
-    /// itself reads allowance this way, so a free class the hold cannot see a
-    /// limit for is not free supply: the hold refuses rather than inventing
-    /// one.
-    fn states_a_free_limit(&self) -> bool {
-        self.expires_at.is_some()
-            || quota_states_an_allowance(&self.quota)
-            || self.shared_quota.is_some()
-    }
+/// Whether the gateway would treat this candidate leg as stating the
+/// allowance a free class stands on: a token or priced spend cap on the leg,
+/// on its credential, on its shared group or on the budget of the credit pool
+/// it draws on, and no expiry already passed. The inventory resolves those
+/// places the way the router does, so the hold can neither miss a cap the
+/// gateway enforces nor count one it does not.
+fn states_a_free_allowance(inventory: &ConfigInventory, id: &str, now: SystemTime) -> Result<bool> {
+    let Some(leg) = inventory
+        .models
+        .iter()
+        .flat_map(|model| model.deployments.iter())
+        .find(|leg| &*leg.id == id)
+    else {
+        return Err(format!(
+            "candidate leg {id} is not a deployment the gateway loads, so the hold cannot tell whether its free class states an allowance"
+        )
+        .into());
+    };
+    Ok(inventory.free_leg_states_an_allowance(leg)
+        && leg.effective_expiry().is_none_or(|end| now < end))
 }
 
 fn legs(bytes: &[u8]) -> Result<BTreeMap<String, Leg>> {
@@ -179,12 +185,36 @@ pub(crate) struct Hold {
 /// A class belongs to a supply, not to an id: the importer renumbers legs on
 /// every run, so a matching id whose upstream, address or credential changed
 /// is a different leg, and the hold refuses before anything is written. A
-/// free class also belongs to a leg that still states its limit, because the
-/// billed regeneration drops the expiry and the allowance with the class.
-pub(crate) fn hold(candidate: &[u8], live: &[u8]) -> Result<Hold> {
+/// free class also belongs to a leg the gateway would still treat as stating
+/// an allowance — a token or priced cap on the leg, on its credential, on its
+/// shared group or on the budget of its credit pool, and no expiry passed —
+/// because the billed regeneration drops the leg's own expiry and allowance
+/// with the class. `observed_at` is the instant the run recorded, so a rerun
+/// of the same observation decides the same way.
+pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Result<Hold> {
     let live_legs = legs(live).map_err(|error| format!("active slot: {error}"))?;
     let candidate_legs =
         legs(candidate).map_err(|error| format!("candidate configuration: {error}"))?;
+    // The gateway's own reading of the candidate, parsed once and only when a
+    // free class has to be kept on a leg whose class changed: nothing else in
+    // the hold depends on the gateway accepting the file.
+    let restores_a_free_class = candidate_legs.iter().any(|(id, leg)| {
+        let Some(active) = live_legs.get(id) else {
+            return false;
+        };
+        active.billing == Billing::Free && active.billing != leg.billing
+    });
+    let inventory: Option<ConfigInventory> = if restores_a_free_class {
+        let text = std::str::from_utf8(candidate).map_err(|_| "candidate is not UTF-8")?;
+        let parsed = ConfigInventory::parse(text).map_err(|error| {
+            format!(
+                "candidate is not a configuration the gateway loads, so the hold cannot read the allowances a free class would stand on: {error}"
+            )
+        })?;
+        Some(parsed)
+    } else {
+        None
+    };
     let mut changes: Vec<(String, Billing, Billing)> = Vec::new();
     let mut deferred: Vec<(String, Billing)> = Vec::new();
     for (id, leg) in &candidate_legs {
@@ -209,11 +239,18 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8]) -> Result<Hold> {
             )
             .into());
         }
-        if active.billing == Billing::Free && !leg.states_a_free_limit() {
-            return Err(format!(
-                "candidate leg {id} states no expiry, allowance or shared group, so its free class would have no limit: the billed regeneration dropped them and stage A does not invent a free claim"
-            )
-            .into());
+        if active.billing == Billing::Free {
+            // `restores_a_free_class` is true for this leg, so the gateway's
+            // reading of the candidate was parsed above.
+            let parsed = inventory
+                .as_ref()
+                .ok_or("no gateway reading of the candidate")?;
+            if !states_a_free_allowance(parsed, id, observed_at)? {
+                return Err(format!(
+                    "candidate leg {id} states no allowance the gateway would enforce (no token or priced cap on the leg, on its credential, on its shared group or on the budget of its credit pool, or its expiry has passed), so its free class would have no limit: the billed regeneration dropped them and stage A does not invent a free claim"
+                )
+                .into());
+            }
         }
         changes.push((id.clone(), active.billing, leg.billing));
     }

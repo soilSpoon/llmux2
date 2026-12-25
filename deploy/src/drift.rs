@@ -17,6 +17,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 #[derive(Debug, PartialEq)]
@@ -163,7 +164,11 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
     })?;
 
     let before = billing::classes(&candidate)?;
-    let held = billing::hold(&candidate, &live)?;
+    // The hold compares expiries with the instant this run recorded, so a
+    // reader who re-derives the decision from the ledger gets the same answer
+    // later instead of one that moved with the wall clock.
+    let observed = SystemTime::UNIX_EPOCH + Duration::from_secs(inputs.observed_at);
+    let held = billing::hold(&candidate, &live, observed)?;
     let live_classes = billing::classes(&live)?;
     let mut untouched = 0;
     for (id, class) in &before {
