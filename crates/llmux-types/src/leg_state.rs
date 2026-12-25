@@ -790,11 +790,12 @@ impl LegStateFile {
 
     /// Drop the automatic park row of one leg and one upstream model: the
     /// evidence a real success ended. A row this build wrote for an automatic
-    /// cause carries no reason, so the pair (leg id, upstream model) names it;
-    /// a row with a reason is a person's decision and stays, and so does a row
-    /// naming another model (a retired target's outcome). The absence of the
-    /// row is the release every build understands, which is why a success
-    /// removes it instead of writing a new state only this build can read.
+    /// cause is either a quarantine (the marker) or a reasonless timed row,
+    /// so the pair (leg id, upstream model) names it; a row with a reason and
+    /// no marker is a person's decision and stays, and so does a row naming
+    /// another model (a retired target's outcome). The absence of the row is
+    /// the release every build understands, which is why a success removes it
+    /// instead of writing a new state only this build can read.
     /// One lock, one read, one write; nothing is written when no row matches.
     pub fn drop_automatic_row_of(
         path: &std::path::Path,
@@ -804,17 +805,21 @@ impl LegStateFile {
         let _lock = park_lock(path)?;
         let mut file = Self::load(path)?;
         // Only a row this rule's own family wrote is ended: a quarantine
-        // (the marker) or a timed automatic park (the end). A reasonless row
-        // with no end and no marker is an operator's decision about the leg,
-        // and a row that names a reason is a person's; both stay.
+        // (the marker) or a timed automatic park (the end). A quarantine
+        // row is the marker whatever sits on it, because a refusal the probe
+        // met is merged onto the marker rather than onto a row of its own;
+        // the marker is this rule's, so a success on its target answers it.
+        // A reasonless row with no end and no marker is an operator's
+        // decision about the leg, and a row that names a reason and carries
+        // no marker is a person's; both stay.
         let mut rows = std::mem::take(&mut file.leg);
         let mut ended = 0;
         rows.retain_mut(|row| {
-            let automatic = row.quarantine || row.parked_until.is_some();
+            let own_family =
+                row.quarantine || (row.park_reason().is_none() && row.parked_until.is_some());
             if !(row.id == id
                 && row.state == LegState::Parked
-                && row.park_reason().is_none()
-                && automatic
+                && own_family
                 && row.upstream_model.as_deref() == Some(upstream_model))
             {
                 return true;
