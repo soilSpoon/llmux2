@@ -11635,7 +11635,7 @@ async fn a_quarantine_is_not_written_for_5xx_410_model_not_found_billed_or_catch
     };
     // A free leg, no catch-all: the 410 and the explicit model_not_found
     // are the controls. Both are refused more times than the park needs.
-    let (mut executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
+    let (executor, _adapter, _server) = free_leg_model_not_here_fixture().await;
     for _ in 0..(missing + 2) {
         executor.count_model_missing(&executor.cfg.deployments[0], &executor.bindings[0], &gone());
     }
