@@ -337,7 +337,7 @@ pub(crate) fn run(root: &Path, inputs: &Inputs) -> Result<Value> {
             .find(|unheld| unheld.id.as_str() == id.as_str())
         {
             let claimed = unheld.to;
-            if class != claimed {
+            if *class != claimed {
                 return Err(format!(
                     "leg {id} was left for acknowledgement and must read the importer's {}, but {} reads {}",
                     billing::name(claimed),
