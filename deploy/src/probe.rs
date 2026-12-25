@@ -985,7 +985,7 @@ fn run(options: &Options) -> Result<bool> {
             let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
             (
                 buyer_success(&shared, routed.get(&lane)).unwrap_or(0),
-                model,
+                model.to_string(),
             )
         });
     }
