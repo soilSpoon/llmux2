@@ -1170,15 +1170,34 @@ fn run(options: &Options) -> Result<bool> {
             } else {
                 // The window of consecutive 404s is what later decides
                 // whether they were far enough apart, so keep both ends.
+                // A buyer served after the window opened describes the route
+                // before this answer, not after it: restart the window here,
+                // or that one serve would block every later pair forever and
+                // a lane that answered once weeks ago would never prune.
+                // The serve still blocks the probes it should (the lane is
+                // probed while its 404 is unresolved either way).
                 let first = failures
                     .get(&lane)
                     .and_then(|failure| failure["first_ms"].as_u64())
                     .unwrap_or(end);
-                let count = failures
-                    .get(&lane)
-                    .and_then(|failure| failure["count"].as_u64())
-                    .unwrap_or(0)
-                    + 1;
+                let served_before = first > 0
+                    && routed_death
+                        .get(lane.as_str())
+                        .into_iter()
+                        .flatten()
+                        .any(|at| *at >= first);
+                let (first, previous) = if served_before {
+                    (end, 0)
+                } else {
+                    (
+                        first,
+                        failures
+                            .get(&lane)
+                            .and_then(|failure| failure["count"].as_u64())
+                            .unwrap_or(0),
+                    )
+                };
+                let count = previous + 1;
                 failures.insert(
                     lane.clone(),
                     json!({"count": count, "status": 404, "first_ms": first, "last_ms": end}),
