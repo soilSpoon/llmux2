@@ -25,6 +25,28 @@ snapshot_uses_legacy_export() {
     [[ "$snapshot" == "$dir/export.json" || "$snapshot" -ef "$dir/export.json" ]]
 }
 
+# The file the importer actually reads, when the site names it in
+# IMPORT_FLAGS as `--input PATH` or `--input=PATH`. The environment default is
+# a different file here, so holding the drift against it would bind the plan
+# to bytes the import never consumed.
+flags_snapshot() {
+    local index
+    for ((index = 0; index < ${#IMPORT_FLAGS[@]}; index++)); do
+        case "${IMPORT_FLAGS[index]}" in
+            --input=*)
+                printf '%s' "${IMPORT_FLAGS[index]#--input=}"
+                return 0
+                ;;
+            --input)
+                ((index + 1 < ${#IMPORT_FLAGS[@]})) || return 1
+                printf '%s' "${IMPORT_FLAGS[index + 1]}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
 shred_legacy_export() {
     if use_legacy_export; then
         if [[ "$(stat -c %h -- "$dir/export.json" 2>/dev/null)" == 1 ]] && command -v shred >/dev/null; then
@@ -82,6 +104,38 @@ if ((${#IMPORT_FLAGS[@]})); then
     import_args+=("${IMPORT_FLAGS[@]}")
 fi
 "$dir/bin/llmux-import" "${import_args[@]}"
+
+# Hold the billing classes that drifted from the served slot where the served
+# class cannot send a free-only request to a leg that now costs money, so the
+# deploy gate needs no acknowledgement for those legs and a regenerated catalog
+# is never admitted with a class nobody reviewed. A leg whose served class
+# could carry a free-only request and whose candidate class spends money is
+# left at the candidate class and recorded as unheld_needs_ack: the gate then
+# demands --ack-billing-change for it and this run stops before the swap. The
+# step also records the held plan and the build inputs it consumed; a failure
+# stops the run before the swap.
+source_snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
+if use_legacy_export; then
+    source_snapshot="$dir/export.json"
+fi
+if explicit_snapshot="$(flags_snapshot)"; then
+    source_snapshot="$explicit_snapshot"
+fi
+[[ -f "$source_snapshot" ]] || { echo "llmux2-prune: no import snapshot at $source_snapshot" >&2; exit 1; }
+hold_args=(
+    hold-drift
+    --config "$dir/llmux-next.toml"
+    --observed-at "$(date +%s)"
+    --snapshot "$source_snapshot"
+    --site "$dir/site.toml"
+    --dead-models "$dir/dead-models.json"
+    --importer "$dir/bin/llmux-import"
+)
+if [[ -f "$dir/import.env" ]]; then
+    hold_args+=(--import-env "$dir/import.env")
+fi
+"$dir/bin/llmux2-deploy" "${hold_args[@]}"
+
 # A short canary window keeps the old slot sharing the port while the new
 # slot proves stable; a bad regenerated config never takes the port alone.
 "$dir/bin/llmux2-deploy" deploy --binary "$dir/bin/llmux-server" --config "$dir/llmux-next.toml" --canary 300

@@ -45,6 +45,17 @@ impl Fixture {
         }
     }
 
+    /// A deploy stub that logs every invocation, so a test can see whether
+    /// the hold step ran before the swap and what inputs prune gave it.
+    fn deploy_stub(&self) {
+        self.stub(
+            "llmux2-deploy",
+            r#"printf '%s\n' "$*" >> "$HOME/llmux2/deploy.log"
+exit 0
+"#,
+        );
+    }
+
     fn run(&self) -> Output {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prune.sh");
         Command::new("bash")
@@ -76,10 +87,7 @@ fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
         "llmux-import",
         "test -s \"${LLMUX_IMPORT_SNAPSHOT:-}\" || exit 1\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
     );
-    fixture.stub(
-        "llmux2-deploy",
-        "echo deployed >> \"$HOME/llmux2/deploy.log\"\n",
-    );
+    fixture.deploy_stub();
     fixture.stub("sync-ci2-models.sh", "touch \"$HOME/llmux2/keysync-ran\"\n");
     for _ in 0..2 {
         let output = fixture.run();
@@ -91,10 +99,40 @@ fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
         assert_eq!(fs::read(&snapshot).unwrap(), contents);
         assert!(!fixture.export_exists());
     }
-    assert_eq!(
-        fs::read_to_string(dir.join("deploy.log")).unwrap(),
-        "deployed\ndeployed\n"
-    );
+    let log = fs::read_to_string(dir.join("deploy.log")).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 4, "each run holds before it deploys: {log}");
+    for (hold, deploy) in [(0, 1), (2, 3)] {
+        assert!(
+            lines[hold].starts_with("hold-drift --config ")
+                && lines[hold].contains("--observed-at "),
+            "run did not hold the billing drift first: {log}"
+        );
+        assert!(
+            lines[deploy].starts_with("deploy --binary "),
+            "run did not deploy after the hold: {log}"
+        );
+    }
+    // The hold can only bind the drift to the served slot if prune hands it
+    // every input the importer consumed; a missing flag fails the real step.
+    for (hold, _) in [(0, 1), (2, 3)] {
+        for (flag, path) in [
+            ("--config", dir.join("llmux-next.toml")),
+            ("--snapshot", snapshot.clone()),
+            ("--site", dir.join("site.toml")),
+            ("--dead-models", dir.join("dead-models.json")),
+            ("--importer", dir.join("bin/llmux-import")),
+            ("--import-env", dir.join("import.env")),
+        ] {
+            // A trailing space lets the last flag on the line match too; no
+            // path contains one, so a flag/value pair is unambiguous.
+            let line = format!("{} ", lines[hold]);
+            assert!(
+                line.contains(&format!(" {flag} {}", path.display())),
+                "hold step did not receive {flag}: {log}"
+            );
+        }
+    }
     assert!(!dir.join("keysync-ran").exists());
 }
 
@@ -117,7 +155,7 @@ fn prune_rejects_a_snapshot_that_uses_the_legacy_export_file() {
             .unwrap();
         }
         fixture.stub("llmux-import", "touch \"$HOME/llmux2/llmux-next.toml\"\n");
-        fixture.stub("llmux2-deploy", "exit 0\n");
+        fixture.deploy_stub();
 
         let output = fixture.run();
         assert!(
@@ -202,7 +240,7 @@ fn cleanup_preserves_hard_linked_bytes_when_import_env_fails_before_selecting_a_
 fn the_export_is_shredded_when_the_import_fails() {
     let fixture = Fixture::new();
     fixture.stub("llmux-import", "exit 1\n");
-    fixture.stub("llmux2-deploy", "exit 0\n");
+    fixture.deploy_stub();
     fixture.stub("llmux-server", "true\n");
     let output = fixture.run();
     assert!(!output.status.success(), "failing import must fail the run");
@@ -220,7 +258,7 @@ fn the_export_is_shredded_after_a_successful_run() {
         "llmux-import",
         "touch \"$HOME/llmux2/llmux-next.toml\"\nexit 0\n",
     );
-    fixture.stub("llmux2-deploy", "exit 0\n");
+    fixture.deploy_stub();
     fixture.stub("llmux-server", "true\n");
     let output = fixture.run();
     assert!(
@@ -248,7 +286,7 @@ fn the_import_receives_the_recorded_active_slot_config_as_trusted_input() {
         "llmux-import",
         "printf '%s\n' \"$@\" > \"$HOME/llmux2/import.args\"\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
     );
-    fixture.stub("llmux2-deploy", "exit 0\n");
+    fixture.deploy_stub();
     fixture.stub("llmux-server", "true\n");
     let output = fixture.run();
     assert!(
@@ -265,6 +303,28 @@ fn the_import_receives_the_recorded_active_slot_config_as_trusted_input() {
 }
 
 #[test]
+fn prune_never_deploys_when_the_hold_step_fails() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.join("llmux2");
+    fixture.stub("llmux-import", "touch \"$HOME/llmux2/llmux-next.toml\"\n");
+    fixture.stub(
+        "llmux2-deploy",
+        "printf '%s\\n' \"$1\" >> \"$HOME/llmux2/deploy.log\"\nif [[ \"$1\" == \"hold-drift\" ]]; then exit 3; fi\nexit 0\n",
+    );
+    let output = fixture.run();
+    assert!(
+        !output.status.success(),
+        "a failed hold step still deployed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("deploy.log")).unwrap(),
+        "hold-drift\n",
+        "the swap ran after the hold step failed"
+    );
+}
+
+#[test]
 fn the_export_is_shredded_on_the_early_bails() {
     // No site overlay -> the run bails before importing.
     let fixture = Fixture::new();
@@ -274,5 +334,57 @@ fn the_export_is_shredded_on_the_early_bails() {
     assert!(
         !fixture.export_exists(),
         "export.json survived an early bail"
+    );
+}
+
+#[test]
+fn the_hold_records_the_snapshot_a_site_names_in_its_import_flags() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.join("llmux2");
+    // The site reads its catalog from a file it passes to the importer as
+    // `--input`; the environment default is a different, older file, so a
+    // hold that recorded the default would bind the drift to the wrong bytes.
+    let named = dir.join("site-snapshot.json");
+    fs::write(&named, b"{\"credentials\":[]}").unwrap();
+    fs::write(dir.join("export.snapshot.json"), b"{\"credentials\":[]}").unwrap();
+    fs::write(
+        dir.join("import.env"),
+        b"IMPORT_FLAGS=(--input \"$HOME/llmux2/site-snapshot.json\")\n",
+    )
+    .unwrap();
+    fixture.stub(
+        "llmux-import",
+        "printf '%s\n' \"$@\" > \"$HOME/llmux2/import.args\"\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
+    );
+    fixture.deploy_stub();
+    fixture.stub("llmux-server", "true\n");
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The importer read the named file, so the hold must record the same one.
+    let args = fs::read_to_string(dir.join("import.args")).unwrap();
+    assert!(
+        args.contains(&format!("--input\n{}\n", named.display())),
+        "the importer did not read the named snapshot: {args}"
+    );
+    let log = fs::read_to_string(dir.join("deploy.log")).unwrap();
+    let hold = log
+        .lines()
+        .find(|line| line.starts_with("hold-drift "))
+        .unwrap_or_else(|| panic!("no hold step in: {log}"));
+    assert!(
+        format!("{hold} ").contains(&format!(" --snapshot {} ", named.display())),
+        "the hold recorded a snapshot the import did not read: {log}"
+    );
+    assert!(
+        !hold.contains(&format!(
+            "--snapshot {}",
+            dir.join("export.snapshot.json").display()
+        )),
+        "the hold recorded the environment default over the site's own input: {log}"
     );
 }
