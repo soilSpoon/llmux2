@@ -612,9 +612,17 @@ fn budget_skip(
     lane: &Value,
     routed: Option<&Vec<u64>>,
     now: u64,
+    pending_404: bool,
 ) -> Option<Value> {
-    if let Some(ts) = buyer_success(lane, routed) {
-        return Some(json!({"skipped": "recent_success", "last_success_ms": ts}));
+    // Buyer traffic proves the model answers, not that every leg behind it
+    // does. A lane with an unresolved 404 may hide a leg a park or a
+    // quarantine took out, and only that leg's own attempt can show it back;
+    // a sibling's success must not silence the probe. Once the lane's next
+    // probe succeeds the streak is gone and the skip applies again.
+    if !pending_404 {
+        if let Some(ts) = buyer_success(lane, routed) {
+            return Some(json!({"skipped": "recent_success", "last_success_ms": ts}));
+        }
     }
     let own = probe_windows(lane);
     if let Some(until) = lane["parked_until_ms"]
@@ -1026,7 +1034,13 @@ fn run(options: &Options) -> Result<bool> {
         let now = now_ms();
         let lane = lane_of(model);
         let shared = budget.get(&lane).cloned().unwrap_or(Value::Null);
-        if let Some(skip) = budget_skip(options, &shared, routed.get(&lane), now) {
+        let pending_404 = failures
+            .get(&lane)
+            .and_then(|failure| failure["count"].as_u64())
+            .unwrap_or(0)
+            > 0
+            || shared["not_found"].as_u64().unwrap_or(0) > 0;
+        if let Some(skip) = budget_skip(options, &shared, routed.get(&lane), now, pending_404) {
             if skip["skipped"] == "recent_success" {
                 // Live buyer traffic proves the route exists.
                 failures.remove(&lane);

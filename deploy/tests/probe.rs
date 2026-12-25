@@ -1381,7 +1381,7 @@ fn the_daily_cap_counts_probes_in_the_last_24_hours() {
 }
 
 #[test]
-fn a_recent_success_clears_the_dead_streak_without_a_probe() {
+fn a_recent_success_clears_the_dead_streak_but_a_pending_404_still_probes() {
     let home = Home::new();
     let dead = || Reply::json(404, json!({"error":{"code":"model_not_found"}}));
     let (gateway, stop) = Gateway::start(vec![
@@ -1390,13 +1390,18 @@ fn a_recent_success_clears_the_dead_streak_without_a_probe() {
         dead(),
         Reply::text(200, "ok"),
         models_reply(),
+        ok_chat(),
     ]);
     let args = ["--models", "alpha", "--daily-cap", "0", "--dead-after", "2"];
     assert_eq!(budgeted(&home, &gateway, &args).status.code(), Some(1));
-    // A buyer success from before this run's own probe window.
+    // A buyer success from before this run's own probe window clears the
+    // streak, but it cannot prove the leg that just 404-ed came back: the
+    // probe still runs, so the lane's own attempt decides.
     write_request_log(&home, &[routed("alpha", now_ms() - 5 * 60_000)]);
     let output = budgeted(&home, &gateway, &args);
     assert_eq!(output.status.code(), Some(0));
+    assert_eq!(gateway.chat_models(), ["alpha", "alpha"]);
+    assert_eq!(check(&summary(&output), "chat:alpha")["status"], json!(200));
     let state: Value = serde_json::from_str(&fs::read_to_string(home.state()).unwrap()).unwrap();
     assert!(state["failures"].get("alpha").is_none(), "{state}");
     stop.send(()).unwrap();
