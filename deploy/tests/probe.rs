@@ -1952,7 +1952,12 @@ fn a_gateway_unknown_model_404_is_not_dead_evidence() {
     ]);
     for _ in 0..2 {
         let output = listen_flag(&home, &gateway, &["--models", "alpha", "--dead-after", "1"]);
-        assert_eq!(summary(&output)["dead"], json!([]), "{:?}", summary(&output));
+        assert_eq!(
+            summary(&output)["dead"],
+            json!([]),
+            "{:?}",
+            summary(&output)
+        );
     }
     stop.send(()).unwrap();
 }
@@ -1963,11 +1968,7 @@ fn a_sweep_probes_no_more_lanes_than_the_run_cap() {
     // makes at most --sweep-max inference calls and reports the rest as
     // `over_cap` instead of quietly probing every free lane.
     let home = Home::new();
-    let (gateway, stop) = Gateway::start(vec![
-        Reply::text(200, "ok"),
-        models_reply(),
-        ok_chat(),
-    ]);
+    let (gateway, stop) = Gateway::start(vec![Reply::text(200, "ok"), models_reply(), ok_chat()]);
     let output = listen_flag(&home, &gateway, &["--sweep", "--sweep-max", "1"]);
     assert_eq!(gateway.chat_models(), ["alpha"], "{:?}", summary(&output));
     let over_cap = summary(&output)["checks"]
