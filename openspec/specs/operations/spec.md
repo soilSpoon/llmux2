@@ -1041,7 +1041,12 @@ longest for a sweep turn first — a lane no run has probed counts as the
 oldest, then the oldest buyer traffic, then name order — and reporting the
 rest as `skipped = "over_cap"`. `--sweep` SHALL
 skip any listed model not marked `free` — a missing
-or unrecognized marker counts as billed — and record it as `skipped`. The shipped
+or unrecognized marker counts as billed — and record it as `skipped`. A lane
+skipped that way SHALL NOT be confirmed dead from a streak another unit
+published: the sweep made no call there and holds no probe of its own to keep
+that claim in date, so a paid model SHALL never enter the prune list on foreign
+evidence, while a free lane it skipped for budget or spacing still confirms.
+The shipped
 `llmux2-sweep.timer` SHALL run it on its own state file on a calendar
 schedule with randomized delay (enabling it SHALL never fire a sweep
 immediately), feeding
