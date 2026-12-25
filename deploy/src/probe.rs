@@ -35,6 +35,7 @@ struct Options {
     recent_success: Duration,
     daily_cap: u64,
     targets_file: PathBuf,
+    learn_targets: bool,
     sweep_max: usize,
 }
 
@@ -76,6 +77,7 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
         recent_success: Duration::from_secs(60 * 60),
         daily_cap: 4,
         targets_file: PathBuf::new(),
+        learn_targets: false,
         sweep_max: 25,
     };
     let mut index = 0;
@@ -176,7 +178,10 @@ fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
                     .parse()
                     .map_err(|_| "argument --daily-cap: invalid value".to_string())?
             }
-            "--targets-file" => options.targets_file = take(&mut index, flag)?.into(),
+            "--targets-file" => {
+                options.targets_file = take(&mut index, flag)?.into();
+                options.learn_targets = true;
+            }
             "--sweep-max" => {
                 options.sweep_max = take(&mut index, flag)?
                     .parse()
@@ -867,14 +872,38 @@ fn run(options: &Options) -> Result<bool> {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| json!({"next": 0}));
+    // The learned free lanes: names an earlier sweep saw advertised as free.
+    // A lane a 404 park or a quarantine hid from the catalog keeps its
+    // evidence path here. Only an explicit --targets-file turns this on, so
+    // every other unit's target set stays exactly the catalog it read.
+    let learned: Vec<String> = if options.sweep && options.learn_targets {
+        fs::read_to_string(&options.targets_file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| {
+                value["targets"].as_array().map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let selected: Vec<String> = match &options.models {
         Some(models) => models.clone(),
         None => {
             if options.sweep {
-                // A sweep probes every advertised route in one run; the
-                // rotation cursor is untouched so routine probes keep
-                // their place.
-                listed.clone()
+                // A sweep probes every advertised free route plus the lanes
+                // it has learned, in one run; the rotation cursor is
+                // untouched so routine probes keep their place.
+                let mut targets = listed.clone();
+                targets.extend(learned.iter().cloned());
+                targets.sort_unstable();
+                targets.dedup();
+                targets
             } else if listed.is_empty() || options.per_run == 0 {
                 Vec::new()
             } else {
@@ -931,7 +960,7 @@ fn run(options: &Options) -> Result<bool> {
     }
     for model in &selected {
         let name = format!("chat:{model}");
-        if options.sweep && !free.contains(model) {
+        if options.sweep && !free.contains(model) && !learned.contains(model) {
             // Paid and quota-capped legs are never probed; a missing marker
             // counts as billed.
             checks.push(json!({
@@ -1031,6 +1060,40 @@ fn run(options: &Options) -> Result<bool> {
             observed.insert(lane.clone(), json!(end));
         }
         checks.push(entry);
+    }
+    if options.sweep && options.learn_targets {
+        // Remember the free lanes this run saw advertised. A lane the catalog
+        // now marks billed left the free set, so the marker wins and the
+        // memory drops it; a lane the catalog does not list at all is kept,
+        // because being hidden is exactly what the evidence floor is for.
+        let mut remembered: Vec<String> = listed
+            .iter()
+            .filter(|model| free.contains(model))
+            .cloned()
+            .collect();
+        for model in &learned {
+            if !listed.contains(model) || free.contains(model) {
+                remembered.push(model.clone());
+            }
+        }
+        remembered.sort_unstable();
+        remembered.dedup();
+        let body = json!({"targets": remembered}).to_string();
+        let current = fs::read_to_string(&options.targets_file).ok();
+        if current.as_deref() != Some(body.as_str()) {
+            if let Err(error) = atomic_write(
+                &options.targets_file,
+                |file| file.write_all(body.as_bytes()),
+                0o600,
+            ) {
+                checks.push(record(
+                    "probe-targets",
+                    Instant::now(),
+                    Err(Box::new(error)),
+                    false,
+                ));
+            }
+        }
     }
     // A route is dead only after consecutive deterministic 404 failures:
     // transient cooldowns and credit outages never prune an advertised model.
