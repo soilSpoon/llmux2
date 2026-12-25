@@ -1068,7 +1068,7 @@ fn run(options: &Options) -> Result<bool> {
         // because being hidden is exactly what the evidence floor is for.
         let mut remembered: Vec<String> = listed
             .iter()
-            .filter(|model| free.contains(model))
+            .filter(|model| free.contains(model.as_str()))
             .cloned()
             .collect();
         for model in &learned {
