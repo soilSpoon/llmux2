@@ -158,8 +158,10 @@ it read on both sides and the build inputs it consumed under the ops root
 before the slot is staged. The class SHALL move only to the same supply: the
 importer renumbers legs on every run, so a leg whose base URL, upstream model
 or credential (or keyless provider) differs from the active slot's leg with
-that id SHALL stop the step before the candidate is written, rather than
-inherit a class under a re-used id. A leg whose active class may serve a
+that id SHALL keep the class the candidate wrote, SHALL be recorded as
+`unheld_needs_ack` with `reason_code` `supply_changed`, and SHALL NOT stop the
+step: the deploy gate demands `--ack-billing-change` for it, so prune still
+stops before the swap there. A leg whose active class may serve a
 free-only request (`free`, `included`, or `owned_subscription` for a key that
 opted in) and whose candidate class spends money (`billed`) SHALL NOT be put
 back: the configuration records no evidence of why the class changed, so the

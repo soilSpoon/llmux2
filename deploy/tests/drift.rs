@@ -1,8 +1,10 @@
 //! `llmux2-deploy hold-drift`: stage A of the billing drift design keeps the
-//! active class on every changed leg, so the deploy gate needs no
-//! acknowledgement, and records the plan, provenance and build inputs the
-//! later stages read. A hold that silently wrote nothing would also pass
-//! `prune`, so every assertion here reads the files the next stage reads.
+//! active class on a changed leg whose supply did not change, so the deploy
+//! gate needs no acknowledgement for it; a leg whose id now carries another
+//! supply keeps the candidate class and is left for an acknowledgement. The
+//! step records the plan, provenance and build inputs the later stages read.
+//! A hold that silently wrote nothing would also pass `prune`, so every
+//! assertion here reads the files the next stage reads.
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -139,6 +141,33 @@ fn classes(path: &Path) -> BTreeMap<String, String> {
                 .unwrap_or("billed")
                 .to_owned();
             out.insert(id, class);
+        }
+    }
+    out
+}
+
+/// The supply each leg is, apart from the class: what a re-used id must not
+/// silently change. Read from the file the next stage will deploy.
+fn supplies(path: &Path) -> BTreeMap<String, (String, String, String)> {
+    let text = fs::read_to_string(path).unwrap();
+    let value: toml::Value = toml::from_str(&text).unwrap();
+    let mut out = BTreeMap::new();
+    for model in value.get("models").unwrap().as_array().unwrap() {
+        for leg in model.get("deployments").unwrap().as_array().unwrap() {
+            let field = |name: &str| {
+                leg.get(name)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            out.insert(
+                leg.get("id").unwrap().as_str().unwrap().to_owned(),
+                (
+                    field("base_url"),
+                    field("upstream_model"),
+                    field("credential"),
+                ),
+            );
         }
     }
     out
@@ -435,12 +464,14 @@ fn hold_drift_keeps_a_model_whose_only_leg_is_a_new_free_claim() {
 }
 
 #[test]
-fn hold_refuses_the_active_class_for_a_reused_leg_id() {
+fn hold_records_a_reused_leg_id_as_unheld_without_rewriting_it() {
     let fixture = Fixture::new();
     // A nested free leg died, so the importer renumbered the paid leg that
     // survived into its id: the id matches, the supply does not. Handing that
     // leg the free class would install a paid route as free supply before
-    // anyone reviewed it.
+    // anyone reviewed it. The lane keeps the class the importer wrote and its
+    // own supply, is recorded for the gate's acknowledgement, and the file is
+    // not rewritten at all.
     fixture.write(
         "llmux-a.toml",
         &leg(
@@ -465,23 +496,47 @@ fn hold_refuses_the_active_class_for_a_reused_leg_id() {
     );
     let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
     let output = fixture.run();
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success(),
-        "hold moved a free class onto a different leg: {stderr}"
-    );
-    assert!(
-        stderr.contains("m-0") && stderr.contains("different leg"),
-        "the refusal does not name the re-used id and the supply: {stderr}"
+        output.status.success(),
+        "one re-used id stopped the hold: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
         fs::read(fixture.root().join("llmux-next.toml")).unwrap(),
         candidate,
-        "a refused hold rewrote the candidate"
+        "the hold rewrote a lane it must leave for an acknowledgement"
     );
+    assert_eq!(
+        classes(&fixture.root().join("llmux-next.toml"))
+            .get("m-0")
+            .map(String::as_str),
+        Some("billed"),
+        "the re-used id was handed the served free class"
+    );
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 0, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 1, "summary: {summary}");
+    let rows = ledger(&fixture);
     assert!(
-        !fixture.root().join("billing-drift/ledger.jsonl").exists(),
-        "a refused hold wrote ledger rows"
+        rows.iter().any(|row| row["action"] == "unheld_needs_ack"
+            && row["leg"] == "m-0"
+            && row["from"] == "free"
+            && row["to"] == "billed"
+            && row["reason_code"] == "supply_changed"),
+        "the re-used id was not recorded as a supply change: {rows:?}"
+    );
+    let plan = plan(&fixture);
+    assert_eq!(plan["counts"]["unheld"], 1, "plan: {plan}");
+    assert_eq!(plan["counts"]["held"], 0, "plan: {plan}");
+    assert!(
+        plan["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["leg"] == "m-0"
+                && row["action"] == "unheld_needs_ack"
+                && row["reason_code"] == "supply_changed"),
+        "the plan did not record the re-used id as a supply change: {plan}"
     );
 }
 
@@ -852,4 +907,307 @@ fn hold_leaves_an_owned_subscription_leg_the_importer_now_bills_for_acknowledgem
     );
     let plan = plan(&fixture);
     assert_eq!(plan["counts"]["unheld"], 1, "plan: {plan}");
+}
+
+#[test]
+fn hold_records_a_reused_leg_id_for_ack_and_still_holds_the_rest() {
+    let fixture = Fixture::new();
+    // The production shape of 2026-12-26: a nested free leg was pruned, the
+    // Cloudflare lane moved up onto `runcrate-gpt-oss-120b-0` and the paid
+    // runcrate lane moved down to `-1`. Both ids match the active slot and
+    // neither carries its supply any more, so neither class is theirs to
+    // inherit. The step must not hand `-0` the served `billed` class (that
+    // would install a free Cloudflare lane as paid supply) and must not stop
+    // the whole run because of one such lane: both are left as the importer
+    // wrote them, recorded for the gate's acknowledgement, and the unrelated
+    // hold and untouched lane go through.
+    let credentials = "\
+[[credentials]]
+kind = \"api_key\"
+id = \"runcrate\"
+provider = \"openai\"
+key = \"test\"
+
+[[credentials]]
+kind = \"api_key\"
+id = \"cloudflare\"
+provider = \"openai\"
+key = \"test\"
+
+";
+    let lanes =
+        |zero: (&str, &str, &str, &str), one: (&str, &str, &str, &str), other_zero: &str| {
+            format!(
+                "[server]\n\n{credentials}\
+[[models]]
+name = \"gpt-oss-120b\"
+aliases = []
+
+[[models.deployments]]
+id = \"runcrate-gpt-oss-120b-0\"
+base_url = \"{0}\"
+upstream_model = \"{1}\"
+credential = \"{2}\"
+billing = \"{3}\"
+
+[[models.deployments]]
+id = \"runcrate-gpt-oss-120b-1\"
+base_url = \"{4}\"
+upstream_model = \"{5}\"
+credential = \"{6}\"
+billing = \"{7}\"
+
+[[models]]
+name = \"other\"
+aliases = []
+
+[[models.deployments]]
+id = \"other-0\"
+base_url = \"http://127.0.0.1:9000\"
+upstream_model = \"upstream-other-0\"
+credential = \"runcrate\"
+billing = \"{other_zero}\"
+
+[[models.deployments]]
+id = \"other-1\"
+base_url = \"http://127.0.0.1:9001\"
+upstream_model = \"upstream-other-1\"
+credential = \"runcrate\"
+billing = \"billed\"
+",
+                zero.0, zero.1, zero.2, zero.3, one.0, one.1, one.2, one.3
+            )
+        };
+    const RUNCARTE: &str = "https://api.runcrate.ai/v1";
+    const RUNCARTE_MODEL: &str = "openai/gpt-oss-120b";
+    const CLOUDFLARE: &str = "https://api.cloudflare.com/client/v4/accounts/account/ai/v1";
+    const CLOUDFLARE_MODEL: &str = "@cf/openai/gpt-oss-120b";
+    // The active slot: the paid runcrate lane up at `-0`, the Cloudflare free
+    // lane down at `-1`; `other-0` was billed and `other-1` billed.
+    fixture.write(
+        "llmux-a.toml",
+        &lanes(
+            (RUNCARTE, RUNCARTE_MODEL, "runcrate", "billed"),
+            (CLOUDFLARE, CLOUDFLARE_MODEL, "cloudflare", "free"),
+            "billed",
+        ),
+    );
+    // The regeneration: Cloudflare free at `-0`, runcrate billed at `-1` — the
+    // ids moved, the supplies did not — while `other-0` came back free on the
+    // same supply (a hold the step may take) and `other-1` did not move.
+    let candidate = lanes(
+        (CLOUDFLARE, CLOUDFLARE_MODEL, "cloudflare", "free"),
+        (RUNCARTE, RUNCARTE_MODEL, "runcrate", "billed"),
+        "free",
+    );
+    fixture.write("llmux-next.toml", &candidate);
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "one re-used id stopped the whole hold: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The two re-used ids read the class the importer wrote, never the served
+    // class, and the supply the importer wrote — the Cloudflare lane keeps
+    // Cloudflare, the runcrate lane keeps runcrate.
+    let written = classes(&fixture.root().join("llmux-next.toml"));
+    assert_eq!(
+        written.get("runcrate-gpt-oss-120b-0").map(String::as_str),
+        Some("free"),
+        "the re-used id was handed the served class: {written:?}"
+    );
+    assert_eq!(
+        written.get("runcrate-gpt-oss-120b-1").map(String::as_str),
+        Some("billed"),
+        "the re-used id was handed the served class: {written:?}"
+    );
+    let supply = supplies(&fixture.root().join("llmux-next.toml"));
+    assert_eq!(
+        supply.get("runcrate-gpt-oss-120b-0"),
+        Some(&(
+            "https://api.cloudflare.com/client/v4/accounts/account/ai/v1".to_owned(),
+            "@cf/openai/gpt-oss-120b".to_owned(),
+            "cloudflare".to_owned()
+        )),
+        "the re-used id kept a supply that is not its own: {supply:?}"
+    );
+    // The rest still went through: the safe hold on `other-0` took back the
+    // served billed class, and the untouched lane was not touched.
+    assert_eq!(
+        written.get("other-0").map(String::as_str),
+        Some("billed"),
+        "the safe hold did not happen: {written:?}"
+    );
+    assert_eq!(
+        written.get("other-1").map(String::as_str),
+        Some("billed"),
+        "the untouched lane was rewritten: {written:?}"
+    );
+
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 1, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 2, "summary: {summary}");
+    assert_eq!(summary["deferred_new_leg"], 0, "summary: {summary}");
+
+    let plan = plan(&fixture);
+    let rows = plan["rows"].as_array().unwrap();
+    for id in ["runcrate-gpt-oss-120b-0", "runcrate-gpt-oss-120b-1"] {
+        assert!(
+            rows.iter().any(|row| row["leg"] == id
+                && row["action"] == "unheld_needs_ack"
+                && row["reason_code"] == "supply_changed"),
+            "the re-used id was not recorded for an ack as a supply change: {plan}"
+        );
+    }
+    assert!(
+        rows.iter().any(|row| row["leg"] == "other-0"
+            && row["action"] == "hold"
+            && row["from"] == "billed"
+            && row["to"] == "free"),
+        "the safe hold was not recorded: {plan}"
+    );
+    let rows = ledger(&fixture);
+    for id in ["runcrate-gpt-oss-120b-0", "runcrate-gpt-oss-120b-1"] {
+        assert!(
+            rows.iter().any(|row| row["leg"] == id
+                && row["action"] == "unheld_needs_ack"
+                && row["reason_code"] == "supply_changed"),
+            "the ledger has no supply change row for the re-used id: {rows:?}"
+        );
+    }
+}
+
+#[test]
+fn hold_records_lost_credentials_as_supply_changes_and_leaves_equal_classes_alone() {
+    let fixture = Fixture::new();
+    // The OCI census of 2026-12-26, shape 2: the serving slot's `vibe` lanes
+    // use the site credential `upstream-mistral-vibe`, and the regeneration
+    // carries no such credential, so 13 of them come back under the same id
+    // on the paid `upstream-eb94287c` and claim `billed`. The id matches, the
+    // supply does not. One more lane went billed -> free on the same paid
+    // credential, and one stayed billed on a credential that changed under a
+    // class that did not. The step must leave the 14 changed supplies at the
+    // class the importer wrote, record exactly those 14 for an
+    // acknowledgement, and not record the lane whose class did not change,
+    // because the gate asks for no acknowledgement there. The 13 duplicate
+    // `-1` siblings the regeneration dropped are gone, not changed.
+    const SITE: &str = "upstream-mistral-vibe";
+    const PAID: &str = "upstream-eb94287c";
+    let head = format!(
+        "[server]\n\n[[credentials]]\nkind = \"api_key\"\nid = \"{SITE}\"\nprovider = \"openai\"\nkey = \"test\"\n\n[[credentials]]\nkind = \"api_key\"\nid = \"{PAID}\"\nprovider = \"openai\"\nkey = \"test\"\n\n[[models]]\nname = \"vibe\"\naliases = []\n"
+    );
+    let lane = |id: &str, credential: &str, class: &str, extra: &str| {
+        format!(
+            "\n[[models.deployments]]\nid = \"{id}\"\nbase_url = \"https://api.mistral.ai/v1\"\nupstream_model = \"mistral-vibe\"\ncredential = \"{credential}\"\nbilling = \"{class}\"\n{extra}"
+        )
+    };
+    let free = "expires_at = 2027-01-01T00:00:00Z\nquota = { tpm = 1000 }\n";
+    let mut active = head.clone();
+    for i in 0..13 {
+        active.push_str(&lane(&format!("vibe-{i}"), SITE, "free", free));
+        active.push_str(&lane(&format!("vibe-{i}-1"), SITE, "free", free));
+    }
+    active.push_str(&lane("vibe-paid-0", SITE, "billed", ""));
+    active.push_str(&lane("vibe-steady-0", SITE, "billed", ""));
+    let mut candidate = head;
+    for i in 0..13 {
+        candidate.push_str(&lane(&format!("vibe-{i}"), PAID, "billed", ""));
+    }
+    candidate.push_str(&lane("vibe-paid-0", PAID, "free", free));
+    candidate.push_str(&lane("vibe-steady-0", PAID, "billed", ""));
+    fixture.write("llmux-a.toml", &active);
+    let imported = candidate.clone();
+    fixture.write("llmux-next.toml", &imported);
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "a lost credential stopped the whole hold: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("llmux-next.toml")).unwrap(),
+        imported,
+        "the hold rewrote a lane it must leave for an acknowledgement"
+    );
+    let written = classes(&fixture.root().join("llmux-next.toml"));
+    for i in 0..13 {
+        assert_eq!(
+            written.get(&format!("vibe-{i}")).map(String::as_str),
+            Some("billed"),
+            "the lost-credential lane was handed the served free class: {written:?}"
+        );
+    }
+    assert_eq!(
+        written.get("vibe-paid-0").map(String::as_str),
+        Some("free"),
+        "the billed -> free lane was handed the served billed class: {written:?}"
+    );
+    assert_eq!(
+        written.get("vibe-steady-0").map(String::as_str),
+        Some("billed"),
+        "the equal-class lane changed class: {written:?}"
+    );
+    let supply = supplies(&fixture.root().join("llmux-next.toml"));
+    for id in (0..13)
+        .map(|i| format!("vibe-{i}"))
+        .chain(["vibe-paid-0".to_owned(), "vibe-steady-0".to_owned()])
+    {
+        assert_eq!(
+            supply
+                .get(&id)
+                .map(|(_, _, credential)| credential.as_str()),
+            Some(PAID),
+            "the re-used id kept a credential that is not the candidate's: {supply:?}"
+        );
+    }
+
+    let summary = summary(&output);
+    assert_eq!(summary["held"], 0, "summary: {summary}");
+    assert_eq!(summary["unheld_needs_ack"], 14, "summary: {summary}");
+    assert_eq!(summary["deferred_new_leg"], 0, "summary: {summary}");
+    assert_eq!(summary["changed"], 14, "summary: {summary}");
+
+    let plan = plan(&fixture);
+    assert_eq!(plan["counts"]["unheld"], 14, "plan: {plan}");
+    assert_eq!(plan["counts"]["held"], 0, "plan: {plan}");
+    assert_eq!(plan["counts"]["changed"], 14, "plan: {plan}");
+    let dropped: Vec<String> = (0..13).map(|i| format!("vibe-{i}-1")).collect();
+    let rows = plan["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 14, "plan rows: {plan}");
+    for row in rows {
+        assert_eq!(row["action"], "unheld_needs_ack", "plan row: {row}");
+        assert_eq!(row["reason_code"], "supply_changed", "plan row: {row}");
+        let leg = row["leg"].as_str().unwrap();
+        assert!(
+            leg != "vibe-steady-0" && !dropped.iter().any(|id| id == leg),
+            "the plan counted a leg that is not a changed supply: {row}"
+        );
+    }
+    for i in 0..13 {
+        assert!(
+            rows.iter().any(|row| row["leg"] == format!("vibe-{i}")),
+            "the lost-credential lane is missing from the plan: {plan}"
+        );
+    }
+    assert!(
+        rows.iter()
+            .any(|row| row["leg"] == "vibe-paid-0" && row["to"] == "free"),
+        "the billed -> free lane is missing from the plan: {plan}"
+    );
+
+    let rows: Vec<Value> = ledger(&fixture)
+        .into_iter()
+        .filter(|row| row["action"] != "plan")
+        .collect();
+    assert_eq!(rows.len(), 14, "ledger rows: {rows:?}");
+    for row in &rows {
+        assert_eq!(row["action"], "unheld_needs_ack", "ledger row: {row}");
+        assert_eq!(row["reason_code"], "supply_changed", "ledger row: {row}");
+        let leg = row["leg"].as_str().unwrap();
+        assert!(
+            leg != "vibe-steady-0" && !dropped.iter().any(|id| id == leg),
+            "the ledger counted a leg that is not a changed supply: {row}"
+        );
+    }
 }
