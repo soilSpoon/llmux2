@@ -1,0 +1,5 @@
+# Red-evidence run only. nextest cancels the remaining tests after the first
+# failure, so one run cannot show every defect the new tests cover. The fix
+# commit removes this file.
+[profile.default]
+fail-fast = false
