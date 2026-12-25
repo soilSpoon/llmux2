@@ -318,6 +318,34 @@ impl ParkReason {
             Self::CorrectionToFree | Self::OutOfSubstitutionRange => RecoverySignal::Operator,
         }
     }
+
+    /// Whether a request that served the leg is this park's recovery signal.
+    ///
+    /// Only the parks this leg's own traffic wrote end that way: an automatic
+    /// missing-model or 5xx park (a success is the next outcome), and a
+    /// refusal the same traffic met (a free-tier 402, a spent balance), whose
+    /// re-check a served request satisfies. Every other park waits for the
+    /// fact that wrote it (a price, a catalog listing, a ledger reset, a
+    /// credential, a person), and a success must not take it away: the
+    /// quarantine marker is this rule's, the park merged onto it is not.
+    pub const fn ends_on_a_served_request(self) -> bool {
+        match self {
+            Self::ModelMissing | Self::Server5xx | Self::FreeTierRefused | Self::Balance402 => true,
+            Self::Gone
+            | Self::PaidNow
+            | Self::Quota90
+            | Self::HourlyCap
+            | Self::Expired
+            | Self::Auth
+            | Self::SubscriptionOnly
+            | Self::CheckinRequired
+            | Self::CanonicalDrift
+            | Self::Allowance
+            | Self::Manual
+            | Self::CorrectionToFree
+            | Self::OutOfSubstitutionRange => false,
+        }
+    }
 }
 
 /// One `[[leg]]` row.
@@ -793,7 +821,9 @@ impl LegStateFile {
     /// cause is either a quarantine (the marker) or a reasonless timed row,
     /// so the pair (leg id, upstream model) names it; a row with a reason and
     /// no marker is a person's decision and stays, and so does a row naming
-    /// another model (a retired target's outcome). The absence of the row is
+    /// another model (a retired target's outcome). A marker row that also
+    /// carries a park another fact wrote keeps that park: the success answers
+    /// the marker, not a price or a catalog listing. The absence of the row is
     /// the release every build understands, which is why a success removes it
     /// instead of writing a new state only this build can read.
     /// One lock, one read, one write; nothing is written when no row matches.
@@ -822,6 +852,21 @@ impl LegStateFile {
                 && own_family
                 && row.upstream_model.as_deref() == Some(upstream_model))
             {
+                return true;
+            }
+            // A success ends the marker and the parks this leg's own traffic
+            // wrote. A park another fact wrote recovers only on its own
+            // signal: the marker goes and the park stays, with its reason and
+            // its end, because a success proves the leg serves, not that its
+            // price returned to zero or that its id is listed again.
+            if row.quarantine
+                && row
+                    .park_reason()
+                    .is_some_and(|reason| !reason.ends_on_a_served_request())
+            {
+                ended += 1;
+                row.quarantine = false;
+                row.missing_model_park = false;
                 return true;
             }
             ended += 1;
