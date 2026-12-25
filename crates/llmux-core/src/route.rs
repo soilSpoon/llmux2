@@ -1743,6 +1743,15 @@ impl Executor {
         state: &RouteState,
         now: Instant,
     ) -> Option<Instant> {
+        // A quarantine names no time-based recovery: only a success the
+        // health sweep produces reopens the leg, and no client can schedule
+        // that. Its untimed park is a far-future instant internally, and
+        // handing that to a client as its `Retry-After` would tell it to stop
+        // calling the model. A probe is the traffic that may reach the leg,
+        // and it carries its own gates.
+        if !plan.req.probe && quarantine_in_force(binding, SystemTime::now()) {
+            return None;
+        }
         // A credit denial carries its own honest wait: the pool's reset
         // instant. A pool with no reset in its input never admits again on
         // its own, so it contributes no instant; `now` here would tell the
