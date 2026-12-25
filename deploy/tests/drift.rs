@@ -650,14 +650,7 @@ fn hold_refuses_a_free_class_whose_only_limit_is_an_expiry() {
     );
     fixture.write(
         "llmux-next.toml",
-        &leg(
-            "m-0",
-            "https://free.example/v1",
-            "u",
-            "c",
-            "billed",
-            expiry,
-        ),
+        &leg("m-0", "https://free.example/v1", "u", "c", "billed", expiry),
     );
     let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
     let output = fixture.run();
@@ -665,6 +658,51 @@ fn hold_refuses_a_free_class_whose_only_limit_is_an_expiry() {
     assert!(
         !output.status.success(),
         "hold admitted a free class with no allowance anywhere: {stderr}"
+    );
+    assert!(
+        stderr.contains("m-0") && stderr.contains("free class"),
+        "the refusal does not name the leg and the class it refused: {stderr}"
+    );
+    assert_eq!(
+        fs::read(fixture.root().join("llmux-next.toml")).unwrap(),
+        candidate,
+        "a refused hold rewrote the candidate"
+    );
+    assert!(
+        !fixture.root().join("billing-drift/ledger.jsonl").exists(),
+        "a refused hold wrote ledger rows"
+    );
+}
+
+#[test]
+fn hold_refuses_a_free_class_whose_expiry_has_passed() {
+    let fixture = Fixture::new();
+    // A cap is stated, but the leg's end has already passed at the moment the
+    // hold ran, so the gateway no longer offers it to free-only traffic. The
+    // hold compares the expiry with the instant the run recorded, not with
+    // the wall clock, so a rerun of the same observation decides the same way.
+    let expired = "expires_at = 2025-01-01T00:00:00Z\nquota = { tpm = 1000 }\n";
+    fixture.write(
+        "llmux-a.toml",
+        &leg("m-0", "https://free.example/v1", "u", "c", "free", expired),
+    );
+    fixture.write(
+        "llmux-next.toml",
+        &leg(
+            "m-0",
+            "https://free.example/v1",
+            "u",
+            "c",
+            "billed",
+            expired,
+        ),
+    );
+    let candidate = fs::read(fixture.root().join("llmux-next.toml")).unwrap();
+    let output = fixture.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "hold admitted a free class whose expiry has passed: {stderr}"
     );
     assert!(
         stderr.contains("m-0") && stderr.contains("free class"),
