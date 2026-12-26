@@ -686,3 +686,41 @@ shared_quota = "kilo-anonymous"
 priority = 0
 timeout_ms = 60000
 max_context = 256000
+
+# FreeCode2API (https://github.com/2951461586/FreeCode2API): a local gateway
+# in front of the freecode desktop upstream. Run it first (default
+# 127.0.0.1:10088), complete the device login once, then use a downstream
+# key issued in its console as FREECODE_API_KEY. Upstream `free` is
+# DeepSeek 4.1 Flash and `gemini-neon` is Gemini Helium; the gateway holds
+# the account pool, so quota and failover live there, not in llmux2.
+[[credentials]]
+id = "freecode-key"
+kind = "api_key"
+provider = "freecode"
+key = "env:FREECODE_API_KEY"
+
+[[models]]
+name = "freecode-deepseek-4.1-flash"
+capabilities = { stream = true }
+
+[[models.deployments]]
+id = "freecode-deepseek-4.1-flash"
+credential = "freecode-key"
+base_url = "http://127.0.0.1:10088/v1"
+upstream_model = "free"
+billing = "free"
+priority = 0
+timeout_ms = 60000
+
+[[models]]
+name = "freecode-gemini-helium"
+capabilities = { stream = true }
+
+[[models.deployments]]
+id = "freecode-gemini-helium"
+credential = "freecode-key"
+base_url = "http://127.0.0.1:10088/v1"
+upstream_model = "gemini-neon"
+billing = "free"
+priority = 0
+timeout_ms = 60000

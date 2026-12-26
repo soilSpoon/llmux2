@@ -30,6 +30,10 @@ pub const DEEPAI_CODE_RELEASE_FEED: &str =
     "https://downloads.deepai.org/deepai-code/releases/latest-mac.yml";
 /// Freebuff through the Codebuff Chat Completions API.
 pub const FREEBUFF: &str = "freebuff";
+/// FreeCode2API local gateway (127.0.0.1:10088) in front of the freecode
+/// desktop upstream. Upstream model `free` is DeepSeek 4.1 Flash and
+/// `gemini-neon` is Gemini Helium; the gateway holds the device-login pool.
+pub const FREECODE: &str = "freecode";
 /// AutoClaw's managed, OpenAI-compatible gateway. Its service codes ride on
 /// a 403 and it signs every request; the `autoclaw_portal` credential source
 /// holds the signed-in account's tokens.
@@ -79,6 +83,7 @@ mod tests {
                 DEEPAI,
                 DEEPAI_CODE,
                 FREEBUFF,
+                FREECODE,
                 XAI,
                 ANTIGRAVITY,
                 GEMINI_CLI,
@@ -90,7 +95,7 @@ mod tests {
             .into_iter()
             .collect::<HashSet<_>>()
             .len(),
-            15
+            16
         );
         assert_eq!(ANTHROPIC_KEY_HEADER, "x-api-key");
     }

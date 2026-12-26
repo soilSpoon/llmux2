@@ -496,6 +496,29 @@ translates OpenAI Responses and Anthropic Messages via Chat Completions.
 
 WHEN Codebuff returns HTTP 429 with a Retry-After header
 THEN the gateway classifies it as rate limited and retains the retry delay.
+
+### Requirement: FreeCode2API local gateway
+
+A deployment with a `freecode` API key credential SHALL use the local
+FreeCode2API gateway's OpenAI-compatible Chat Completions endpoint
+(`http://127.0.0.1:10088/v1` by default), authenticate with an Authorization
+bearer key, and send the configured upstream model ID (`free` for
+DeepSeek 4.1 Flash, `gemini-neon` for Gemini Helium). The adapter SHALL
+forward Chat Completions JSON and SSE and translate OpenAI Responses and
+Anthropic Messages via Chat Completions, like `freebuff`; the account pool,
+device login and failover stay in FreeCode2API, not in llmux2.
+
+#### Scenario: Configured FreeCode deployment
+
+WHEN a deployment references a `freecode` credential and a configured upstream
+model ID
+THEN the gateway initializes and forwards Chat Completions JSON and SSE, and
+translates OpenAI Responses and Anthropic Messages via Chat Completions.
+
+#### Scenario: FreeCode rate limit
+
+WHEN FreeCode2API returns HTTP 429 with a Retry-After header
+THEN the gateway classifies it as rate limited and retains the retry delay.
 ### Requirement: AWS Quick through Magpie
 
 An `aws_quick` deployment SHALL send Chat Completions to the Magpie gateway.
