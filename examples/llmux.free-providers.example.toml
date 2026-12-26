@@ -686,3 +686,12 @@ shared_quota = "kilo-anonymous"
 priority = 0
 timeout_ms = 60000
 max_context = 256000
+
+# FreeCode2API (https://github.com/2951461586/FreeCode2API) is not in this
+# sample. docs/free-providers.md records it as excluded from free routing on
+# 2026-12-27: its terms forbid rotating devices or accounts to multiply free
+# allowances, and replaying the desktop client's credentials is outside that
+# document's rule. The `freecode` adapter exists for an operator who chooses
+# it as their own opt-in route, and only `billing = "billed"` is accepted there:
+# the loader rejects every class the free-only gate could route. No freecode
+# credential ships here, so this sample needs no FREECODE_API_KEY.

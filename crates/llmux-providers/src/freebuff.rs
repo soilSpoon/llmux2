@@ -66,128 +66,42 @@ impl ProviderAdapter for Freebuff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{response::IntoResponse, routing::post, Json, Router};
+    use crate::openai_compat_fixture::{self as fixture, Fixture, CHUNK};
     use futures_util::StreamExt;
-    use http::{header, StatusCode};
-    use http_body_util::Full;
-    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+    use http::StatusCode;
     use llmux_testkit::TestServer;
-    use llmux_types::{Billing, DeploymentIdx, QuotaSpec, RequestId};
     use serde_json::{json, Value};
     use std::time::Duration;
 
+    // One OpenAI-compatible gateway; the shared fixtures and its assertions
+    // live in `crate::openai_compat_fixture`.
+    const FIXTURE: Fixture = Fixture {
+        kind: "freebuff",
+        provider: provider::FREEBUFF,
+        id: "freebuff",
+        model: "deepseek/deepseek-v4-flash",
+        request_model: "freebuff/deepseek-v4-flash",
+        base_path: "api/v1/",
+        route: "/api/v1/chat/completions",
+        token: "synthetic-freebuff",
+        completion_id: "chatcmpl-freebuff",
+        limited_error: "free_mode_capacity_deferred",
+    };
     const MODEL: &str = "deepseek/deepseek-v4-flash";
-    const CHUNK: &str =
-        r#"{"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#;
-
-    fn deployment(base: &str) -> Deployment {
-        Deployment {
-            headers: HeaderMap::new(),
-            fallback: false,
-            idx: DeploymentIdx(0),
-            id: "freebuff".into(),
-            provider: ProviderKind(provider::FREEBUFF.into()),
-            credential: "key".into(),
-            base_url: format!("{base}/api/v1/").parse().unwrap(),
-            upstream_model: MODEL.into(),
-            strip_request_fields: Box::default(),
-            shared_quota: None,
-            priority: 0,
-            quota: QuotaSpec::default(),
-            timeout: Duration::from_secs(30),
-            max_context: None,
-            nonstream_max_output_tokens: None,
-            expires_at: None,
-            priority_boost: None,
-            priority_boost_until: None,
-            free_until: None,
-            free_until_source: None,
-            billing: Billing::Billed,
-            balance_consuming: false,
-        }
-    }
 
     fn request(format: InboundFormat, stream: bool, body: Value) -> GatewayRequest {
-        GatewayRequest {
-            format,
-            model: "freebuff/deepseek-v4-flash".into(),
-            stream,
-            body: Bytes::from(body.to_string()),
-            anthropic_headers: HeaderMap::new(),
-            est_input_tokens: 1,
-            max_output_tokens: None,
-            context_overflow: None,
-            request_id: RequestId("req".into()),
-            end_user: Some("synthetic-user-hash".into()),
-            client_key: None,
-            image_count: 0,
-            free_only: false,
-            owned_subscription: false,
-            probe: false,
-        }
+        FIXTURE.request(format, stream, body)
     }
 
     async fn upstream() -> TestServer {
-        TestServer::start(Router::new().route(
-            "/api/v1/chat/completions",
-            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-                assert_eq!(headers[header::AUTHORIZATION], "Bearer synthetic-freebuff");
-                assert_eq!(body["model"], MODEL);
-                assert!(body.get("user").is_none());
-                assert!(body.get("input").is_none());
-                assert_eq!(body["messages"][0]["role"], "user");
-                match body["messages"][0]["content"].as_str().unwrap() {
-                    "limited" => (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        [(header::RETRY_AFTER, "7")],
-                        Json(json!({"error":"free_mode_capacity_deferred"})),
-                    )
-                        .into_response(),
-                    "stream" => {
-                        assert_eq!(body["stream"], true);
-                        assert_eq!(headers[header::ACCEPT], "text/event-stream");
-                        (
-                            [(header::CONTENT_TYPE, "text/event-stream")],
-                            format!("data: {CHUNK}\n\ndata: [DONE]\n\n"),
-                        )
-                            .into_response()
-                    }
-                    "complete" => {
-                        assert_eq!(headers[header::ACCEPT], "application/json");
-                        Json(json!({
-                            "id":"chatcmpl-freebuff", "object":"chat.completion", "model":MODEL,
-                            "choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}],
-                            "usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3},
-                        }))
-                        .into_response()
-                    }
-                    _ => panic!("unexpected prompt"),
-                }
-            }),
-        ))
-        .await
-        .unwrap()
+        FIXTURE.upstream().await
     }
 
     async fn exchange(
         server: &TestServer,
         req: &GatewayRequest,
     ) -> Result<GatewayResponse, UpstreamError> {
-        let adapter = Freebuff::new();
-        assert_eq!(adapter.kind().0.as_ref(), "freebuff");
-        let dep = deployment(&server.url());
-        let client = Client::builder(TokioExecutor::new()).build_http();
-        let outgoing = adapter
-            .build_request(
-                req,
-                &dep,
-                &AuthMaterial::Bearer("synthetic-freebuff".into()),
-            )
-            .await
-            .unwrap();
-        assert!(outgoing.headers()[header::AUTHORIZATION].is_sensitive());
-        let response = client.request(outgoing.map(Full::new)).await.unwrap();
-        adapter.parse_response(req, &dep, response).await
+        fixture::exchange(&FIXTURE, &Freebuff::new(), server, req).await
     }
 
     #[tokio::test]
