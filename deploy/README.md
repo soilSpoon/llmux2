@@ -168,10 +168,26 @@ and its own supply, is recorded as `unheld_needs_ack` with `reason_code`
 `supply_changed`, and the rest of the hold continues, because one re-used id
 must not discard the plan and ledger the other lanes need. The deploy gate
 demands `--ack-billing-change` for it, so prune still stops before the swap.
-Regeneration can also drop supply even when the class does not change: a site
-credential that is neither declared in `site.toml` nor present in the dump is
-not rebuilt, and a connection the dump marks `is_active=0` is not imported at
-all. The lanes that used it come back on another credential, or not at all.
+Regeneration can drop supply even when the class does not change, and the
+no-trusted-route case is the one to diagnose first: a site credential that is
+neither declared in `site.toml` nor present in the dump is not rebuilt, and a
+connection the dump marks `is_active=0` is not imported at all. The prune path
+is not that case: it always passes `--trusted-config` with the active slot's
+file, and `regen_guard::restore_free_routes` can put back a lane the
+regeneration dropped. A trusted deployment of the same model is restored when
+it is `free`, not a `fallback`, unexpired, not on a provider the guard refuses
+to resurrect, names the same upstream model version, and its credential is
+present and enabled in the trusted file and not disabled in the final config;
+its upstream model must not be on the approved-drop list. Its credential,
+shared quota or credit pool are copied from the trusted file when the
+regeneration dropped them, and a route that conflicts with the regenerated
+identity stops the write. Every trusted deployment that qualifies is restored,
+except a model the dead list removes, so a second lane of the same model comes
+back too. A lane that disappeared from the dump can therefore stay on its old
+credential, and the `is_active=0` connection disappears only when no trusted
+free route covers it. If regeneration would lose a trusted free route, the
+import refuses to write the configuration unless every restored route is
+stopped or expired, with its credential disabled or its expiry passed.
 A surviving id whose class also changed is recorded as `unheld_needs_ack` and
 the gate asks for the same acknowledgment; an id that comes back with the same
 class needs none, because the gate compares classes by id.
