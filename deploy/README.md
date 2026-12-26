@@ -176,18 +176,20 @@ is not that case: it always passes `--trusted-config` with the active slot's
 file, and `regen_guard::restore_free_routes` can put back a lane the
 regeneration dropped. A trusted deployment of the same model is restored when
 it is `free`, not a `fallback`, unexpired, not on a provider the guard refuses
-to resurrect, names the same upstream model version, and its credential is
-present and enabled in the trusted file and not disabled in the final config;
-its upstream model must not be on the approved-drop list. Its credential,
-shared quota or credit pool are copied from the trusted file when the
-regeneration dropped them, and a route that conflicts with the regenerated
-identity stops the write. Every trusted deployment that qualifies is restored,
-except a model the dead list removes, so a second lane of the same model comes
-back too. A lane that disappeared from the dump can therefore stay on its old
-credential, and the `is_active=0` connection disappears only when no trusted
-free route covers it. If regeneration would lose a trusted free route, the
-import refuses to write the configuration unless every restored route is
-stopped or expired, with its credential disabled or its expiry passed.
+to resurrect, names the same upstream model version, and, when it names a
+credential, that credential is present and enabled in the trusted file and
+not disabled in the final config; a lane that declares only a provider
+qualifies without one. Its upstream model must not be on the approved-drop
+list. Its credential, shared quota or credit pool are copied from the
+trusted file when the regeneration dropped them, and a route that conflicts
+with the regenerated identity stops the write. Every trusted deployment that
+qualifies is restored, except a model the dead list removes, so a second
+lane of the same model comes back too. A lane that disappeared from the
+dump can therefore stay on its old credential, and the `is_active=0`
+connection disappears only when no trusted free route covers it. If
+regeneration would still lack an eligible trusted free route, the import
+refuses to write the configuration; a route whose credential is stopped
+or whose expiry has passed is not restored at all.
 A surviving id whose class also changed is recorded as `unheld_needs_ack` and
 the gate asks for the same acknowledgment; an id that comes back with the same
 class needs none, because the gate compares classes by id.
