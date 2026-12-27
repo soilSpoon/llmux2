@@ -1,7 +1,8 @@
 # Official free API providers
 
 Research snapshot: **2026-11-20** for the standing provider comparison; the
-temporary-offer eligibility audit was refreshed **2026-12-18** and is configured in
+temporary-offer eligibility audit was refreshed **2026-12-18** and extended
+**2026-12-27** with one exclusion; its eligible offers are configured in
 [`examples/llmux.free-providers.example.toml`](../examples/llmux.free-providers.example.toml),
 a separate sample because it needs five extra provider keys the quickstart does
 not. Official pages were
@@ -125,6 +126,23 @@ direct NVIDIA NIM trial routes; its Kilo, Cloudflare, FreeModel, Experiential
 and Morph entries are not disabled by this audit. The Packet cutoff is verified
 provider evidence, while the
 Experiential recheck cutoff and all conservative guards are explicitly local.
+
+### Eligibility addition on 2026-12-27
+
+A 2026-12-26 X post promoted FreeCode2API, a Go bridge that repackages the
+freecode.sh desktop client's funded models as an OpenAI/Anthropic API. It is
+recorded here as excluded so it is not re-investigated as free capacity. No
+sample entry, code path or test changed.
+
+| Provider | Sample status | Verified terms and local controls |
+| --- | --- | --- |
+| freecode.sh funded models (FreeCode2API bridge) | Excluded from free routing | The funded models reach `api.freecode.sh` only through the desktop app's device login, replayed as a DPoP-signed token with an `x-freecode-machine-identity` fingerprint [FC1]. No official API key and no documented anonymous access exist; the allowance is a percentage on the account [FC2]. Its terms forbid evading usage limits and rotating accounts or devices to multiply free allowances [FC3], which is what the bridge's account pool, per-account device salt and egress proxy pool do [FC1]. Replaying consumer credentials in a third-party client is outside this document's rule, so `free` (DeepSeek-V4.1-Flash-1214) and `gemini-neon` (Gemini Helium) are not configurable free lanes here. |
+
+The same model line already has an eligible keyed route: FreeModel's free plan
+lists `deepseek-v4.1-flash-1017` [F2], an older build than the 1214 the bridge
+names, so excluding this source costs no unique capacity. The post's headline
+token count has no freecode or DeepSeek page behind it; both publish a
+percentage allowance or per-token prices, not a 10-digit grant.
 
 ## Fixture candidates whose free class is not settled (WO-SUPPLY-REPAIR N)
 
@@ -457,6 +475,32 @@ page only exposes account-specific limits, no number is invented.
   1.5× per the plan page. Astra and GLM maintenance is an availability status,
   not loss of free eligibility or an expiry. The page states no data-retention
   policy.
+- **FC1** [FreeCode2API README](https://github.com/2951461586/FreeCode2API)
+  (MIT; created 2026-12-25; retrieved 2026-12-27): “复用桌面端同款的设备登录
+  （OAuth device flow + DPoP 自证）与机器指纹”, meaning it reuses the desktop
+  client's device login and machine fingerprint against
+  `api.freecode.sh`. The interface table sends `/v1/chat/completions` through
+  the upstream Anthropic Messages protocol and passes `/v1/messages` through.
+  “上游按出口 IP 做风控与限流”, and accounts are bound one per egress proxy.
+  “上游模型 ID：当前目录只给了 `free`（默认，DeepSeek 4.1 Flash 12-14）与
+  `gemini-neon`（Gemini Helium）”. The README also warns that the refresh token
+  rotates and one state file must not be shared by two hosts. A local
+  `CGO_ENABLED=0 go build` produced a 7,991,650-byte binary from a `go.mod`
+  with no `require` block.
+- **FC2** [freecode usage limits](https://freecode.sh/docs/usage-limits) and
+  [models](https://freecode.sh/docs/models) (retrieved 2026-12-27): “No. Try
+  one project in your browser as a guest, or sign in with your freecode
+  account. You don't buy model credits or enter a provider API key.” “The list
+  holds the models freecode currently funds. You need no API key and no
+  payment for any of them.” “Once you sign in, your first request on a daily
+  model like DeepSeek starts a 24-hour window. Your first Gemini Helium request
+  starts a separate seven-day window.” Allowances are shown as a percentage;
+  no token total is published.
+- **FC3** [freecode terms](https://freecode.sh/terms) (retrieved 2026-12-27):
+  “You may not evade security or usage limits, create or rotate accounts or
+  devices to multiply free allowances, or resell service access without our
+  permission. Ordinary agent automation through supported features is
+  permitted.”
 
 ## What current llmux2 can configure
 
