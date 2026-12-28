@@ -580,7 +580,11 @@ gate. The wrapper then:
   exit path, success or failure. The installed wrapper's `EXIT` trap removed
   only `export.json` and left the filtered file — the file the filter wrote
   after reading the secret file and the one the wrapper then imported — on
-  disk. It may not outlive a run, and it may not be declared as a snapshot;
+  disk. It may not outlive a run, and it may not be declared as a snapshot.
+  The box still held 14 files with decrypted keys when this was written, 10 of
+  them mode `0644`; their owner is narrowing the modes to `0600` first, and
+  deleting them is the owner's decision. A file already left behind is
+  outside this wrapper's reach until the next run;
 - regenerates `llmux-next.toml` with the site's supplemental importer flags
   sourced from `~/llmux2/import.env` as a bash array (`IMPORT_FLAGS=(--omniroute-fallback
   … --nous-state …)` — the same arguments the original import used, so a
@@ -663,7 +667,14 @@ data: `site-patch.py` blocks into `site-patch.toml`, `filter-export.py` rules
 into whatever tracked equivalent exists — its three rules have none yet, so
 that file has to stay until one is added — the disabled credentials from
 `apply-runtime-state.sh` into `site.toml` as `disabled = true`, and
-`sync-ci2-models.sh` removed after its unit is stopped. Losing those steps changes nothing today, in this order:
+`sync-ci2-models.sh` removed after its unit is stopped. One rule in
+`site-patch.py` has no equivalent either: its (v) and (v2) blocks keep the
+`vibe/*` models free, and the 13 `upstream-mistral-vibe` legs are free today
+only because of them. `site-patch.toml` inserts a new deployment; it may not
+rewrite an existing leg's class (a rewrite is refused, and
+`an_existing_leg_may_not_be_rewritten` pins that), so a site that migrates
+`site-patch.py` without translating that rule loses 13 free legs to the
+billing gate. Losing those steps changes nothing today, in this order:
 
 - `apply-runtime-state.sh` re-applied `disabled` on
   `upstream-2dde6243-21b6-42a1-8d53-459cb5025603` and
@@ -684,6 +695,20 @@ that file has to stay until one is added — the disabled credentials from
 That is deliberate: the previous box ran a local fork of the wrapper with
 untracked postprocessors, and both failures are exactly what the contract
 refuses.
+
+**Billing classes on the box are not evidence.** `~/llmux2/billing-provenance.json`
+records all 1,041 serving legs as `reason_code=unknown` with
+`reason_source=config_only`: the served classes are the values the config
+kept, not observations of what the supply costs. The box's installed wrapper
+predates #240, so it passes no `--trusted-config`, and the candidate recomputes
+every class from the importer's evidence: legs whose free class has no evidence
+come out `billed` — the 67 metered `mistral` legs and the 3 `100milionseek`
+legs today — and the deploy gate then demands an acknowledgment for each of
+them. This wrapper adds no such flag and keeps no unproven free class:
+preserving a class without evidence is the site owner's decision, recorded as
+one acknowledgment per leg, never a default of the prune path. The
+`--trusted-config` line in this wrapper comes from #240, whose scope is a lane
+the regeneration dropped, not a class that survived.
 
 `llmux2-prune.service` carries `OnFailure=llmux2-alert.service`: a failed
 weekly run starts the alert evaluator, so the failure is evaluated against the
