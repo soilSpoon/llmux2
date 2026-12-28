@@ -164,9 +164,8 @@ fn a_second_run_writes_the_same_bytes() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
+    assert!(
         String::from_utf8_lossy(&output.stdout).contains("already present"),
-        true,
         "a rerun must report the block as already present"
     );
     assert_eq!(fs::read(&fixture.config).unwrap(), first);
