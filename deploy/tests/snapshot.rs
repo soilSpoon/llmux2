@@ -144,14 +144,13 @@ fn freshness_accepts_a_fresh_manifest_that_covers_serving() {
     let fixture = Fixture::new();
     fixture.full_coverage(now());
     let output = fixture.run(now(), 3600);
-    assert!(
-        output.status.success(),
-        "{}",
-        fixture.stderr(&output)
-    );
+    assert!(output.status.success(), "{}", fixture.stderr(&output));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("serving fully covered"), "{stdout}");
-    assert!(stdout.contains("covers 2 models, 2 deployments, 1 credentials"), "{stdout}");
+    assert!(
+        stdout.contains("covers 2 models, 2 deployments, 1 credentials"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -336,7 +335,15 @@ fn freshness_requires_every_option() {
     for args in [
         vec!["freshness", "--snapshot", "x"],
         vec!["freshness", "--snapshot", "x", "--config", "y"],
-        vec!["freshness", "--snapshot", "x", "--config", "y", "--now", "1"],
+        vec![
+            "freshness",
+            "--snapshot",
+            "x",
+            "--config",
+            "y",
+            "--now",
+            "1",
+        ],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_llmux2-deploy"))
             .args(&args)
@@ -347,7 +354,17 @@ fn freshness_requires_every_option() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("required:"));
     }
     let output = Command::new(env!("CARGO_BIN_EXE_llmux2-deploy"))
-        .args(["freshness", "--now", "x", "--snapshot", "s", "--config", "c", "--max-age", "1"])
+        .args([
+            "freshness",
+            "--now",
+            "x",
+            "--snapshot",
+            "s",
+            "--config",
+            "c",
+            "--max-age",
+            "1",
+        ])
         .env("HOME", &fixture.root)
         .output()
         .unwrap();

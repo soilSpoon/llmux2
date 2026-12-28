@@ -24,8 +24,11 @@ use std::{collections::BTreeSet, fs, path::Path};
 /// are counted on both sides instead of only on the serving side.
 fn load(path: &Path, label: &str) -> Result<ConfigInventory> {
     ConfigInventory::load(path).map_err(|error| {
-        format!("{label} {} is not a configuration the gateway loads: {error}", path.display())
-            .into()
+        format!(
+            "{label} {} is not a configuration the gateway loads: {error}",
+            path.display()
+        )
+        .into()
     })
 }
 

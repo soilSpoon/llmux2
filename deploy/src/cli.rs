@@ -1,6 +1,6 @@
 use crate::{
     alert::{self, Thresholds},
-    file_sha256, drift, reload, site_patch, snapshot, Deployment, Host, ProbeModels, Result,
+    drift, file_sha256, reload, site_patch, snapshot, Deployment, Host, ProbeModels, Result,
 };
 use std::{
     env,

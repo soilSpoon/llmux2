@@ -134,7 +134,10 @@ fn the_deployment_lands_under_its_anchor_at_last() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(legs_of(&fixture.config_text(), "anchor"), ["anchor-0", "site-leg"]);
+    assert_eq!(
+        legs_of(&fixture.config_text(), "anchor"),
+        ["anchor-0", "site-leg"]
+    );
     assert_eq!(legs_of(&fixture.config_text(), "other"), ["other-0"]);
 }
 
@@ -144,7 +147,10 @@ fn the_first_block_goes_to_the_head_of_its_anchor() {
     fixture.write_patch(&PATCH.replace("position = \"last\"", "position = \"first\""));
     let output = fixture.run();
     assert!(output.status.success());
-    assert_eq!(legs_of(&fixture.config_text(), "anchor"), ["site-leg", "anchor-0"]);
+    assert_eq!(
+        legs_of(&fixture.config_text(), "anchor"),
+        ["site-leg", "anchor-0"]
+    );
 }
 
 #[test]

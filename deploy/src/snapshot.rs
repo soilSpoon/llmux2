@@ -113,7 +113,12 @@ fn describe(label: &str, missing: &BTreeSet<String>) -> Option<String> {
 fn modified(path: &Path) -> Result<u64> {
     let modified = fs::metadata(path)
         .and_then(|metadata| metadata.modified())
-        .map_err(|error| format!("cannot read modification time of {}: {error}", path.display()))?
+        .map_err(|error| {
+            format!(
+                "cannot read modification time of {}: {error}",
+                path.display()
+            )
+        })?
         .duration_since(UNIX_EPOCH)
         .map_err(|_| format!("{} has a modification time before 1970", path.display()))?;
     Ok(modified.as_secs())
@@ -135,8 +140,12 @@ pub(crate) fn check(snapshot: &Path, active: &Path, now: u64, max_age: u64) -> R
             path.display()
         )
     })?;
-    let manifest: Manifest = serde_json::from_str(&text)
-        .map_err(|error| format!("snapshot manifest {} is not valid JSON: {error}", path.display()))?;
+    let manifest: Manifest = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "snapshot manifest {} is not valid JSON: {error}",
+            path.display()
+        )
+    })?;
     if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
         return Err(format!(
             "snapshot manifest {} has schema_version {}, not {}",

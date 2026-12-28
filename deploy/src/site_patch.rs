@@ -81,9 +81,7 @@ fn models_of(document: &toml::Value) -> Option<&Vec<toml::Value>> {
 }
 
 fn deployments(model: &toml::Value) -> Option<&Vec<toml::Value>> {
-    model
-        .get("deployments")
-        .and_then(toml::Value::as_array)
+    model.get("deployments").and_then(toml::Value::as_array)
 }
 
 fn model_name(model: &toml::Value) -> Option<&str> {
@@ -95,15 +93,16 @@ fn deployment_id(deployment: &toml::Value) -> Option<&str> {
 }
 
 fn find_model(models: &[toml::Value], name: &str) -> Option<usize> {
-    models.iter().position(|model| model_name(model) == Some(name))
+    models
+        .iter()
+        .position(|model| model_name(model) == Some(name))
 }
 
 /// Every place the id appears, as `(model index, deployment index)`.
 fn find_all(models: &[toml::Value], id: &str) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
     for (model_index, model) in models.iter().enumerate() {
-        for (deployment_index, deployment) in deployments(model).into_iter().flatten().enumerate()
-        {
+        for (deployment_index, deployment) in deployments(model).into_iter().flatten().enumerate() {
             if deployment_id(deployment) == Some(id) {
                 found.push((model_index, deployment_index));
             }
@@ -118,9 +117,8 @@ fn find_all(models: &[toml::Value], id: &str) -> Vec<(usize, usize)> {
 pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
     let patch_text = fs::read_to_string(patch)
         .map_err(|error| format!("cannot read site patch {}: {error}", patch.display()))?;
-    let declared: PatchFile = toml::from_str(&patch_text).map_err(|error| {
-        format!("site patch {} is not valid TOML: {error}", patch.display())
-    })?;
+    let declared: PatchFile = toml::from_str(&patch_text)
+        .map_err(|error| format!("site patch {} is not valid TOML: {error}", patch.display()))?;
     if declared.schema_version != 1 {
         return Err(format!(
             "site patch {} has schema_version {}, not 1",
@@ -245,8 +243,17 @@ pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
             resolved.len()
         ));
     }
-    crate::atomic_write(config, |output| std::io::Write::write_all(output, &bytes), 0o600)
-        .map_err(|error| format!("cannot write patched candidate {}: {error}", config.display()))?;
+    crate::atomic_write(
+        config,
+        |output| std::io::Write::write_all(output, &bytes),
+        0o600,
+    )
+    .map_err(|error| {
+        format!(
+            "cannot write patched candidate {}: {error}",
+            config.display()
+        )
+    })?;
 
     Ok(format!(
         "site patch: inserted {inserted} deployment(s); {} declared deployment(s) sit where their anchors declare",
@@ -256,8 +263,8 @@ pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
 
 fn verify(bytes: &[u8], declared: &[Declared]) -> Result<()> {
     let text = std::str::from_utf8(bytes).map_err(|_| "patched candidate is not UTF-8")?;
-    let document: toml::Value =
-        toml::from_str(text).map_err(|error| format!("patched candidate does not parse: {error}"))?;
+    let document: toml::Value = toml::from_str(text)
+        .map_err(|error| format!("patched candidate does not parse: {error}"))?;
     let models = models_of(&document).ok_or("patched candidate has no models array")?;
 
     for entry in declared {

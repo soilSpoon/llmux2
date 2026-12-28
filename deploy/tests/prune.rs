@@ -83,7 +83,13 @@ impl Fixture {
         .unwrap();
         fs::write(dir.join("llmux-a.toml"), ACTIVE).unwrap();
         // Written after the snapshot, so the statement is about those bytes.
-        Self::write_manifest_for(&dir.join("export.json"), unix_now(), MODELS, DEPLOYMENTS, CREDENTIALS);
+        Self::write_manifest_for(
+            &dir.join("export.json"),
+            unix_now(),
+            MODELS,
+            DEPLOYMENTS,
+            CREDENTIALS,
+        );
         Self { home }
     }
 
@@ -271,8 +277,13 @@ fn prune_regenerates_twice_from_a_retained_snapshot_without_a_live_export() {
     }
     let patch = format!("{} ", lines[1]);
     assert!(
-        patch.contains(&format!(" --config {}", dir.join("llmux-next.toml").display()))
-            && patch.contains(&format!(" --patch {}", dir.join("site-patch.toml").display())),
+        patch.contains(&format!(
+            " --config {}",
+            dir.join("llmux-next.toml").display()
+        )) && patch.contains(&format!(
+            " --patch {}",
+            dir.join("site-patch.toml").display()
+        )),
         "site patch step did not receive the candidate and the declaration: {log}"
     );
 }
