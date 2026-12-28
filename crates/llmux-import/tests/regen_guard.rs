@@ -438,41 +438,41 @@ fn trusted_same_version_free_models_aliases_and_additional_paths_survive_regen()
     assert!(!text.contains("TRUSTED_DEEPAI_KEY-value"));
 }
 
-/// The overlay's leg carries another supply than the served slot. The import
-/// cannot refuse it: a declared site rule owns the class, credential and
-/// address of a leg it names and rewrites them after the import, so the same
-/// difference before the patch may be the rule's input. The refusal belongs to
-/// `--verify-trusted`, which reads the config that would ship.
-const OTHER_SUPPLY_OVERLAY: &str = r#"[[credentials]]
-id = "overlay-cred"
+/// The served slot holds `openai-pin-0` as a free route. Regeneration writes the
+/// same id from the export as a billed leg, and no declared site rule owns that
+/// change: the class was lost in the candidate itself. The import repairs and
+/// records the deferred judgment; `--verify-trusted` is the stage that refuses
+/// it on the config that would ship.
+fn lost_free_class_trusted_config() -> &'static str {
+    r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "upstream-fast"
 kind = "api_key"
-provider = "openai_compat"
-key = "env:OVERLAY_KEY"
+provider = "openai"
+key = "env:TRUSTED_UPSTREAM_FAST"
 
 [[models]]
-name = "claude-haiku-5.5"
+name = "openai/pin"
 
 [[models.deployments]]
-id = "deepai-claude-haiku-5-5"
-credential = "overlay-cred"
-upstream_model = "claude-haiku-4-5"
-base_url = "https://overlay.example/v1"
+id = "openai-pin-0"
+credential = "upstream-fast"
+upstream_model = "pin"
+base_url = "https://api.openai.com/v1"
 billing = "free"
 priority = 0
-"#;
+"#
+}
 
 #[test]
-fn a_route_that_still_carries_another_supply_is_refused_after_the_patch() {
+fn a_route_that_lost_its_free_class_is_refused_after_the_patch() {
     let dir = tempfile::tempdir().unwrap();
-    let trusted = write(dir.path(), "trusted.toml", trusted_config());
-    let overlay = write(dir.path(), "site.toml", OTHER_SUPPLY_OVERLAY);
+    let trusted = write(dir.path(), "trusted.toml", lost_free_class_trusted_config());
     let output_path = dir.path().join("out.toml");
-    let output = run_import(
-        dir.path(),
-        &trusted,
-        &output_path,
-        &[PathBuf::from("--overlay"), overlay],
-    );
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
     assert_success(&output);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -482,7 +482,7 @@ fn a_route_that_still_carries_another_supply_is_refused_after_the_patch() {
     let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
     assert!(
         !verify.status.success(),
-        "the post-patch guard accepted a served free route carrying another supply: {}",
+        "the post-patch guard accepted a served free route that lost its class: {}",
         fs::read_to_string(&output_path).unwrap()
     );
     let stderr = String::from_utf8_lossy(&verify.stderr);
