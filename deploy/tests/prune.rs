@@ -79,6 +79,15 @@ impl Fixture {
             format!("{}\n", sha256(&Self::script())),
         )
         .unwrap();
+        // The reviewed parked-legs list ships the same way: the wrapper refuses
+        // to decide which legs to leave out from bytes it cannot prove.
+        let parked = dir.join("bin/parked-legs.toml");
+        fs::write(&parked, b"schema_version = 1\n").unwrap();
+        fs::write(
+            dir.join("bin/parked-legs.toml.sha256"),
+            format!("{}\n", sha256(&parked)),
+        )
+        .unwrap();
         fs::write(dir.join("export.json"), b"{\"credentials\":[]}").unwrap();
         set_private(&dir.join("export.json"));
         fs::write(dir.join("dead-models.json"), b"[]").unwrap();
@@ -727,6 +736,25 @@ fn a_wrapper_that_is_not_the_released_file_refuses_to_run() {
     text.push_str("\n# a local edit the release never shipped\n");
     fs::write(&installed, text).unwrap();
     let output = fixture.run_path(&installed);
+    assert_rejected(&fixture, &output, "is not the released file");
+}
+
+#[test]
+fn a_parked_legs_list_that_is_not_the_released_file_refuses_to_run() {
+    // A box that installs the list without its released hash cannot prove
+    // which supplies it parked.
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.dir().join("bin/parked-legs.toml.sha256")).unwrap();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "no released parked-legs hash");
+
+    // A local edit of the installed list after the release wrote its hash.
+    let fixture = Fixture::new();
+    let parked = fixture.dir().join("bin/parked-legs.toml");
+    let mut text = fs::read_to_string(&parked).unwrap();
+    text.push_str("\n[[parked]]\ndeployment = \"served-leg\"\nmodel = \"served-model\"\ncredential = \"upstream-c\"\nreason = \"no_success_in_seven_days\"\nevidence_date = \"2026-12-28\"\n");
+    fs::write(&parked, text).unwrap();
+    let output = fixture.run();
     assert_rejected(&fixture, &output, "is not the released file");
 }
 

@@ -39,6 +39,10 @@ const RELEASE_FILES: [&str; 10] = [
     // accept the legs a regeneration left out on purpose.
     "parked-legs.toml",
 ];
+/// Release files whose released hash a run proves against a sidecar beside
+/// them: the wrapper before it runs anything, and the list it reads to decide
+/// which parked legs to leave out.
+const HASH_SIDECARS: [&str; 2] = ["llmux2-prune.sh", "parked-legs.toml"];
 const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
     "llmux2-autodeploy.service",
     "llmux2-autodeploy.timer",
@@ -1148,10 +1152,11 @@ fn release_tools_that_do_not_match(root: &Path, manifest: &Value) -> Vec<&'stati
         let installed = root.join("bin").join(name);
         let bytes_match =
             crate::file_sha256(&installed).is_ok_and(|actual| actual == *expected_sha);
-        // The prune wrapper refuses to run when its sidecar names other bytes,
-        // so an absent or stale sidecar is an incomplete installation too.
+        // The prune wrapper and the parked list refuse to run when their
+        // sidecar names other bytes, so an absent or stale sidecar is an
+        // incomplete installation too.
         let sidecar_matches =
-            name != "llmux2-prune.sh" || wrapper_sidecar_matches(root, expected_sha);
+            !HASH_SIDECARS.contains(&name) || sidecar_matches(root, name, expected_sha);
         if !bytes_match || !sidecar_matches {
             stale.push(name);
         }
@@ -1159,8 +1164,8 @@ fn release_tools_that_do_not_match(root: &Path, manifest: &Value) -> Vec<&'stati
     stale
 }
 
-fn wrapper_sidecar_matches(root: &Path, expected_sha: &str) -> bool {
-    fs::read_to_string(root.join("bin/llmux2-prune.sh.sha256"))
+fn sidecar_matches(root: &Path, name: &str, expected_sha: &str) -> bool {
+    fs::read_to_string(root.join("bin").join(format!("{name}.sha256")))
         .map(|sidecar| sidecar.trim() == expected_sha)
         .unwrap_or(false)
 }
@@ -1291,7 +1296,7 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
     // against their released hash before the run uses them, so the install
     // publishes the hash of the exact bytes it just installed. A local edit
     // then disagrees with that file and prune refuses to run.
-    for name in ["llmux2-prune.sh", "parked-legs.toml"] {
+    for name in HASH_SIDECARS {
         let hash = crate::file_sha256(&root.join("bin").join(name))?;
         atomic_write(
             &root.join("bin").join(format!("{name}.sha256")),
