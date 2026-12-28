@@ -1681,3 +1681,60 @@ fn a_legacy_antigravity_route_on_a_custom_host_does_not_abort_regeneration() {
         "a target the current host rule rejects must not be restored"
     );
 }
+const SITE_CLASS_OVERLAY: &str = r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "billed"
+priority = 0
+"#;
+
+fn leg_billing(document: &toml::Value, model: &str, id: &str) -> Option<String> {
+    document["models"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some(model))?
+        .get("deployments")?
+        .as_array()?
+        .iter()
+        .find(|deployment| deployment["id"].as_str() == Some(id))
+        .and_then(|deployment| deployment["billing"].as_str())
+        .map(str::to_owned)
+}
+
+/// A declared site rule owns the class of a leg it names, and that rule runs
+/// on the candidate after regeneration. A guard that compares the pre-patch
+/// candidate with the served slot therefore reports every leg a rule
+/// classifies as a regression. The restore stage must leave the regenerated
+/// class alone and the post-patch guard must decide it.
+#[test]
+fn a_site_class_difference_is_deferred_until_the_patch_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", trusted_single(false, None));
+    let overlay = write(dir.path(), "site.toml", SITE_CLASS_OVERLAY);
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let candidate: toml::Value =
+        toml::from_str(&fs::read_to_string(&output_path).unwrap()).unwrap();
+    assert_eq!(
+        leg_billing(&candidate, "claude-haiku-5.5", "deepai-claude-haiku-5-5"),
+        Some("billed".to_owned()),
+        "the restore stage overwrote the regenerated class with the served one"
+    );
+}
