@@ -228,6 +228,17 @@ fn handoff_probe_fixture_with_log(
     toml.push_str(config_extra);
     fs::write(root.join("llmux.toml"), &toml).unwrap();
     fs::write(root.join("llmux-a.toml"), toml + live_extra).unwrap();
+    if !live_extra.is_empty() {
+        // A model only the live slot carries is exactly what the sweep leaves
+        // in dead-models.json. The inventory guard reads that file as the
+        // evidence for the removal, so the probe still runs and this fixture
+        // keeps testing how the removed sibling's usage counts.
+        fs::write(
+            root.join("dead-models.json"),
+            serde_json::to_vec(&live_only_model_names(live_extra)).unwrap(),
+        )
+        .unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     executable(
@@ -464,6 +475,22 @@ fn handoff_workers_probe_with_live_extra(
         log,
         live_extra,
     )
+}
+
+/// The model names a live-only config fragment declares, read the same way
+/// the sweep names them in dead-models.json.
+fn live_only_model_names(fragment: &str) -> Vec<String> {
+    fragment
+        .split("[[models]]")
+        .skip(1)
+        .filter_map(|block| {
+            block.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("name = '")
+                    .and_then(|rest| rest.rfind('\'').map(|end| rest[..end].to_owned()))
+            })
+        })
+        .collect()
 }
 
 fn workers_usage(day_offset: u64, deployment: &str, tokens: Option<u64>) -> String {
