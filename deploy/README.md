@@ -564,9 +564,13 @@ tools. `llmux2-deploy snapshot-record` writes `<snapshot>.manifest.json`.
 The tracked drop-in performs the sequence in order, with no operator command
 between the steps: `llmux2-deploy export-filter` reads the dump's private
 temporary, writes a second private temporary, and the step then replaces
-`~/llmux2/export.snapshot.json` atomically; `llmux2-deploy snapshot-record
---export ~/llmux2/export.snapshot.json --active ~/llmux2/active.json
---source omniroute-sqlite-dump` records it. A site that installs the drop-in
+`~/llmux2/export.snapshot.json` atomically. The drop-in reads `"slot"` from
+`~/llmux2/active.json`, the same pointer the wrapper reads, and calls
+`llmux2-deploy snapshot-record --export ~/llmux2/export.snapshot.json
+--active ~/llmux2/llmux-$slot.toml --source omniroute-sqlite-dump` on the
+slot config the gateway loads (not the pointer JSON, which is not a
+configuration). It refuses before the dump when the slot is unreadable or
+that file is missing. A site that installs the drop-in
 therefore needs no manual filter or manifest step before the weekly prune.
 The filter's output must not be a reserved transient (`export.json` or
 `export.filtered.json`): it is the retained snapshot, and the manifest must

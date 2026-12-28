@@ -8,12 +8,44 @@
 //! below are their reviewed identity: a release ships these bytes beside the
 //! tools, and nothing starts the drop-in until a site installs it on its own
 //! prune unit.
+//!
+//! The drop-in's arguments are executed here, not only matched as strings.
+//! `snapshot-record` takes the slot config the gateway loads; passing the
+//! `active.json` pointer made the box's first real run stop after the filter,
+//! so the test writes the same fixture files and runs the same bash line the
+//! unit runs, then requires the manifest beside the snapshot.
 
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 const DUMP_SHA256: &str = "76efc7f42503a3bc4276433f231288a30de38287eba095450f4fc837f9217f3f";
-const DROP_IN_SHA256: &str = "eaa2e322ef000bbc70d66f08cade4edfdabddc0c79155f0c31de92deba58b079";
+const DROP_IN_SHA256: &str = "ee04c8c1527019891540692d380a09adf36a47520056c0630242adf4b37a9c4b";
+const DROP_IN: &str = include_str!("../producer/refresh-export.conf");
+const CANDIDATE: &str = include_str!("fixtures/export-filter-candidate.json");
+const EXPECTED: &str = include_str!("fixtures/export-filter-expected.json");
+const RULES: &str = include_str!("../export-filter.toml");
+const BOX_SECRET: &str = "/home/opc/llmux2/secrets/upstream-b81dac90-8af2-4bfd-8fc9-94c15b6cd3c6";
+const DAHL_SECRET: &str = "approved-dahl-key-from-the-site-secret-file\n";
+const BOX_ROOT: &str = "root=/home/opc/llmux2";
+const BOX_DUMP: &str = "/usr/bin/sudo -n /usr/bin/podman exec -i omniroute node - < \"$root/dump-omniroute.js\" > \"$raw\"";
+const ACTIVE: &str = r#"[server]
+listen = "127.0.0.1:8090"
+
+[[models]]
+name = "served-model"
+[[models.deployments]]
+id = "served-leg"
+provider = "openai_responses"
+upstream_model = "gpt-5-mini"
+billing = "free"
+"#;
 
 fn path(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -30,6 +62,125 @@ fn sha256(path: &Path) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+/// The box paths in the drop-in's `ExecStartPre` replaced with a temporary
+/// site and the container dump replaced with a copy of the fixture dump. The
+/// slot read, both stages and their arguments stay the unit's own bytes.
+fn script(root: &Path) -> String {
+    let line = DROP_IN
+        .lines()
+        .find(|line| line.starts_with("ExecStartPre="))
+        .expect("the drop-in must carry one ExecStartPre");
+    let body = &line["ExecStartPre=".len()..];
+    let open = body.find('\'').expect("the ExecStartPre command is quoted");
+    let close = body
+        .rfind('\'')
+        .expect("the ExecStartPre command is quoted");
+    let inner = &body[open + 1..close];
+    assert!(
+        !inner.contains('\''),
+        "the payload cannot carry a single quote inside the unit's single-quoted command: {inner}"
+    );
+    // systemd turns `$$` into one literal `$` before the shell sees the line.
+    let payload = inner.replace("$$", "$");
+    assert!(
+        !payload.contains("$$"),
+        "the unit's dollar escaping must be pairs: {payload}"
+    );
+    assert_eq!(
+        payload.matches(BOX_ROOT).count(),
+        1,
+        "the drop-in must name the box site root once: {payload}"
+    );
+    assert_eq!(
+        payload.matches(BOX_DUMP).count(),
+        1,
+        "the drop-in must run the container dump once: {payload}"
+    );
+    let script = payload
+        .replace(BOX_ROOT, &format!("root={}", root.display()))
+        .replace(BOX_DUMP, "/bin/cp -- \"$DUMP_FIXTURE\" \"$raw\"");
+    // The unit's absolute `mv` is the box's; a test host may keep it in /bin.
+    let mv = if Path::new("/usr/bin/mv").exists() {
+        "/usr/bin/mv"
+    } else {
+        "/bin/mv"
+    };
+    let script = script.replace("/usr/bin/mv", mv);
+    assert_eq!(
+        script.matches("snapshot-record --export \"$root/export.snapshot.json\" --active \"$active\" --source omniroute-sqlite-dump").count(),
+        1,
+        "the drop-in must record the manifest from the slot config it resolved: {script}"
+    );
+    assert!(
+        !script.contains("--active \"$root/active.json\""),
+        "the pointer JSON is not the slot config the gateway loads: {script}"
+    );
+    script
+}
+
+struct Fixture {
+    root: PathBuf,
+    dump: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "llmux2-ops-producer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        let tool = root.join("bin/llmux2-deploy");
+        fs::copy(env!("CARGO_BIN_EXE_llmux2-deploy"), &tool).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let secret = root.join("secrets/dahl");
+        fs::write(&secret, DAHL_SECRET).unwrap();
+        let rules = RULES.replace(BOX_SECRET, secret.to_str().unwrap());
+        assert!(
+            rules.contains(secret.to_str().unwrap()),
+            "the tracked rules must name the box's secret path"
+        );
+        fs::write(root.join("bin/export-filter.toml"), rules).unwrap();
+        let dump = root.join("dump.json");
+        fs::write(&dump, CANDIDATE).unwrap();
+        fs::write(
+            root.join("active.json"),
+            r#"{"slot": "a", "listen": "127.0.0.1:8090"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("llmux-a.toml"), ACTIVE).unwrap();
+        Self { root, dump }
+    }
+
+    fn run(&self) -> std::process::Output {
+        Command::new("/bin/bash")
+            .arg("-c")
+            .arg(script(&self.root))
+            .env("LLMUX2_OPS_ROOT", &self.root)
+            .env("HOME", &self.root)
+            .env("DUMP_FIXTURE", &self.dump)
+            .output()
+            .unwrap()
+    }
+
+    fn snapshot(&self) -> PathBuf {
+        self.root.join("export.snapshot.json")
+    }
+
+    fn manifest(&self) -> PathBuf {
+        self.root.join("export.snapshot.json.manifest.json")
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 #[test]
@@ -66,5 +217,119 @@ fn the_tracked_drop_in_publishes_the_snapshot_private() {
     assert!(
         !text.contains("/export.json"),
         "the drop-in must not retain a raw dump under the reserved name: {text}"
+    );
+}
+
+#[test]
+fn the_drop_in_records_the_manifest_from_the_active_slot() {
+    let fixture = Fixture::new();
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "the drop-in failed: stdout {} stderr {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot = fixture.snapshot();
+    let manifest = fixture.manifest();
+    assert!(snapshot.is_file(), "no snapshot beside the fixture");
+    assert!(manifest.is_file(), "no manifest beside the snapshot");
+    assert_eq!(
+        fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "the snapshot holds decrypted keys and must stay private"
+    );
+    let observed: Value = serde_json::from_str(&fs::read_to_string(&snapshot).unwrap()).unwrap();
+    let expected: Value = serde_json::from_str(EXPECTED).unwrap();
+    assert_eq!(
+        observed, expected,
+        "the filtered snapshot must be the tracked filter's output"
+    );
+    let manifest: Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(manifest["source"], "omniroute-sqlite-dump");
+    assert_eq!(manifest["models"], serde_json::json!(["served-model"]));
+    assert_eq!(manifest["deployments"], serde_json::json!(["served-leg"]));
+    let leftovers: Vec<String> = fs::read_dir(&fixture.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".export"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the drop-in left temporary files behind: {leftovers:?}"
+    );
+    assert!(
+        !fixture.root.join("export.json").exists(),
+        "the drop-in must not retain a raw dump under the reserved name"
+    );
+}
+
+#[test]
+fn the_drop_in_refuses_before_the_dump_when_the_slot_is_unreadable() {
+    let fixture = Fixture::new();
+    // No fixture dump at this path: if the dump ran first, its error would
+    // replace the slot message, so the message also proves the early exit.
+    let missing_dump = fixture.root.join("dump-not-provided.json");
+    let missing_dump_script = script(&fixture.root);
+    fs::write(
+        fixture.root.join("active.json"),
+        r#"{"listen": "127.0.0.1:8090"}"#,
+    )
+    .unwrap();
+    let no_slot = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(&missing_dump_script)
+        .env("LLMUX2_OPS_ROOT", &fixture.root)
+        .env("HOME", &fixture.root)
+        .env("DUMP_FIXTURE", &missing_dump)
+        .output()
+        .unwrap();
+    assert!(
+        !no_slot.status.success(),
+        "an active.json without a slot must stop the step"
+    );
+    let stderr = String::from_utf8_lossy(&no_slot.stderr);
+    assert!(
+        stderr.contains("no deployed slot in"),
+        "the failure must name the missing slot: {stderr}"
+    );
+    assert!(
+        !stderr.contains("dump-not-provided"),
+        "the slot must be resolved before the dump runs: {stderr}"
+    );
+    assert!(
+        !fixture.snapshot().exists(),
+        "a refused step must publish nothing"
+    );
+
+    fs::write(
+        fixture.root.join("active.json"),
+        r#"{"slot": "b", "listen": "127.0.0.1:8090"}"#,
+    )
+    .unwrap();
+    let no_config = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(&missing_dump_script)
+        .env("LLMUX2_OPS_ROOT", &fixture.root)
+        .env("HOME", &fixture.root)
+        .env("DUMP_FIXTURE", &missing_dump)
+        .output()
+        .unwrap();
+    assert!(
+        !no_config.status.success(),
+        "a slot without its config must stop the step"
+    );
+    let stderr = String::from_utf8_lossy(&no_config.stderr);
+    assert!(
+        stderr.contains("no active slot config at"),
+        "the failure must name the missing slot config: {stderr}"
+    );
+    assert!(
+        !stderr.contains("dump-not-provided"),
+        "the slot config must be checked before the dump runs: {stderr}"
+    );
+    assert!(
+        !fixture.snapshot().exists(),
+        "a refused step must publish nothing"
     );
 }
