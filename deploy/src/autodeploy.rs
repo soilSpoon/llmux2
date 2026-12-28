@@ -196,13 +196,20 @@ fn execute(options: &Options) -> Result<()> {
     let failure_for_sha = state["failure"]["sha"].as_str() == Some(sha.as_str());
     let installation_incomplete =
         failure_for_sha && state["failure"]["recovery"].as_str() == Some("installation_incomplete");
-    let missing_tools = missing_installed_release_tools(&options.root);
     let release_dir = options.root.join("releases").join(&sha);
     let discovery_units_need_install = discovery_activation_supported(&options.root)
         && discovery_units_missing_or_stale(&release_dir);
+    // The candidate manifest is fetched before the current-main shortcut because
+    // a tool path that exists is not an installed release tool: the bytes must
+    // match the released hash. A stale file otherwise survives every poll as
+    // "already current".
+    let Some((manifest, assets)) = fetch_candidate(options, &sha)? else {
+        return Ok(());
+    };
+    let stale_tools = release_tools_that_do_not_match(&options.root, &manifest);
     let repair_release_tools = current_main
         && (!failure_for_sha || installation_incomplete)
-        && (!missing_tools.is_empty() || discovery_units_need_install || installation_incomplete);
+        && (!stale_tools.is_empty() || discovery_units_need_install || installation_incomplete);
     // A serving build is not success while its release tools are incompletely installed.
     // Retry only that installation; do not repeat the slot transition. When the
     // staged release itself predates a newly added tool, fall through and stage
@@ -210,7 +217,7 @@ fn execute(options: &Options) -> Result<()> {
     if current_main
         && installation_incomplete
         && !backoff_active(&state, &sha)
-        && release_tools_staged(&release_dir)
+        && release_tools_staged(&release_dir, &manifest)
     {
         return complete_release_tool_installation(
             &options.root,
@@ -225,8 +232,7 @@ fn execute(options: &Options) -> Result<()> {
     // Likewise, an already-current gateway whose tool set is incomplete (for
     // example after the first upgrade carried a tool the prior agent did not
     // know) must continue through the verified release path instead of taking it.
-    if current_main && !failure_for_sha && missing_tools.is_empty() && !discovery_units_need_install
-    {
+    if current_main && !failure_for_sha && stale_tools.is_empty() && !discovery_units_need_install {
         state["last_deployed_sha"] = json!(sha);
         state["last_deployed_at"] = json!(now_epoch());
         state["failure"] = Value::Null;
@@ -288,35 +294,6 @@ fn execute(options: &Options) -> Result<()> {
         println!("autodeploy: backoff still active for {sha}");
         return Ok(());
     }
-
-    let release = match github_api_optional(options, &format!("/releases/tags/{}", options.tag))? {
-        Some(release) => release,
-        None => {
-            println!("autodeploy: release tag {} does not exist yet", options.tag);
-            return Ok(());
-        }
-    };
-    let assets = release["assets"].as_array().cloned().unwrap_or_default();
-    let latest_asset = assets
-        .iter()
-        .find(|asset| asset["name"].as_str() == Some("latest.json"));
-    let Some(latest_asset) = latest_asset else {
-        println!("autodeploy: no latest.json candidate is published yet");
-        return Ok(());
-    };
-    let latest_url = latest_asset["browser_download_url"]
-        .as_str()
-        .ok_or("latest.json asset has no browser_download_url")?;
-    let latest_bytes = download_bytes(latest_url, 1024 * 1024)?;
-    let manifest: Value = serde_json::from_slice(&latest_bytes)?;
-    if manifest["commit_sha"].as_str() != Some(sha.as_str()) {
-        println!(
-            "autodeploy: candidate {:?} is not current main {sha}; build is pending or out of date",
-            manifest["commit_sha"].as_str()
-        );
-        return Ok(());
-    }
-    validate_manifest(&manifest, &sha)?;
 
     let run_id = manifest["workflow_run_id"]
         .as_u64()
@@ -475,6 +452,39 @@ fn execute(options: &Options) -> Result<()> {
             Err(message.into())
         }
     }
+}
+
+fn fetch_candidate(options: &Options, sha: &str) -> Result<Option<(Value, Vec<Value>)>> {
+    let release = match github_api_optional(options, &format!("/releases/tags/{}", options.tag))? {
+        Some(release) => release,
+        None => {
+            println!("autodeploy: release tag {} does not exist yet", options.tag);
+            return Ok(None);
+        }
+    };
+    let assets = release["assets"].as_array().cloned().unwrap_or_default();
+    let Some(latest_asset) = assets
+        .iter()
+        .find(|asset| asset["name"].as_str() == Some("latest.json"))
+    else {
+        println!("autodeploy: no latest.json candidate is published yet");
+        return Ok(None);
+    };
+    let latest_url = latest_asset["browser_download_url"]
+        .as_str()
+        .ok_or("latest.json asset has no browser_download_url")?
+        .to_owned();
+    let latest_bytes = download_bytes(&latest_url, 1024 * 1024)?;
+    let manifest: Value = serde_json::from_slice(&latest_bytes)?;
+    if manifest["commit_sha"].as_str() != Some(sha) {
+        println!(
+            "autodeploy: candidate {:?} is not current main {sha}; build is pending or out of date",
+            manifest["commit_sha"].as_str()
+        );
+        return Ok(None);
+    }
+    validate_manifest(&manifest, sha)?;
+    Ok(Some((manifest, assets)))
 }
 
 fn check_dependencies() -> Result<()> {
@@ -1107,11 +1117,48 @@ fn attempt_rollback(
     }
 }
 
-fn missing_installed_release_tools(root: &Path) -> Vec<&'static str> {
-    RELEASE_FILES
+fn released_tool_hashes(manifest: &Value) -> BTreeMap<&str, &str> {
+    manifest["files"]
+        .as_array()
         .into_iter()
-        .filter(|name| !root.join("bin").join(name).is_file())
+        .flatten()
+        .filter_map(|file| {
+            let name = file["name"].as_str()?;
+            let sha = file["sha256"].as_str()?;
+            RELEASE_FILES.contains(&name).then_some((name, sha))
+        })
         .collect()
+}
+
+/// Every installed release tool must exist *and* hold the bytes the verified
+/// manifest released. Existence alone let an older wrapper or binary stay on
+/// the box while the agent reported "already current".
+fn release_tools_that_do_not_match(root: &Path, manifest: &Value) -> Vec<&'static str> {
+    let expected = released_tool_hashes(manifest);
+    let mut stale = Vec::new();
+    for name in RELEASE_FILES {
+        let Some(expected_sha) = expected.get(name) else {
+            stale.push(name);
+            continue;
+        };
+        let installed = root.join("bin").join(name);
+        let bytes_match =
+            crate::file_sha256(&installed).is_ok_and(|actual| actual == *expected_sha);
+        // The prune wrapper refuses to run when its sidecar names other bytes,
+        // so an absent or stale sidecar is an incomplete installation too.
+        let sidecar_matches =
+            name != "llmux2-prune.sh" || wrapper_sidecar_matches(root, expected_sha);
+        if !bytes_match || !sidecar_matches {
+            stale.push(name);
+        }
+    }
+    stale
+}
+
+fn wrapper_sidecar_matches(root: &Path, expected_sha: &str) -> bool {
+    fs::read_to_string(root.join("bin/llmux2-prune.sh.sha256"))
+        .map(|sidecar| sidecar.trim() == expected_sha)
+        .unwrap_or(false)
 }
 
 fn user_systemd_dir() -> Result<PathBuf> {
@@ -1163,13 +1210,28 @@ fn discovery_units_missing_or_stale(release_dir: &Path) -> bool {
     }) || fs::read(discovery_activation_marker(&target_dir)).ok() != Some(expected_activation)
 }
 
-fn release_tools_staged(release_dir: &Path) -> bool {
-    RELEASE_FILES
+fn release_tools_staged(release_dir: &Path, manifest: &Value) -> bool {
+    let expected_tools = released_tool_hashes(manifest);
+    let expected_systemd: BTreeMap<&str, &str> = manifest["systemd_files"]
+        .as_array()
         .into_iter()
-        .all(|name| release_dir.join(name).is_file())
-        && RELEASE_SYSTEMD_UNITS
-            .into_iter()
-            .all(|name| release_dir.join("systemd").join(name).is_file())
+        .flatten()
+        .filter_map(|file| {
+            let name = file["name"].as_str()?;
+            let sha = file["sha256"].as_str()?;
+            RELEASE_SYSTEMD_UNITS.contains(&name).then_some((name, sha))
+        })
+        .collect();
+    RELEASE_FILES.into_iter().all(|name| {
+        expected_tools.get(name).is_some_and(|sha| {
+            crate::file_sha256(&release_dir.join(name)).is_ok_and(|actual| actual == *sha)
+        })
+    }) && RELEASE_SYSTEMD_UNITS.into_iter().all(|name| {
+        expected_systemd.get(name).is_some_and(|sha| {
+            crate::file_sha256(&release_dir.join("systemd").join(name))
+                .is_ok_and(|actual| actual == *sha)
+        })
+    })
 }
 
 fn complete_release_tool_installation(
@@ -1213,6 +1275,17 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
             |output| io::copy(&mut input, output).map(|_| ()),
             0o700,
         )?;
+    }
+    // Re-read what the install wrote: a copy that silently kept older bytes
+    // must fail the installation instead of being recorded as deployed.
+    for name in RELEASE_FILES {
+        let released = crate::file_sha256(&release_dir.join(name))?;
+        let installed = crate::file_sha256(&root.join("bin").join(name))?;
+        if installed != released {
+            return Err(
+                format!("installed {name} sha256 does not match the released bytes").into(),
+            );
+        }
     }
     // The prune wrapper verifies itself against the release hash before it
     // runs anything, so the install must publish the hash of the exact bytes

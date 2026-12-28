@@ -728,6 +728,82 @@ fn pr289_already_current_release_installs_tools_the_prior_agent_omitted() {
 }
 
 #[test]
+fn a_stale_installed_tool_is_replaced_from_the_release_by_its_hash() {
+    let fixture = Fixture::new_nondefault_root();
+    // Model the box after the release that first carried the prune wrapper:
+    // the prior agent staged the release with the eight names it knew, copied
+    // them, and the prune wrapper on disk is still the older one it inherited.
+    let package = fixture
+        .root
+        .join("package-src")
+        .join(format!("llmux2-{}-aarch64-linux-gnu", fixture.target));
+    let staged = fixture.root.join("releases").join(&fixture.target);
+    fs::create_dir_all(staged.join("systemd")).unwrap();
+    for name in RELEASE_FILES {
+        let source = package.join(name);
+        let installed = fixture.root.join("bin").join(name);
+        fs::copy(&source, &installed).unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
+        if name != "llmux2-prune.sh" {
+            fs::copy(&source, staged.join(name)).unwrap();
+        }
+    }
+    for unit in RELEASE_SYSTEMD_UNITS {
+        fs::copy(
+            package.join("systemd").join(unit),
+            staged.join("systemd").join(unit),
+        )
+        .unwrap();
+    }
+    let stale_wrapper = fixture.root.join("bin/llmux2-prune.sh");
+    fs::write(&stale_wrapper, "#!/bin/sh\n# an older prune wrapper\n").unwrap();
+    fs::set_permissions(&stale_wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    // A same-named tool whose bytes drifted from the release must also be
+    // replaced, not merely counted as present.
+    let stale_reload = fixture.root.join("bin/llmux2-reload");
+    fs::write(&stale_reload, "#!/bin/sh\n# an older reload\n").unwrap();
+    fs::set_permissions(&stale_reload, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(fixture.root.join("build"), &fixture.target).unwrap();
+
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    for name in ["llmux2-prune.sh", "llmux2-reload"] {
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("bin").join(name)).unwrap(),
+            fs::read_to_string(package.join(name)).unwrap(),
+            "{name} must be replaced with the released bytes"
+        );
+    }
+    let sidecar = fixture.root.join("bin/llmux2-prune.sh.sha256");
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap().trim(),
+        sha256(&package.join("llmux2-prune.sh")),
+        "the install publishes the hash of the bytes it installed"
+    );
+    assert_eq!(
+        fixture.deploy_calls(),
+        "",
+        "an installed-tool repair must not repeat the slot transition"
+    );
+    assert_eq!(fixture.state()["failure"], Value::Null);
+
+    // The next poll sees matching bytes and does not reinstall anything.
+    let first_install = fs::read(&stale_wrapper).unwrap();
+    let second = fixture.run();
+    assert_eq!(second.status.code(), Some(0), "{}", lossy(&second.stderr));
+    assert_eq!(
+        fs::read(&stale_wrapper).unwrap(),
+        first_install,
+        "a matching install is left in place"
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains("already serving current main"),
+        "the second poll takes the already-current path: {}",
+        lossy(&second.stdout)
+    );
+}
+
+#[test]
 fn failed_transition_restores_preserved_pair() {
     let fixture = Fixture::new();
     fs::write(fixture.root.join("mode"), "break").unwrap();
