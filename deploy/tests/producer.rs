@@ -26,7 +26,7 @@ use std::{
 };
 
 const DUMP_SHA256: &str = "76efc7f42503a3bc4276433f231288a30de38287eba095450f4fc837f9217f3f";
-const DROP_IN_SHA256: &str = "ee04c8c1527019891540692d380a09adf36a47520056c0630242adf4b37a9c4b";
+const DROP_IN_SHA256: &str = "854ad2d9e58e108a657aa74a5e86c2ff1030e4089f2d1b69b70d8f313af80242";
 const DROP_IN: &str = include_str!("../producer/refresh-export.conf");
 const CANDIDATE: &str = include_str!("fixtures/export-filter-candidate.json");
 const EXPECTED: &str = include_str!("fixtures/export-filter-expected.json");
@@ -216,6 +216,10 @@ fn the_tracked_drop_in_publishes_the_snapshot_private() {
     let drop_in = path("refresh-export.conf");
     assert_eq!(sha256(&drop_in), DROP_IN_SHA256);
     let text = fs::read_to_string(&drop_in).unwrap();
+    assert!(
+        !text.contains("\\\""),
+        "systemd unescapes a backslash and the next character before the shell sees the line, so the drop-in must not depend on escaped quotes: {text}"
+    );
     assert!(
         text.contains("umask 077"),
         "the drop-in must publish the snapshot as a private file: {text}"
