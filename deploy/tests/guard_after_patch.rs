@@ -198,7 +198,13 @@ fn leg_billing(document: &toml::Value, id: &str) -> Option<String> {
         .get("models")?
         .as_array()?
         .iter()
-        .flat_map(|model| model.get("deployments").and_then(toml::Value::as_array))
+        .flat_map(|model| {
+            model
+                .get("deployments")
+                .and_then(toml::Value::as_array)
+                .map(|deployments| deployments.as_slice())
+                .unwrap_or_default()
+        })
         .find(|deployment| deployment.get("id").and_then(toml::Value::as_str) == Some(id))
         .and_then(|deployment| deployment.get("billing"))
         .and_then(toml::Value::as_str)
