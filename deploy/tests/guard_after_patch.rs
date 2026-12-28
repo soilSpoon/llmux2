@@ -275,7 +275,7 @@ fn a_declared_expiry_of_the_free_route_is_not_a_regression() {
     let fixture = Fixture::new();
     fixture.import();
     fixture.site_patch(
-        "schema_version = 2\n\n[expiries]\n\"deepai-claude-haiku-5-5\" = \"2000-01-01T00:00:00Z\"\n",
+        "schema_version = 2\nparked_expires_at = \"1970-01-01T00:00:00Z\"\n\n[expiries]\n\"deepai-claude-haiku-5-5\" = \"2000-01-01T00:00:00Z\"\n",
     );
     fixture
         .verify()
