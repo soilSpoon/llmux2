@@ -208,7 +208,10 @@ fn a_malformed_parked_file_stops_the_import_instead_of_parking_nothing() {
     );
     let output = dir.path().join("refused.toml");
     let result = import(&input, &output, Some(&parked_path));
-    assert!(!result.status.success(), "a malformed list was read as empty");
+    assert!(
+        !result.status.success(),
+        "a malformed list was read as empty"
+    );
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("model"), "{stderr}");
     assert!(!output.exists(), "a refused import wrote a catalog");
@@ -225,10 +228,7 @@ fn two_entries_for_one_supply_stop_the_import() {
     );
     let output = dir.path().join("refused.toml");
     let result = import(&input, &output, Some(&parked_path));
-    assert!(
-        !result.status.success(),
-        "two entries claimed one supply"
-    );
+    assert!(!result.status.success(), "two entries claimed one supply");
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("own each supply"), "{stderr}");
     assert!(!output.exists(), "a refused import wrote a catalog");
@@ -307,10 +307,17 @@ fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
     let legs = ParkedLegs::parse(DEPLOY_PARKED, "deploy/parked-legs.toml")
         .expect("the shipped parked list must be readable");
     assert_eq!(legs.len(), 70, "the reviewed list parks 70 supplies");
-    let mut models: Vec<&str> = legs.entries().map(|(_, entry)| entry.model.as_str()).collect();
+    let mut models: Vec<&str> = legs
+        .entries()
+        .map(|(_, entry)| entry.model.as_str())
+        .collect();
     models.sort_unstable();
     models.dedup();
-    assert_eq!(models.len(), 70, "each parked entry must name its own model");
+    assert_eq!(
+        models.len(),
+        70,
+        "each parked entry must name its own model"
+    );
     for (_, entry) in legs.entries() {
         assert!(
             entry.reason.contains("billing") || entry.reason.contains("success"),

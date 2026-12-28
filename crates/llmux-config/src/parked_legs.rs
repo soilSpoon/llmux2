@@ -193,7 +193,9 @@ impl ParkedLegs {
 
     /// The entries as `(deployment label, entry)`, in label order.
     pub fn entries(&self) -> impl Iterator<Item = (&str, &ParkedLeg)> + '_ {
-        self.entries.iter().map(|(label, entry)| (label.as_str(), entry))
+        self.entries
+            .iter()
+            .map(|(label, entry)| (label.as_str(), entry))
     }
 
     pub fn len(&self) -> usize {
@@ -244,7 +246,10 @@ fn validate(entry: &ParkedLeg, label: &str) -> Result<(), String> {
         ("upstream_model", &entry.upstream_model),
         ("base_url", &entry.base_url),
     ] {
-        if value.as_deref().is_some_and(|value| value.trim().is_empty()) {
+        if value
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
             return Err(format!(
                 "{label}: parked entry {name} has an empty `{field}`; leave the field out instead"
             ));
@@ -339,7 +344,12 @@ last_success_utc = "2026-11-28T05:34:59Z"
             .unwrap()
             .is_none());
         assert!(legs
-            .resolve("deepseek-v4.1-flash-1017", Some("another-credential"), "x", 1)
+            .resolve(
+                "deepseek-v4.1-flash-1017",
+                Some("another-credential"),
+                "x",
+                1
+            )
             .unwrap()
             .is_none());
         assert!(legs
@@ -350,7 +360,10 @@ last_success_utc = "2026-11-28T05:34:59Z"
 
     #[test]
     fn an_upstream_model_narrows_the_match_to_that_supply() {
-        let text = ONE.replace("base_url =", "upstream_model = \"mistral/deepseek\"\nbase_url =");
+        let text = ONE.replace(
+            "base_url =",
+            "upstream_model = \"mistral/deepseek\"\nbase_url =",
+        );
         let legs = ParkedLegs::parse(&text, "test").unwrap();
         assert!(legs
             .resolve(
@@ -384,10 +397,7 @@ last_success_utc = "2026-11-28T05:34:59Z"
 
     #[test]
     fn a_wildcard_is_not_a_parked_entry() {
-        let text = ONE.replace(
-            "model = \"deepseek-v4.1-flash-1017\"",
-            "model = \"*\"",
-        );
+        let text = ONE.replace("model = \"deepseek-v4.1-flash-1017\"", "model = \"*\"");
         let error = ParkedLegs::parse(&text, "test").unwrap_err();
         assert!(error.contains("wildcard"), "{error}");
     }
@@ -432,11 +442,21 @@ last_success_utc = "2026-11-28T05:34:59Z"
         let legs = ParkedLegs::parse(&text, "test").unwrap();
         assert_eq!(legs.len(), 2);
         assert!(legs
-            .resolve("deepseek-v4.1-flash-1017", Some("upstream-eb94287c"), "y", 2)
+            .resolve(
+                "deepseek-v4.1-flash-1017",
+                Some("upstream-eb94287c"),
+                "y",
+                2
+            )
             .unwrap()
             .is_some());
         assert!(legs
-            .resolve("deepseek-v4.1-flash-1017", Some("upstream-eb94287c"), "x", 2)
+            .resolve(
+                "deepseek-v4.1-flash-1017",
+                Some("upstream-eb94287c"),
+                "x",
+                2
+            )
             .unwrap()
             .is_some());
     }

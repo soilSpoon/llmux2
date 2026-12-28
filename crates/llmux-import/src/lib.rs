@@ -111,7 +111,8 @@ fn drop_parked_legs(
                 let siblings = credential
                     .and_then(|credential| served.get(credential).copied())
                     .unwrap_or(1);
-                let Some(entry) = parked.resolve(&model_name, credential, &upstream, siblings)? else {
+                let Some(entry) = parked.resolve(&model_name, credential, &upstream, siblings)?
+                else {
                     kept.push(deployment);
                     continue;
                 };

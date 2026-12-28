@@ -945,7 +945,8 @@ pub(super) fn restore_free_routes(
             if parked_route(parked, &name, route, siblings)? {
                 continue;
             }
-            if credential_stopped(config, route) || deployment_expired_in_final(config, route, now) {
+            if credential_stopped(config, route) || deployment_expired_in_final(config, route, now)
+            {
                 continue;
             }
             routes.push(route.clone());

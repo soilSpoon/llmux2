@@ -500,12 +500,7 @@ mod tests {
         fs::write(dir.0.join("llmux-a.toml"), served()).unwrap();
         write_parked(
             &dir,
-            &parked_doc(&[(
-                "test-leg",
-                "test-model",
-                "upstream-parked",
-                "gpt-5-mini",
-            )]),
+            &parked_doc(&[("test-leg", "test-model", "upstream-parked", "gpt-5-mini")]),
         );
         let candidate = dir.0.join("llmux-next.toml");
         fs::write(&candidate, without_served()).unwrap();

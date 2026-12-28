@@ -1275,7 +1275,11 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
         fs::create_dir_all(destination.parent().unwrap())?;
         // The reviewed data file is not a program: it keeps its own mode so
         // nobody reads it as one.
-        let mode = if name.ends_with(".toml") { 0o600 } else { 0o700 };
+        let mode = if name.ends_with(".toml") {
+            0o600
+        } else {
+            0o700
+        };
         let mut input = File::open(&source)?;
         atomic_write(
             &destination,
