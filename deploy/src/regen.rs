@@ -47,6 +47,7 @@ use std::path::Path;
 use toml::Value;
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct Rules {
     schema_version: u64,
     #[serde(default)]
@@ -116,12 +117,14 @@ struct Rules {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Shell {
     name: String,
     aliases: Vec<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Numes {
     host: String,
     connection_marker: String,
@@ -130,18 +133,21 @@ struct Numes {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Identity {
     prefix: String,
     families: Vec<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Freellm {
     model_prefix: String,
     credential: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AliasFilter {
     factory_prefix: String,
     suffixes: Vec<String>,
@@ -150,24 +156,28 @@ struct AliasFilter {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeploymentAdd {
     model: String,
     block: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InsertBlock {
     table: String,
     block: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BindQuota {
     id_prefix: String,
     family: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ClassLeg {
     base_url: String,
     credential: String,
@@ -182,6 +192,7 @@ struct ClassLeg {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Park {
     #[serde(default)]
     credentials: Vec<String>,
@@ -191,6 +202,7 @@ struct Park {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RemoveRow {
     model: String,
     id: String,
@@ -198,6 +210,7 @@ struct RemoveRow {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MoveRow {
     source_models: Vec<String>,
     ids: Vec<String>,
@@ -211,6 +224,7 @@ struct MoveRow {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FieldRule {
     #[serde(default)]
     model: Option<String>,
@@ -224,6 +238,7 @@ struct FieldRule {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EnsureField {
     model: String,
     id: String,
@@ -232,16 +247,19 @@ struct EnsureField {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MorphDemotion {
     host_marker: String,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeyPolicy {
     free_only: bool,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Vibe {
     model_prefix: String,
     id_prefix: String,
@@ -255,6 +273,7 @@ struct Vibe {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VibeLane2 {
     primary_suffix: String,
     added_suffix: String,

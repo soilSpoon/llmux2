@@ -338,6 +338,64 @@ fn a_rule_file_with_a_schema_other_than_one_or_two_is_refused() {
 }
 
 #[test]
+fn a_mistyped_rule_key_is_refused_instead_of_ignored() {
+    // A key no struct names used to be ignored, so a mistyped
+    // `clone_priority` left the clone at the primary's priority and the
+    // lanes alternated. The declaration must be refused and named instead.
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.patch,
+        r#"
+schema_version = 2
+
+[vibe]
+model_prefix = "mb/"
+id_prefix = "mb-"
+site_credential = "site-key"
+imported_credential = "imported-key"
+site_ids = []
+billing_from = "billed"
+billing_to = "free"
+
+[vibe.lane2]
+primary_suffix = "-0"
+added_suffix = "-1"
+clone_prioriti = 1
+"#,
+    )
+    .unwrap();
+    let before = fixture.config_text();
+    let output = fixture.run(NOW);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("unknown field `clone_prioriti`"),
+        "a mistyped rule key must be named, not ignored: {error}"
+    );
+    assert_eq!(
+        fixture.config_text(),
+        before,
+        "a refused rule file must not touch the candidate"
+    );
+
+    // The top-level rule table has the same guard: an unknown rule name
+    // cannot be mistaken for a rule that ran.
+    fs::write(
+        &fixture.patch,
+        "schema_version = 2\nremov_models = [\"x\"]\n",
+    )
+    .unwrap();
+    let output = fixture.run(NOW);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("unknown field `remov_models`"),
+        "a mistyped rule name must be named, not ignored: {error}"
+    );
+    assert_eq!(fixture.config_text(), before);
+}
+
+#[test]
 fn the_pinned_clock_decides_a_declared_lane_expiry() {
     // The declared clock, not the wall clock, decides a lane. For one lane
     // that declares an expiry and is not parked, a run before it leaves the

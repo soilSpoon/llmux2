@@ -536,20 +536,24 @@ is shredded on exit, so no path reuses it silently.
 **The producer is tracked and released, but nothing starts it.** The box's
 dump step — open the OmniRoute database read-only, decrypt the `enc:v1:`
 fields with `STORAGE_ENCRYPTION_KEY`, print the rows — is the only thing that
-produces the snapshot prune reads, so its two files are the box's, copied
-verbatim: `deploy/producer/dump-omniroute.js` (sha256 `76efc7f4…`) and
-`deploy/producer/refresh-export.conf` (sha256 `4bafdd7d…`). A release
-installs them at `~/llmux2/bin/` beside the tools; neither is in the
+produces the snapshot prune reads. `deploy/producer/dump-omniroute.js`
+(sha256 `76efc7f4…`) is the box's, copied verbatim; the drop-in
+`deploy/producer/refresh-export.conf` extends that dump step with the two
+tracked stages below, so it is not byte-identical to the box's old drop-in.
+A release installs them at `~/llmux2/bin/` beside the tools; neither is in the
 release's systemd set, so an install starts nothing. A site opts in by
 copying the drop-in to
 `~/.config/systemd/user/llmux2-prune.service.d/refresh-export.conf` and the
 dump to the path the drop-in names (`~/llmux2/dump-omniroute.js` on the box;
 edit both paths when the site root differs), then running
-`systemctl --user daemon-reload`. The drop-in writes the dump through
-`umask 077` and `mv`, so the file it leaves is `0600`; the wrapper refuses a
-looser mode. Whether the dump can run stays site-local: it needs that
-container, that database and that key, and this repository neither starts
-nor reads them.
+`systemctl --user daemon-reload`. The drop-in runs the whole sequence under
+`umask 077`: dump to a private temporary, `export-filter` to a second
+private temporary, atomic `mv` over `export.snapshot.json`, then
+`snapshot-record` writes `export.snapshot.json.manifest.json`. No raw dump
+is retained and no temporary survives the step. The wrapper refuses a
+snapshot with a looser mode. Whether the dump can run stays site-local: it
+needs that container, that database and that key, and this repository
+neither starts nor reads them.
 
 Everything after the dump is tracked and shipped too: `llmux2-deploy
 export-filter` applies `export-filter.toml` to the dump (drop the self-bridge
@@ -557,11 +561,14 @@ node and connection, copy the approved Dahl key from the site's secret file,
 drop the ling-3 combo and its prefix mappings); with no `--rules` it reads
 `<root>/bin/export-filter.toml`, the copy a release installs beside the
 tools. `llmux2-deploy snapshot-record` writes `<snapshot>.manifest.json`.
-The sequence is one run of each, in order: `llmux2-deploy export-filter
---input ~/llmux2/export.json --output ~/llmux2/export.snapshot.json`, then
-`llmux2-deploy snapshot-record --export ~/llmux2/export.snapshot.json
---active ~/llmux2/active.json --source omniroute-sqlite-dump`. The filter's
-output must not be a reserved transient (`export.json` or
+The tracked drop-in performs the sequence in order, with no operator command
+between the steps: `llmux2-deploy export-filter` reads the dump's private
+temporary, writes a second private temporary, and the step then replaces
+`~/llmux2/export.snapshot.json` atomically; `llmux2-deploy snapshot-record
+--export ~/llmux2/export.snapshot.json --active ~/llmux2/active.json
+--source omniroute-sqlite-dump` records it. A site that installs the drop-in
+therefore needs no manual filter or manifest step before the weekly prune.
+The filter's output must not be a reserved transient (`export.json` or
 `export.filtered.json`): it is the retained snapshot, and the manifest must
 describe bytes the site's own producer made, not a renamed dump.
 `export-filter.toml` is data: an id, a column or a secret path that moves is
@@ -695,9 +702,11 @@ The wrapper then:
   Parity with the helper is compared on parsed TOML, not bytes: the helper
   edited text, this stage re-emits the parsed document, so comments and
   layout change while every field does not. The differences are named in
-  `REPORT.md`; the one worth knowing here is the helper's vibe-clone regex,
-  which lacked a multiline flag and so never matched its `priority` line: the
-  clone keeps the primary's priority instead of rewriting it;
+  `REPORT.md`; one value the helper wrote is worth knowing here: its
+  vibe-clone rewrite passes an inline `(?m)`, so the `priority` line did
+  match and the inserted clone got priority 1, not the primary's 0. That
+  value is data here (`[vibe.lane2] clone_priority = 1`), not a code
+  default;
 - passes the deployed slot's own `--listen` address read back from
   `active.json` (deploy rejects a regenerated config on a different port);
 - removes only the stale candidate config — the shared `~/llmux2/secrets/`
