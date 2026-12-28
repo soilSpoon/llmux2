@@ -247,6 +247,80 @@ fn a_patch_entry_that_puts_a_key_in_a_header_is_refused() {
 }
 
 #[test]
+fn a_secret_in_a_nested_subtable_is_refused() {
+    // A secret does not have to be a top-level field: an `[patch.deployment.x]`
+    // subtable carries the same key material past a shallow check.
+    let fixture = Fixture::new();
+    fixture.write_patch(&format!(
+        "{PATCH}\n[patch.deployment.client]\napi_key = \"sk-live-example-value\"\n"
+    ));
+    let output = fixture.run();
+    assert_rejected(&output, "secret-shaped field deployment.client.api_key");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !error.contains("sk-live-example-value"),
+        "the refusal must not echo the value in a subtable: {error}"
+    );
+}
+
+#[test]
+fn a_header_table_that_is_not_a_table_is_refused() {
+    // `headers = "Bearer sk-..."` cannot be checked name by name, so it is a
+    // smuggling route and not a declaration.
+    let fixture = Fixture::new();
+    fixture.write_patch(&PATCH.replace(
+        "billing = \"free\"",
+        "billing = \"free\"\nheaders = \"Bearer sk-live-example-value\"",
+    ));
+    let output = fixture.run();
+    assert_rejected(
+        &output,
+        "headers at deployment as a value that is not a table",
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !error.contains("sk-live-example-value"),
+        "the refusal must not echo the header string: {error}"
+    );
+}
+
+#[test]
+fn an_unlisted_auth_header_name_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write_patch(&format!(
+        "{PATCH}\n[patch.deployment.headers]\nX-Goog-Api-Key = \"sk-live-example-value\"\n"
+    ));
+    let output = fixture.run();
+    assert_rejected(&output, "secret-carrying header x-goog-api-key");
+}
+
+#[test]
+fn a_cookie_header_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write_patch(&format!(
+        "{PATCH}\n[patch.deployment.headers]\nCookie = \"session=abc\"\n"
+    ));
+    let output = fixture.run();
+    assert_rejected(&output, "secret-carrying header cookie");
+}
+
+#[test]
+fn userinfo_in_base_url_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write_patch(&PATCH.replace(
+        "billing = \"free\"",
+        "billing = \"free\"\nbase_url = \"https://user:sk-live-example-value@proxy.example.com/v1\"",
+    ));
+    let output = fixture.run();
+    assert_rejected(&output, "puts credentials in base_url");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !error.contains("sk-live-example-value"),
+        "the refusal must not echo the userinfo password: {error}"
+    );
+}
+
+#[test]
 fn an_id_under_another_model_may_not_move() {
     let fixture = Fixture::new();
     fixture.write_patch(&PATCH.replace("id = \"site-leg\"", "id = \"other-0\""));

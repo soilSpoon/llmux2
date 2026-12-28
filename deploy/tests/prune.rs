@@ -43,6 +43,14 @@ fn sha256(path: &Path) -> String {
     out
 }
 
+/// The snapshot holds decrypted provider keys, so it is written 0600.
+fn set_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -72,6 +80,7 @@ impl Fixture {
         )
         .unwrap();
         fs::write(dir.join("export.json"), b"{\"credentials\":[]}").unwrap();
+        set_private(&dir.join("export.json"));
         fs::write(dir.join("dead-models.json"), b"[]").unwrap();
         fs::write(dir.join("site.toml"), b"{}").unwrap();
         fs::write(dir.join("site-patch.toml"), b"schema_version = 1\n").unwrap();
@@ -703,10 +712,15 @@ fn the_untracked_ci2_sync_hook_stops_the_run() {
     fixture.import_stub();
     fixture.deploy_stub();
     let output = fixture.run();
-    assert_rejected(&fixture, &output, "retired omniroute container");
+    assert_rejected(&fixture, &output, "omniroute-keysync.service");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("every 15 minutes") && error.contains("stop and disable"),
+        "the failure must name the live unit and the order that keeps it alive: {error}"
+    );
     assert!(
         !fixture.dir().join("deploy.log").exists(),
-        "a step that depends on the absent container must never reach a deploy"
+        "a live 15-minute job's script must never be dropped by a deploy"
     );
 }
 
@@ -725,14 +739,158 @@ fn an_untracked_hook_with_no_migration_note_still_stops_the_run() {
 }
 
 #[test]
-fn the_released_wrapper_executes_no_container_step() {
+fn the_released_wrapper_never_executes_a_container_step() {
+    // `omniroute` is a live container, so this is not a claim that podman is
+    // never called. check_producer asks `podman container exists` and
+    // `podman image exists` about what producer.env declares; those are
+    // queries. The wrapper never starts, execs into or reads a container.
     let script = fs::read_to_string(Fixture::script()).unwrap();
-    for forbidden in ["podman exec", "podman run", "podman start"] {
+    for forbidden in [
+        "podman exec",
+        "podman run",
+        "podman start",
+        "podman logs",
+        "podman rm",
+    ] {
         assert!(
             !script.contains(forbidden),
-            "the released wrapper must not run a container step: {forbidden}"
+            "the released wrapper must not execute a container step: {forbidden}"
         );
     }
+    for query in ["podman container exists", "podman image exists"] {
+        assert!(
+            script.contains(query),
+            "the declaration query must stay a query, not a step: {query}"
+        );
+    }
+}
+
+#[test]
+fn the_live_keysync_hook_in_bin_stops_the_run() {
+    // The keysync unit runs ~/llmux2/bin/sync-ci2-models.sh, so the scan
+    // follows the name into bin/ instead of only reading the top level.
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("bin/sync-ci2-models.sh"),
+        b"#!/usr/bin/env bash\n# podman exec omniroute ... allowed_models\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "bin/sync-ci2-models.sh");
+    assert!(
+        !fixture.dir().join("deploy.log").exists(),
+        "the live unit's script must be refused before any step"
+    );
+}
+
+#[test]
+fn a_dotfile_helper_at_the_top_stops_the_run() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join(".post-deploy.sh"),
+        b"#!/usr/bin/env bash\nexit 0\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "untracked helper");
+}
+
+#[test]
+fn a_snapshot_another_account_can_read_is_refused() {
+    // The dump decrypts `enc:v1:` fields, so the snapshot is a secret file.
+    // A copy with group or world read must not be imported.
+    let fixture = Fixture::new();
+    let snapshot = fixture.dir().join("export.json");
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(&snapshot).unwrap().permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&snapshot, permissions).unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "mode 644");
+    assert!(
+        !fixture.dir().join("deploy.log").exists(),
+        "a readable snapshot must be refused before any step runs"
+    );
+}
+
+#[test]
+fn a_failed_check_never_echoes_snapshot_content() {
+    // The snapshot's bytes are provider keys. Every failure path names the
+    // file, its mode, its age or its coverage; none may print a value inside
+    // it, because stderr becomes the journal.
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("export.json"),
+        b"{\"credentials\":[{\"key\":\"sk-live-marker-value\"}]}",
+    )
+    .unwrap();
+    set_private(&fixture.dir().join("export.json"));
+    fs::remove_file(fixture.dir().join("export.json.manifest.json")).unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "no readable snapshot manifest");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !error.contains("sk-live-marker-value"),
+        "the refusal must not echo snapshot content: {error}"
+    );
+}
+
+#[test]
+fn an_import_env_that_swallows_a_failure_cannot_pass() {
+    // import.env is sourced, so it could redefine fail() or clear `set -e`.
+    // It is read in a subshell instead: the wrapper's own failure must still
+    // stop the run at the next missing declaration.
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("import.env"),
+        b"IMPORT_FLAGS=(--nous-state x)\nfail() { exit 0; }\n",
+    )
+    .unwrap();
+    fs::remove_file(fixture.dir().join("site-patch.toml")).unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "no site patch");
+    assert!(
+        !fixture.dir().join("deploy.log").exists(),
+        "a redefined fail() in import.env must not let a step run"
+    );
+}
+
+#[test]
+fn an_import_env_that_exits_early_is_refused() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("import.env"),
+        b"IMPORT_FLAGS=(--nous-state x)\nexit 0\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "did not complete");
+}
+
+#[test]
+fn a_producer_env_that_swallows_a_failure_cannot_pass() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("producer.env"),
+        b"PRODUCER_KEY=\"$HOME/llmux2/missing.key\"\nfail() { exit 0; }\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "producer input PRODUCER_KEY=");
 }
 
 #[test]

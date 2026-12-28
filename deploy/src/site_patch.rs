@@ -106,40 +106,78 @@ const SECRET_FIELDS: &[&str] = &[
     "access_token",
 ];
 
-/// Headers that would smuggle a credential into the candidate. Other headers
-/// (a version, a title) stay allowed.
-const SECRET_HEADERS: &[&str] = &["authorization", "x-api-key", "api-key"];
+/// Headers that would smuggle a credential into the candidate. This is a
+/// denylist of the shapes seen and the common auth headers, not an allowlist
+/// of every HTTP header: a header under an unlisted name can still carry a
+/// credential, which is why a deployment should name a credential id instead
+/// of sending headers at all. Other headers (a version, a title) stay allowed.
+const SECRET_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cookie",
+    "set-cookie",
+    "x-auth-token",
+    "x-access-token",
+];
 
+/// Refuse key material anywhere in a declared deployment: a secret-shaped
+/// field or a secret-carrying header at any depth (a `[patch.deployment.extra]`
+/// subtable or a header table), a `headers` value that is not a table (a
+/// string cannot be checked and is a smuggling route), and userinfo in
+/// `base_url` (`https://user:pass@host`). The refusal names the field path and
+/// never echoes the value.
 fn refuse_secret_fields(model: &str, id: &str, deployment: &toml::Value) -> Result<()> {
-    let Some(table) = deployment.as_table() else {
-        return Ok(());
-    };
-    for (field, value) in table {
-        let lower = field.to_ascii_lowercase();
-        if SECRET_FIELDS.contains(&lower.as_str()) {
-            return Err(format!(
-                "site patch deployment {id} under model {model} declares the secret-shaped field {field}; a deployment names a credential id and never carries key material"
-            )
-            .into());
-        }
-        if lower != "headers" {
-            continue;
-        }
-        for name in value
-            .as_table()
-            .into_iter()
-            .flat_map(|headers| headers.keys())
-        {
-            let name = name.to_ascii_lowercase();
-            if SECRET_HEADERS.contains(&name.as_str()) {
+    if let Some(url) = deployment.get("base_url").and_then(toml::Value::as_str) {
+        if let Ok(parsed) = url::Url::parse(url) {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
                 return Err(format!(
-                    "site patch deployment {id} under model {model} declares the secret-carrying header {name}; headers may not carry a credential"
+                    "site patch deployment {id} under model {model} puts credentials in base_url; a deployment names a credential id and base_url carries no userinfo"
                 )
                 .into());
             }
         }
     }
-    Ok(())
+    refuse_secrets_at(model, id, deployment, "deployment")
+}
+
+fn refuse_secrets_at(model: &str, id: &str, value: &toml::Value, path: &str) -> Result<()> {
+    match value {
+        toml::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                refuse_secrets_at(model, id, item, &format!("{path}[{index}]"))?;
+            }
+            Ok(())
+        }
+        toml::Value::Table(table) => {
+            for (field, value) in table {
+                let lower = field.to_ascii_lowercase();
+                if SECRET_FIELDS.contains(&lower.as_str()) {
+                    return Err(format!(
+                        "site patch deployment {id} under model {model} declares the secret-shaped field {path}.{field}; a deployment names a credential id and never carries key material"
+                    )
+                    .into());
+                }
+                if lower == "headers" && !value.is_table() {
+                    return Err(format!(
+                        "site patch deployment {id} under model {model} declares headers at {path} as a value that is not a table; headers must be a table so each name can be checked, and may not carry a credential"
+                    )
+                    .into());
+                }
+                if SECRET_HEADERS.contains(&lower.as_str()) {
+                    return Err(format!(
+                        "site patch deployment {id} under model {model} declares the secret-carrying header {field} at {path}; headers may not carry a credential"
+                    )
+                    .into());
+                }
+                refuse_secrets_at(model, id, value, &format!("{path}.{field}"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn find_model(models: &[toml::Value], name: &str) -> Option<usize> {

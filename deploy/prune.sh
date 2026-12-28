@@ -37,13 +37,16 @@
 # any input, so a missing container, image, DB or key is a named failure here
 # rather than an opaque error from a systemd ExecStartPre step.
 #
-# No step here executes a container. The box's untracked helpers are hard
-# failures instead: filter-export.py (which rewrote a connection key from a
-# secret file), site-patch.py (which appended a block when its anchor was
-# missing and exited 0), apply-runtime-state.sh (which skipped a credential the
-# admin API did not know) and sync-ci2-models.sh (which re-derived
-# allowed_models through the retired `omniroute` container, which no longer
-# exists). Each behavior belongs in tracked data or the importer's own output.
+# No step here executes a container. check_producer only asks podman whether a
+# declared container or image exists; it never runs one. The box's untracked
+# helpers are hard failures instead: filter-export.py (which rewrote a
+# connection key from a secret file), site-patch.py (which appended a block
+# when its anchor was missing and exited 0), apply-runtime-state.sh (which
+# skipped a credential the admin API did not know) and sync-ci2-models.sh
+# (which re-derives allowed_models with podman exec against the live
+# `omniroute` container and is the script a 15-minute systemd unit runs). Each
+# behavior belongs in tracked data, a stopped unit, or the importer's own
+# output.
 set -euo pipefail
 
 dir="$HOME/llmux2"
@@ -78,12 +81,34 @@ verify_released_wrapper() {
 # When producer.env declares how this site produces the snapshot, prove its
 # prerequisites before the import can read a stale, absent or unfresh file.
 # The declared names are the site's; the wrapper never chooses a source.
+# producer.env is a declaration, not code that may decide the run: it is
+# sourced in a subshell, which prints a sentinel only after the file finishes.
+# A file that redefined fail(), cleared `set -e` or exited 0 would otherwise
+# end the wrapper or turn a failed precondition into a silent success.
 check_producer() {
     local env_file="$dir/producer.env"
     [[ -f "$env_file" ]] || return 0
-    # shellcheck source=/dev/null
-    source "$env_file"
-    local variable path
+    local out line index=0 variable path
+    out="$(
+        set +u
+        # shellcheck source=/dev/null
+        source "$env_file" >/dev/null 2>&1 || { echo '!source-failed'; exit 3; }
+        printf '!ok\n%s\n%s\n%s\n%s\n' "${PRODUCER_CONTAINER:-}" "${PRODUCER_IMAGE:-}" "${PRODUCER_DB:-}" "${PRODUCER_KEY:-}"
+    )" || fail "producer.env at $env_file could not be read as a bash declaration"
+    [[ "${out%%$'\n'*}" == '!ok' ]] || fail "producer.env at $env_file did not complete: a declaration may not exit the shell or swallow a failure"
+    PRODUCER_CONTAINER=
+    PRODUCER_IMAGE=
+    PRODUCER_DB=
+    PRODUCER_KEY=
+    while IFS= read -r line; do
+        case "$index" in
+            0) PRODUCER_CONTAINER="$line" ;;
+            1) PRODUCER_IMAGE="$line" ;;
+            2) PRODUCER_DB="$line" ;;
+            3) PRODUCER_KEY="$line" ;;
+        esac
+        index=$((index + 1))
+    done <<< "${out#*$'\n'}"
     if [[ -n "${PRODUCER_CONTAINER:-}" ]]; then
         command -v podman >/dev/null 2>&1 || fail "producer declares container $PRODUCER_CONTAINER but podman is not installed"
         podman container exists "$PRODUCER_CONTAINER" >/dev/null 2>&1 || fail "producer container $PRODUCER_CONTAINER does not exist; produce the snapshot before prune"
@@ -143,42 +168,83 @@ shred_legacy_export() {
     fi
 }
 
-# The box ran four helper scripts that are not in the release. A release
-# install would drop them, and two of them hide a failure when the thing they
-# touch is gone: apply-runtime-state.sh re-applied a credential's disabled
-# state through the admin API and skipped when the id was absent, and
-# sync-ci2-models.sh re-derived allowed_models through the retired `omniroute`
-# container, which no longer exists. A step that depends on an absent container
-# must never reach exit 0, so their presence is a named failure here instead.
-# Each hook's behavior belongs in tracked data or in the importer's own output.
+# The box runs four helper scripts that are not in the release. A release
+# install would drop them, and each turns a missing precondition into a silent
+# success instead of a failure: apply-runtime-state.sh re-applied a
+# credential's disabled state through the admin API and skipped when the id was
+# absent (the two ids it named are in neither serving config, the admin listing
+# nor the import sources, so that step is already a no-op), and
+# sync-ci2-models.sh re-derives allowed_models with podman exec against the
+# live `omniroute` container; it is also the script
+# ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes.
+# A step whose precondition can be absent must never reach exit 0, so their
+# presence is a named failure here instead. Each hook's behavior belongs in
+# tracked data, a stopped unit, or the importer's own output.
+#
+# The scan covers every known hook name at any depth (the live keysync unit
+# runs bin/sync-ci2-models.sh) plus every top-level .py/.sh/.bash file, dotfiles
+# included. A helper under another name in another subdirectory is outside this
+# scan; the release install still drops it, and the README says so.
 # Scripts the producer owns (dump-omniroute.js) are not in this list: the input
 # source is still a user decision.
 refuse_hook() {
-    case "$1" in
+    local display="$1"
+    case "${display##*/}" in
         filter-export.py)
-            fail "untracked input filter $dir/$1 is still installed; it rewrote a connection key from a secret file. Declare its rules as importer flags in $dir/import.env and remove it, otherwise the filter would be dropped silently"
+            fail "untracked input filter $dir/$display is still installed; it rewrote a connection key from a secret file. The repository has no importer flag for its other rules yet, so declare what has a tracked equivalent in $dir/import.env and remove it only then, otherwise the filter would be dropped silently"
             ;;
         site-patch.py)
-            fail "untracked site postprocessor $dir/$1 is still installed; declare its blocks in $dir/site-patch.toml and remove it, otherwise its hooks would be dropped silently"
+            fail "untracked site postprocessor $dir/$display is still installed; declare its blocks in $dir/site-patch.toml and remove it, otherwise its hooks would be dropped silently"
             ;;
         apply-runtime-state.sh)
-            fail "untracked post-deploy hook $dir/$1 is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare disabled = true on that credential in $dir/site.toml and remove the hook"
+            fail "untracked post-deploy hook $dir/$display is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare disabled = true on that credential in $dir/site.toml and remove the hook"
             ;;
         sync-ci2-models.sh)
-            fail "untracked post-deploy hook $dir/$1 is still installed; it re-derived allowed_models through the retired omniroute container, which does not exist and whose database this path must not read. Remove the hook; the catalog is the importer's tracked output"
+            fail "untracked post-deploy hook $dir/$display is still installed; it re-derives allowed_models with podman exec against the live omniroute container and is the script ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes. A release install would drop it and every keysync run would fail: stop and disable that site-local unit first (an operational change the site owner approves), then remove the script. This wrapper does not run it"
             ;;
         *)
-            fail "untracked helper $dir/$1 is installed; this wrapper runs no postprocessor outside the release, so a helper whose presence a release install would drop cannot stay here"
+            fail "untracked helper $dir/$display is installed; this wrapper runs no postprocessor outside the release, so a helper whose presence a release install would drop cannot stay here"
             ;;
     esac
 }
 
 refuse_untracked_hooks() {
-    local hook
-    for hook in "$dir"/*.py "$dir"/*.sh; do
-        [[ -e "$hook" ]] || continue
-        refuse_hook "${hook##*/}"
+    local hook found
+    for hook in filter-export.py site-patch.py apply-runtime-state.sh sync-ci2-models.sh; do
+        while IFS= read -r found; do
+            refuse_hook "${found#"$dir"/}"
+        done < <(find "$dir" \( -type f -o -type l \) -name "$hook" 2>/dev/null)
     done
+    for hook in "$dir"/*.py "$dir"/*.sh "$dir"/*.bash "$dir"/.*.py "$dir"/.*.sh "$dir"/.*.bash; do
+        [[ -e "$hook" || -L "$hook" ]] || continue
+        refuse_hook "${hook#"$dir"/}"
+    done
+}
+
+# import.env is a declaration too: source it in a subshell and carry only the
+# array back, so a redefined fail(), `set +e` or an `exit 0` inside it cannot
+# decide whether the prune continues.
+load_import_flags() {
+    local file="$dir/import.env"
+    [[ -f "$file" ]] || return 0
+    local out line body
+    out="$(
+        set +u
+        IMPORT_FLAGS=()
+        # shellcheck source=/dev/null
+        source "$file" >/dev/null 2>&1 || { echo '!source-failed'; exit 3; }
+        printf '!ok\n'
+        if [[ "${#IMPORT_FLAGS[@]}" -gt 0 ]]; then
+            printf '%s\n' "${IMPORT_FLAGS[@]}"
+        fi
+    )" || fail "import.env at $file could not be read as a bash declaration"
+    [[ "${out%%$'\n'*}" == '!ok' ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
+    body="${out#*$'\n'}"
+    [[ -n "$body" ]] || return 0
+    IMPORT_FLAGS=()
+    while IFS= read -r line; do
+        IMPORT_FLAGS+=("$line")
+    done <<< "$body"
 }
 
 verify_released_wrapper
@@ -187,8 +253,7 @@ check_producer
 
 trap shred_legacy_export EXIT
 IMPORT_FLAGS=()
-# shellcheck source=/dev/null
-[[ -f "$dir/import.env" ]] && source "$dir/import.env"
+load_import_flags
 
 refuse_untracked_hooks
 
@@ -229,6 +294,15 @@ if explicit_snapshot="$(flags_snapshot)"; then
     source_snapshot="$explicit_snapshot"
 fi
 [[ -f "$source_snapshot" ]] || fail "no import snapshot at $source_snapshot; produce one before prune"
+# The snapshot holds the provider keys the dump decrypted, so it is a secret
+# file. Refuse a copy another account can read instead of importing from it.
+snapshot_mode="$(stat -c '%a' "$source_snapshot" 2>/dev/null || stat -f '%Lp' "$source_snapshot" 2>/dev/null || echo unknown)"
+case "$snapshot_mode" in
+    600 | 400) ;;
+    *)
+        fail "snapshot $source_snapshot is mode $snapshot_mode; it holds decrypted provider keys, so the producer must write it with mode 0600 (chmod 600 after producing it)"
+        ;;
+esac
 "$dir/bin/llmux2-deploy" freshness \
     --snapshot "$source_snapshot" \
     --config "$trusted" \

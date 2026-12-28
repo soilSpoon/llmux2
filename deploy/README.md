@@ -520,19 +520,42 @@ gate. The wrapper then:
   (`PRODUCER_CONTAINER`, `PRODUCER_IMAGE`, `PRODUCER_DB`, `PRODUCER_KEY`)
   before it reads any input, so a missing container, image, DB or key is a
   named failure here instead of an opaque systemd `ExecStartPre` error. The
-  wrapper never chooses how the snapshot is produced;
+  wrapper never chooses how the snapshot is produced, and it never assumes
+  one: with no `producer.env` it proves nothing and only the snapshot and its
+  manifest decide. When one is declared, `podman container exists` and
+  `podman image exists` are queries about that declaration — the wrapper
+  never starts, execs into or reads a container. Note the repository: the
+  live path is the drop-in's rootful call
+  (`sudo -n podman exec -i omniroute node - < dump-omniroute.js`, `refresh-
+  export.conf`), and a plain `podman container exists` without sudo answers
+  for the user's own store, where the container is not. A site whose producer
+  lives in the rootful store must declare it in a way its wrapper can prove,
+  or declare no container and lean on the snapshot contract. `producer.env`
+  is read as a declaration only: it is sourced in a subshell that must finish
+  and print its sentinel, so a file that redefines `fail()`, clears `set -e`
+  or calls `exit 0` stops the run instead of deciding it;
 - refuses to run while an untracked helper is still installed, because a
-  release install would drop it and two of the box's helpers turned an absent
-  dependency into a silent success: `filter-export.py` (it rewrote a
+  release install would drop it and each turns a missing precondition into a
+  silent success instead of a failure: `filter-export.py` (it rewrote a
   connection key from a secret file), `site-patch.py` (it appended a block
   when its anchor was missing and exited 0), `apply-runtime-state.sh` (it
   re-applied a credential's disabled state through the admin API and skipped
-  when the id was absent) and `sync-ci2-models.sh` (it re-derived
-  `allowed_models` through the retired `omniroute` container, which no longer
-  exists). Any other `.py` or `.sh` helper in `~/llmux2` is refused the same
-  way. Their behavior belongs in tracked data: `import.env` flags,
-  `site-patch.toml` blocks, or `disabled = true` on the credential in
-  `site.toml`; the catalog is the importer's own output. The released wrapper
+  when the id was absent) and `sync-ci2-models.sh` (it re-derives
+  `allowed_models` with `podman exec` against the live `omniroute` container,
+  and it is the script the live 15-minute `omniroute-keysync.service`
+  timer runs — stop and disable that site-local unit first, an operational
+  change the site owner approves, or every keysync run fails once a release
+  drops it). Any other top-level `.py`, `.sh` or `.bash` file in `~/llmux2`,
+  dotfiles included, is refused the same way. Their behavior belongs in
+  tracked data: `import.env` flags, `site-patch.toml` blocks, or
+  `disabled = true` on the credential in `site.toml`; the catalog is the
+  importer's own output. Two limits are stated rather than fixed. The scan
+  knows the four hook names at any depth plus every top-level script, so a
+  helper under another name in another subdirectory passes this check; a
+  release install still drops it. And `filter-export.py`'s three rules have
+  no tracked equivalent yet: the importer has no flag for them, and no
+  self-bridge blocks them, so its migration path is unproven and a site must
+  translate the rules before removing the file. The released wrapper
   executes no container step;
 - requires `<snapshot>.manifest.json` beside the snapshot it will import and
   checks the statement before the import starts: `schema_version = 1`,
@@ -543,6 +566,16 @@ gate. The wrapper then:
   bytes only to prove they existed before the statement was made; it never
   parses the snapshot, so a producer that over-states its coverage is caught
   by the inventory guard at deploy time instead;
+- treats the snapshot as a secret file, because it is one: the dump opens the
+  producer's database read-only, decrypts the `enc:v1:` fields with the
+  producer's `STORAGE_ENCRYPTION_KEY` and writes the result, `api_keys` rows
+  included, to stdout. The wrapper refuses a snapshot whose mode is not `0600`
+  (or `0400`) before the freshness check, and nothing here prints a value
+  from it: every failure names the path, the mode, the age, or the missing
+  coverage, and the manifest carries the producer's coverage plus the
+  observation time, never key material. The candidate the importer writes is
+  created `0600` too. A site whose producer writes a looser mode must
+  `chmod 600` the file after producing it, or prune fails closed;
 - regenerates `llmux-next.toml` with the site's supplemental importer flags
   sourced from `~/llmux2/import.env` as a bash array (`IMPORT_FLAGS=(--omniroute-fallback
   … --nous-state …)` — the same arguments the original import used, so a
@@ -555,9 +588,17 @@ gate. The wrapper then:
   each inserted block is re-read to prove it sits where its anchor declared,
   a rerun of the same input produces the same bytes, and an existing leg may
   not be rewritten or moved. A declaration may not carry key material either:
-  a secret-shaped field (`api_key`, `key`, `token`, `secret`, `password`, …)
-  or an authorization header is refused without echoing the value, because a
+  a secret-shaped field at any depth (`api_key`, `key`, `token`, `secret`,
+  `password`, … inside a subtable as well as at the top), a `headers` value
+  that is not a table, a secret-carrying header, or userinfo in `base_url`
+  (`https://user:pass@host`) is refused without echoing the value, because a
   deployment names a credential id and the key stays in `~/llmux2/secrets/`.
+  The header names refused are a denylist (`authorization`,
+  `proxy-authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `cookie`,
+  `set-cookie`, `x-auth-token`, `x-access-token`), not an allowlist of every
+  HTTP header, so an unlisted name can still carry a token. The contract is a
+  declaration file, not a general HTTP surface: a deployment that needs
+  per-request headers is outside what this check can promise.
   `schema_version = 1` with no `[[patch]]` entries is a valid no-op, but the
   file itself is required. The old `site-patch.py` found its insertion point
   by a sibling deployment id; this contract anchors by model name and
@@ -595,14 +636,24 @@ gate. The wrapper then:
   name without overwriting the shared data, and its manifest goes with it;
 - skips the run entirely when no sweep output exists yet.
 
+The weekly timer last fired at 2026-12-25 12:43:58 UTC and failed after two
+seconds without leaving `export.json`, a temporary file or a receipt. Its
+error text is gone with the journal rotation and the cause is unconfirmed:
+the dump stage reproduces cleanly today (read-only, exit 0, 3.6 MB,
+`decrypt_fail=0`), so the leading candidates are the next early step
+(`filter-export.py`, which reads the secret file and is not run here) or a
+transient state that no longer exists. Nothing in this contract depends on
+which producer a site runs: if the snapshot or its manifest is absent or
+stale, the run fails closed.
+
 **Deployment prerequisite.** The wrapper's hash, the manifest contract and
 `site-patch.toml` are all mandatory, so the weekly prune fails closed until
 (a) a release has installed `llmux2-prune.sh` and its `.sha256` sidecar via
 autodeploy, and (b) the operator has moved the untracked hooks into tracked
 data: `site-patch.py` blocks into `site-patch.toml`, `filter-export.py` rules
 into `import.env`, the disabled credentials from `apply-runtime-state.sh`
-into `site.toml` as `disabled = true`, and `sync-ci2-models.sh` retired. Losing
-those steps changes nothing today, in this order:
+into `site.toml` as `disabled = true`, and `sync-ci2-models.sh` removed after
+its unit is stopped. Losing those steps changes nothing today, in this order:
 
 - `apply-runtime-state.sh` re-applied `disabled` on
   `upstream-2dde6243-21b6-42a1-8d53-459cb5025603` and
@@ -610,15 +661,19 @@ those steps changes nothing today, in this order:
   serving config (44 credentials each), nor the admin API listing, nor the
   three import sources, so the step is already a no-op and losing it re-applies
   nothing;
-- `sync-ci2-models.sh` is also the `ExecStart` of
-  `~/.config/systemd/user/omniroute-keysync.service` (timer active), so the
-  unit must be stopped and disabled **before** the script is removed or every
-  keysync run fails. That unit is site-local: no code here owns it, and
-  stopping it is an operational change for the site owner. Its
-  `allowed_models` derivation must not survive either: the `omniroute`
-  container is retired and its database must not be read by this path. That is deliberate: the previous box ran a local
-fork of the wrapper with untracked postprocessors, and both failures are
-exactly what the contract refuses.
+- `sync-ci2-models.sh` is the `ExecStart` of
+  `~/.config/systemd/user/omniroute-keysync.service`, a live 15-minute timer
+  job whose last run exited 0 and whose journal shows no failures. It works
+  through the rootful store; the `omniroute` container is healthy there. So
+  the unit must be stopped and disabled **before** the script is removed, or
+  every keysync run fails once a release drops it. That unit is site-local:
+  no code here owns it, stopping it is an operational change for the site
+  owner, and `allowed_models` has to come from the importer's tracked
+  catalog rather than from that script.
+
+That is deliberate: the previous box ran a local fork of the wrapper with
+untracked postprocessors, and both failures are exactly what the contract
+refuses.
 
 `llmux2-prune.service` carries `OnFailure=llmux2-alert.service`: a failed
 weekly run starts the alert evaluator, so the failure is evaluated against the
@@ -626,7 +681,7 @@ shipped thresholds and lands in the alert journal, and a site that pushes
 notifications wires its own notifier to that trigger. The unit stores no
 notification credential.
 
-Before retiring OmniRoute, save a final export using the same site filters
+Before any change to the export path, save a final export using the same site filters
 as before (such as removing self-references). Keep the snapshot outside
 version control in an owner-only location (file mode `0600`). It contains
 plaintext credentials. The name `~/llmux2/export.json` is reserved for
