@@ -297,7 +297,7 @@ refuse_hook() {
             fail "untracked site postprocessor $dir/$display is still installed; this wrapper runs no post-patch step, so its rules would stop silently. Install the repository's deploy/site-patch.toml at $dir/site-patch.toml (schema_version = 2 carries the whole rule set, including the vibe/* lane rule), edit it as site data, and remove the helper"
             ;;
         apply-runtime-state.sh)
-            fail "untracked post-deploy hook $dir/$display is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare disabled = true on that credential in $dir/site.toml and remove the hook"
+            fail "untracked post-deploy hook $dir/$display is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare the credential in disable_credentials in $dir/site-patch.toml and remove the hook"
             ;;
         sync-ci2-models.sh)
             fail "untracked post-deploy hook $dir/$display is still installed; it re-derives allowed_models by running a command inside the live omniroute container and is the script ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes. This wrapper never calls it, so prune stops re-deriving allowed_models here. You must stop and disable that site-local unit first (an operational change the site owner approves), then remove the script: deleting it while the unit is enabled makes every keysync run fail"
