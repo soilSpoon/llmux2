@@ -299,7 +299,7 @@ fn the_pinned_clock_decides_a_declared_lane_expiry() {
     let parked = rules["parked"].as_table().unwrap();
     let (lane, stamp) = expiries
         .iter()
-        .find(|(key, stamp)| {
+        .find(|(key, _)| {
             !parked.contains_key(key.as_str())
                 && all_legs(&document(CANDIDATE))
                     .iter()
