@@ -156,7 +156,7 @@ fn refuse_secrets_at(model: &str, id: &str, value: &toml::Value, path: &str) -> 
                 let lower = field.to_ascii_lowercase();
                 if SECRET_FIELDS.contains(&lower.as_str()) {
                     return Err(format!(
-                        "site patch deployment {id} under model {model} declares the secret-shaped field {path}.{field}; a deployment names a credential id and never carries key material"
+                        "site patch deployment {id} under model {model} declares the secret-shaped field {path}.{lower}; a deployment names a credential id and never carries key material"
                     )
                     .into());
                 }
@@ -168,7 +168,7 @@ fn refuse_secrets_at(model: &str, id: &str, value: &toml::Value, path: &str) -> 
                 }
                 if SECRET_HEADERS.contains(&lower.as_str()) {
                     return Err(format!(
-                        "site patch deployment {id} under model {model} declares the secret-carrying header {field} at {path}; headers may not carry a credential"
+                        "site patch deployment {id} under model {model} declares the secret-carrying header {lower} at {path}; headers may not carry a credential"
                     )
                     .into());
                 }

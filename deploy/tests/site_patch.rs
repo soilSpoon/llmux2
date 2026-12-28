@@ -218,7 +218,7 @@ fn a_patch_entry_that_carries_a_secret_is_refused() {
     ));
     let before = fixture.config_text();
     let output = fixture.run();
-    assert_rejected(&output, "secret-shaped field api_key");
+    assert_rejected(&output, "secret-shaped field deployment.api_key");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
         !error.contains("sk-live-example-value"),

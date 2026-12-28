@@ -336,6 +336,60 @@ fn prune_rejects_a_snapshot_that_uses_the_legacy_export_file() {
 }
 
 #[test]
+fn a_leftover_filter_result_is_removed_on_a_failing_path() {
+    // The old filter wrote export.filtered.json and the wrapper read it as the
+    // snapshot. It holds the same decrypted provider keys, so a box that still
+    // has the file must not keep it after a run that fails early.
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    let filtered = dir.join("export.filtered.json");
+    fs::write(
+        &filtered,
+        b"{\"credentials\":[{\"key\":\"sk-live-marker-value\"}]}",
+    )
+    .unwrap();
+    set_private(&filtered);
+    fs::remove_file(dir.join("site.toml")).unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert!(!output.status.success());
+    assert!(
+        !filtered.exists(),
+        "the filter result survived a failing run"
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !error.contains("sk-live-marker-value"),
+        "the cleanup must not print the file's content: {error}"
+    );
+}
+
+#[test]
+fn a_filter_result_may_not_be_declared_as_the_snapshot() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    let filtered = dir.join("export.filtered.json");
+    fs::write(&filtered, b"{\"credentials\":[]}").unwrap();
+    set_private(&filtered);
+    fs::write(
+        dir.join("import.env"),
+        b"IMPORT_FLAGS=()\nLLMUX_IMPORT_SNAPSHOT=\"$HOME/llmux2/export.filtered.json\"\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("reserved for transient filter results"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.candidate_exists(), "import must not run");
+}
+
+#[test]
 fn the_export_is_shredded_when_import_env_fails() {
     let fixture = Fixture::new();
     fs::write(
@@ -358,6 +412,7 @@ fn a_retained_snapshot_is_preserved_when_import_env_fails() {
         let dir = fixture.dir();
         let snapshot = dir.join(snapshot_name);
         fs::write(&snapshot, b"{\"credentials\":[]}").unwrap();
+        set_private(&snapshot);
         let import_env = if snapshot_name == "export.snapshot.json" {
             "IMPORT_FLAGS=()\nfalse\n".to_string()
         } else {
@@ -499,7 +554,9 @@ fn the_hold_records_the_snapshot_a_site_names_in_its_import_flags() {
     // hold that recorded the default would bind the drift to the wrong bytes.
     let named = dir.join("site-snapshot.json");
     fs::write(&named, b"{\"credentials\":[]}").unwrap();
+    set_private(&named);
     fs::write(dir.join("export.snapshot.json"), b"{\"credentials\":[]}").unwrap();
+    set_private(&dir.join("export.snapshot.json"));
     Fixture::write_manifest_for(&named, unix_now(), MODELS, DEPLOYMENTS, CREDENTIALS);
     fs::write(
         dir.join("import.env"),

@@ -576,6 +576,11 @@ gate. The wrapper then:
   observation time, never key material. The candidate the importer writes is
   created `0600` too. A site whose producer writes a looser mode must
   `chmod 600` the file after producing it, or prune fails closed;
+- shreds the old filter's artifact, `~/llmux2/export.filtered.json`, on every
+  exit path, success or failure. The installed wrapper's `EXIT` trap removed
+  only `export.json` and left the filtered file — the file the filter wrote
+  after reading the secret file and the one the wrapper then imported — on
+  disk. It may not outlive a run, and it may not be declared as a snapshot;
 - regenerates `llmux-next.toml` with the site's supplemental importer flags
   sourced from `~/llmux2/import.env` as a bash array (`IMPORT_FLAGS=(--omniroute-fallback
   … --nous-state …)` — the same arguments the original import used, so a
@@ -637,23 +642,28 @@ gate. The wrapper then:
 - skips the run entirely when no sweep output exists yet.
 
 The weekly timer last fired at 2026-12-25 12:43:58 UTC and failed after two
-seconds without leaving `export.json`, a temporary file or a receipt. Its
-error text is gone with the journal rotation and the cause is unconfirmed:
-the dump stage reproduces cleanly today (read-only, exit 0, 3.6 MB,
-`decrypt_fail=0`), so the leading candidates are the next early step
-(`filter-export.py`, which reads the secret file and is not run here) or a
-transient state that no longer exists. Nothing in this contract depends on
-which producer a site runs: if the snapshot or its manifest is absent or
-stale, the run fails closed.
+seconds. `/var/log/messages` shows where: `filter-export.py` succeeded at
+12:43:58 (`connections 36->35 dahl_secret_override=1`), the import produced
+338 models at 12:43:59, site-patch finished at 12:44:00, and `llmux2-deploy`
+exited 1 at 12:44:00 with `billing classes differ from active slot a;
+acknowledge exactly these changes:` plus 127 `--ack-billing-change` entries.
+The run stopped at the billing class gate — not at a missing container, a dead
+producer, or the filter. That gate is deliberately left to a human: this
+wrapper never supplies an acknowledgement, so a regenerated catalog whose
+billing classes drift from the served slot stops here for a person to
+acknowledge, and a weekly unit that finds 127 drifts keeps failing until
+someone does. Nothing in this contract depends on a particular producer: if
+the snapshot or its manifest is absent or stale, the run fails closed.
 
 **Deployment prerequisite.** The wrapper's hash, the manifest contract and
 `site-patch.toml` are all mandatory, so the weekly prune fails closed until
 (a) a release has installed `llmux2-prune.sh` and its `.sha256` sidecar via
 autodeploy, and (b) the operator has moved the untracked hooks into tracked
 data: `site-patch.py` blocks into `site-patch.toml`, `filter-export.py` rules
-into `import.env`, the disabled credentials from `apply-runtime-state.sh`
-into `site.toml` as `disabled = true`, and `sync-ci2-models.sh` removed after
-its unit is stopped. Losing those steps changes nothing today, in this order:
+into whatever tracked equivalent exists — its three rules have none yet, so
+that file has to stay until one is added — the disabled credentials from
+`apply-runtime-state.sh` into `site.toml` as `disabled = true`, and
+`sync-ci2-models.sh` removed after its unit is stopped. Losing those steps changes nothing today, in this order:
 
 - `apply-runtime-state.sh` re-applied `disabled` on
   `upstream-2dde6243-21b6-42a1-8d53-459cb5025603` and

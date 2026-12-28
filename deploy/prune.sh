@@ -43,7 +43,7 @@
 # connection key from a secret file), site-patch.py (which appended a block
 # when its anchor was missing and exited 0), apply-runtime-state.sh (which
 # skipped a credential the admin API did not know) and sync-ci2-models.sh
-# (which re-derives allowed_models with podman exec against the live
+# (which re-derives allowed_models by running a command inside the live
 # `omniroute` container and is the script a 15-minute systemd unit runs). Each
 # behavior belongs in tracked data, a stopped unit, or the importer's own
 # output.
@@ -128,9 +128,27 @@ use_legacy_export() {
     [[ -z "${LLMUX_IMPORT_SNAPSHOT:-}" && ! -e "$dir/export.snapshot.json" && -f "$dir/export.json" ]]
 }
 
+# Both names are reserved transients: export.json is the legacy dump output,
+# export.filtered.json is the old filter's result, which replaced the dump file
+# and holds the same decrypted provider keys. A site may not declare either as
+# its snapshot, and neither may outlive a run.
 snapshot_uses_legacy_export() {
     local snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
-    [[ "$snapshot" == "$dir/export.json" || "$snapshot" -ef "$dir/export.json" ]]
+    [[ "$snapshot" == "$dir/export.json" || "$snapshot" -ef "$dir/export.json" ||
+        "$snapshot" == "$dir/export.filtered.json" || "$snapshot" -ef "$dir/export.filtered.json" ]]
+}
+
+# A key-bearing transient is shredded, not merely unlinked: rm -f leaves the
+# bytes on disk. When shred is absent (BSD, a minimal image) the unlink is the
+# best available.
+shred_transient() {
+    local file="$1"
+    [[ -e "$file" ]] || return 0
+    if command -v shred >/dev/null 2>&1; then
+        shred -u "$file" 2>/dev/null || rm -f "$file"
+    else
+        rm -f "$file"
+    fi
 }
 
 # The file the importer actually reads, when the site names it in
@@ -157,8 +175,10 @@ flags_snapshot() {
 
 shred_legacy_export() {
     if use_legacy_export; then
-        if [[ "$(stat -c %h -- "$dir/export.json" 2>/dev/null)" == 1 ]] && command -v shred >/dev/null; then
-            shred -u "$dir/export.json" 2>/dev/null || rm -f "$dir/export.json"
+        # A hard link means the bytes are shared with a retained snapshot, so
+        # only this name goes.
+        if [[ "$(stat -c %h -- "$dir/export.json" 2>/dev/null)" == 1 ]]; then
+            shred_transient "$dir/export.json"
         else
             rm -f "$dir/export.json"
         fi
@@ -166,6 +186,11 @@ shred_legacy_export() {
         # would describe a file nobody produced.
         rm -f "$dir/export.json.manifest.json"
     fi
+    # The old filter wrote its result here and the wrapper read it as the
+    # snapshot. No step runs that filter now, but a box may still hold the file,
+    # and it holds the same decrypted keys, so no exit path may leave it.
+    shred_transient "$dir/export.filtered.json"
+    rm -f "$dir/export.filtered.json.manifest.json"
 }
 
 # The box runs four helper scripts that are not in the release. A release
@@ -174,8 +199,8 @@ shred_legacy_export() {
 # credential's disabled state through the admin API and skipped when the id was
 # absent (the two ids it named are in neither serving config, the admin listing
 # nor the import sources, so that step is already a no-op), and
-# sync-ci2-models.sh re-derives allowed_models with podman exec against the
-# live `omniroute` container; it is also the script
+# sync-ci2-models.sh re-derives allowed_models by running a command inside the
+# live `omniroute` container through the rootful store; it is also the script
 # ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes.
 # A step whose precondition can be absent must never reach exit 0, so their
 # presence is a named failure here instead. Each hook's behavior belongs in
@@ -200,7 +225,7 @@ refuse_hook() {
             fail "untracked post-deploy hook $dir/$display is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare disabled = true on that credential in $dir/site.toml and remove the hook"
             ;;
         sync-ci2-models.sh)
-            fail "untracked post-deploy hook $dir/$display is still installed; it re-derives allowed_models with podman exec against the live omniroute container and is the script ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes. A release install would drop it and every keysync run would fail: stop and disable that site-local unit first (an operational change the site owner approves), then remove the script. This wrapper does not run it"
+            fail "untracked post-deploy hook $dir/$display is still installed; it re-derives allowed_models by running a command inside the live omniroute container and is the script ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes. A release install would drop it and every keysync run would fail: stop and disable that site-local unit first (an operational change the site owner approves), then remove the script. This wrapper does not run it"
             ;;
         *)
             fail "untracked helper $dir/$display is installed; this wrapper runs no postprocessor outside the release, so a helper whose presence a release install would drop cannot stay here"
@@ -227,24 +252,36 @@ refuse_untracked_hooks() {
 load_import_flags() {
     local file="$dir/import.env"
     [[ -f "$file" ]] || return 0
-    local out line body
+    local out line index=0
     out="$(
         set +u
         IMPORT_FLAGS=()
         # shellcheck source=/dev/null
         source "$file" >/dev/null 2>&1 || { echo '!source-failed'; exit 3; }
-        printf '!ok\n'
+        # Only the documented declarations cross back: the array, the snapshot
+        # override and the age bound. Everything else the file set stays in
+        # this subshell.
+        printf '!ok\n%s\n%s\n!flags\n' "${LLMUX_IMPORT_SNAPSHOT:-}" "${LLMUX_SNAPSHOT_MAX_AGE_SECONDS:-}"
         if [[ "${#IMPORT_FLAGS[@]}" -gt 0 ]]; then
             printf '%s\n' "${IMPORT_FLAGS[@]}"
         fi
     )" || fail "import.env at $file could not be read as a bash declaration"
     [[ "${out%%$'\n'*}" == '!ok' ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
-    body="${out#*$'\n'}"
-    [[ -n "$body" ]] || return 0
-    IMPORT_FLAGS=()
     while IFS= read -r line; do
-        IMPORT_FLAGS+=("$line")
-    done <<< "$body"
+        case "$index" in
+            0) ;;
+            1) LLMUX_IMPORT_SNAPSHOT="$line" ;;
+            2)
+                if [[ -n "$line" ]]; then
+                    LLMUX_SNAPSHOT_MAX_AGE_SECONDS="$line"
+                fi
+                ;;
+            3) ;;
+            *) IMPORT_FLAGS+=("$line") ;;
+        esac
+        index=$((index + 1))
+    done <<< "${out#*$'\n'}"
+    [[ "$index" -ge 4 ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
 }
 
 verify_released_wrapper
@@ -258,7 +295,11 @@ load_import_flags
 refuse_untracked_hooks
 
 if snapshot_uses_legacy_export; then
-    echo "llmux2-prune: export.json is reserved for the transient export; use a separate snapshot file" >&2
+    echo "llmux2-prune: export.json and export.filtered.json are reserved for transient filter results; use a separate snapshot file" >&2
+    # The declared file is left alone, but the old filter's own artifact is
+    # not a declaration: it may hold decrypted keys and goes now.
+    shred_transient "$dir/export.filtered.json"
+    rm -f "$dir/export.filtered.json.manifest.json"
     trap - EXIT
     exit 1
 fi
