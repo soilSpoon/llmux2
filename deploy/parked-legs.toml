@@ -1,0 +1,687 @@
+# Legs parked: temporarily inactive, kept in the served catalog so a
+# regeneration neither re-advertises them nor bills them.
+#
+# A parked leg is a supply a regeneration would carry with a different billing
+# class (or one that answered nothing for a week). An entry names a supply as
+# the model it is filed under plus the credential it draws on (the deployment
+# id and base_url are recorded for the reader, because the ids regeneration
+# writes are per-run positions). The importer drops that supply from the
+# candidate, refuses to restore it from the trusted config, and the deploy
+# inventory guard accepts the drop because this file names it. Because the
+# candidate no longer carries the supply, the billing gate has no class to
+# compare for it and demands no acknowledgement.
+#
+# Installed from a release at ~/llmux2/bin/parked-legs.toml with its sha256
+# beside it; the release stages this exact file only when its bytes match the
+# sha256 the package manifest declares, and prune refuses a box copy that
+# disagrees with the released hash, so the list cannot drift. Rollback is one
+# step in this file: delete the [[parked]] entry for the supply (an empty file
+# is a valid no-op) and the next regeneration carries that leg again, at
+# whatever class the supply then announces.
+#
+# Evidence behind each entry: the served catalog's last successful request and
+# the billing class the candidate claimed on 2026-12-28. An entry whose supply
+# has no recorded success omits `last_success_utc` rather than writing a
+# placeholder the reader would have to interpret. Source work order:
+# wo-mistral-hms-park-20261228 (park-candidates-70.csv, sha256 f6d27fb1...).
+schema_version = 1
+
+[[parked]]
+deployment = "deepseek-v4.1-flash-1017-1"
+model = "deepseek-v4.1-flash-1017"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-28T05:34:59Z"
+
+[[parked]]
+deployment = "deepseek-v4.1-flash-1017-fast-1"
+model = "deepseek-v4.1-flash-1017-fast"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-12-04T17:10:40Z"
+
+[[parked]]
+deployment = "deepseek-v4.1-flash-1017-ultrafast-1"
+model = "deepseek-v4.1-flash-1017-ultrafast"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "mistral-large-4-0"
+model = "mistral-large-4"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T16:05:29Z"
+
+[[parked]]
+deployment = "mistral-medium-3.5-0"
+model = "mistral-medium-3.5"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-12-03T19:35:26Z"
+
+[[parked]]
+deployment = "mistral-large-0"
+model = "mistral-large"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T03:50:50Z"
+
+[[parked]]
+deployment = "mistral-nemo-0"
+model = "mistral-nemo"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "ministral-3b-2512-0"
+model = "ministral-3b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "voxtral-small-2507-0"
+model = "voxtral-small-2507"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T19:56:21Z"
+
+[[parked]]
+deployment = "magistral-small-latest-0"
+model = "magistral-small-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "ministral-8b-2512-0"
+model = "ministral-8b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T23:12:13Z"
+
+[[parked]]
+deployment = "ministral-14b-2512-0"
+model = "ministral-14b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "codestral-2508-0"
+model = "codestral-2508"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-12-04T22:07:40Z"
+
+[[parked]]
+deployment = "mistral-code-fim-latest-0"
+model = "mistral-code-fim-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "mistral-code-latest-0"
+model = "mistral-code-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "magistral-medium-latest-0"
+model = "magistral-medium-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T23:12:12Z"
+
+[[parked]]
+deployment = "free-vision-pool-1"
+model = "free-vision-pool"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "free-vision-gatetest-1"
+model = "free-vision-gatetest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-codestral-2508-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/codestral-2508"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-codestral-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/codestral-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T23:09:16Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-deepseek-v4-1-flash-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/deepseek-v4-1-flash"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T03:24:45Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-deepseek-v4-1-flash-1017-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/deepseek-v4-1-flash-1017"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T03:50:52Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-deepseek-v4-flash-1017-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/deepseek-v4-flash-1017"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-glm-5-2-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/glm-5-2"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T23:13:50Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-ministral-14b-2512-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/ministral-14b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-ministral-14b-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/ministral-14b-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T19:56:23Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-ministral-3b-2512-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/ministral-3b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-ministral-3b-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/ministral-3b-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-ministral-8b-2512-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/ministral-8b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T19:56:19Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-ministral-8b-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/ministral-8b-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T19:56:18Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-large-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-large"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-large-2512-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-large-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-large-4-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-large-4"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-large-4-0-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-large-4-0"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-large-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-large-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T03:22:25Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-medium-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-medium"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-medium-2604-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-medium-2604"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-medium-3-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-medium-3"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-medium-3-5-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-medium-3-5"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T15:07:24Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-medium-3.5-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-medium-3.5"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T15:06:15Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-medium-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-medium-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-small-2603-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-small-2603"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-small-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-small-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-vibe-cli-fast-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-vibe-cli-fast"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-vibe-cli-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-vibe-cli-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-vibe-cli-with-tools-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-vibe-cli-with-tools"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-zai-glm-5-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-5"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-zai-glm-5-2-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-5-2"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-zai-glm-5-3-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-5-3"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-zai-glm-5-3-flash-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-5-3-flash"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-zai-glm-5.2-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-5.2"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T04:02:33Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-zai-glm-5.3-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-5.3"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T04:04:10Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-zai-glm-5.3-flash-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-5.3-flash"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T04:02:33Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-zai-glm-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T19:56:19Z"
+
+[[parked]]
+deployment = "openrouter-deepseek-deepseek-v4.1-flash-1017-batch-0"
+model = "openrouter/deepseek/deepseek-v4.1-flash-1017:batch"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T23:11:43Z"
+
+[[parked]]
+deployment = "openrouter-mistralai-mistral-large-4-0-0"
+model = "openrouter/mistralai/mistral-large-4-0"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openrouter-mistralai-mistral-small-2603-0"
+model = "openrouter/mistralai/mistral-small-2603"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "duckduckgo-web-mistral-small-2603-0"
+model = "duckduckgo-web/mistral-small-2603"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-22T23:11:47Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-magistral-medium-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/magistral-medium-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-magistral-small-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/magistral-small-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-code-fim-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-code-fim-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-mistral-code-latest-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/mistral-code-latest"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6-voxtral-small-2507-0"
+model = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/voxtral-small-2507"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openrouter-mistralai-codestral-2508-0"
+model = "openrouter/mistralai/codestral-2508"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-11-24T01:01:55Z"
+
+[[parked]]
+deployment = "openrouter-mistralai-ministral-14b-2512-0"
+model = "openrouter/mistralai/ministral-14b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openrouter-mistralai-ministral-3b-2512-0"
+model = "openrouter/mistralai/ministral-3b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "openrouter-mistralai-ministral-8b-2512-0"
+model = "openrouter/mistralai/ministral-8b-2512"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+
+[[parked]]
+deployment = "hms-deepseek-v4.1-flash-free-0"
+model = "hms-deepseek-v4.1-flash-free"
+credential = "upstream-c97706b1-e955-451d-ace4-741365cf4682"
+reason = "no_success_in_seven_days"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-12-13T05:26:44Z"
+
+[[parked]]
+deployment = "hms-deepseek-v4.1-flash-free-0-2"
+model = "hms/deepseek-v4.1-flash-free"
+credential = "upstream-c97706b1-e955-451d-ace4-741365cf4682"
+reason = "no_success_in_seven_days"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-12-13T05:26:49Z"
+
+[[parked]]
+deployment = "openai-compatible-chat-hms-deepseek-v4.1-flash-free-0"
+model = "openai-compatible-chat-hms/deepseek-v4.1-flash-free"
+credential = "upstream-c97706b1-e955-451d-ace4-741365cf4682"
+reason = "no_success_in_seven_days"
+evidence_date = "2026-12-28"
+billing_served = "free"
+billing_candidate = "billed"
+last_success_utc = "2026-12-13T05:29:58Z"
+
