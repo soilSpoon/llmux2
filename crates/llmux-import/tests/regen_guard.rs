@@ -1819,6 +1819,126 @@ priority = 0
         "trusted model access restrictions were lost"
     );
     assert!(text.contains("env:TRUSTED_CLIENT_KEY"));
+    // Every trusted free route is stopped, so the comparison used to ride on
+    // the route list and never run; the equal set must still pass it.
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&verify);
+}
+
+/// The key comparison belongs to the model row: with every trusted free route
+/// stopped, a candidate set wider than the served one must still be refused.
+#[test]
+fn a_widened_key_set_with_no_live_free_route_is_refused_after_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let restricted = trusted_single(false, None).replace(
+        "name = \"claude-haiku-5.5\"\n",
+        "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\"]\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &restricted);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[server]
+client_keys = ["env:TRUSTED_CLIENT_KEY", "env:OTHER_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+disabled = true
+
+[[credentials]]
+id = "overlay-billed"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_BILLED_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+allowed_keys = ["env:TRUSTED_CLIENT_KEY", "env:OTHER_CLIENT_KEY"]
+
+[[models.deployments]]
+id = "overlay-billed-haiku"
+credential = "overlay-billed"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://billed.example/v1"
+billing = "billed"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert!(
+        !verify.status.success(),
+        "the post-patch guard accepted a widened key set on a model with no live trusted free route"
+    );
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(stderr.contains("key restrictions differ"), "{stderr}");
+}
+
+#[test]
+fn a_narrowed_key_set_with_no_live_free_route_passes_after_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let restricted = trusted_single(false, None)
+        .replace(
+            "client_keys = [\"env:TRUSTED_CLIENT_KEY\"]",
+            "client_keys = [\"env:TRUSTED_CLIENT_KEY\", \"env:SPARE_CLIENT_KEY\"]",
+        )
+        .replace(
+            "name = \"claude-haiku-5.5\"\n",
+            "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\", \"env:SPARE_CLIENT_KEY\"]\n",
+        );
+    let trusted = write(dir.path(), "trusted.toml", &restricted);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[server]
+client_keys = ["env:TRUSTED_CLIENT_KEY", "env:SPARE_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+disabled = true
+
+[[credentials]]
+id = "overlay-billed"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_BILLED_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+allowed_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[models.deployments]]
+id = "overlay-billed-haiku"
+credential = "overlay-billed"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://billed.example/v1"
+billing = "billed"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&verify);
 }
 
 #[test]
