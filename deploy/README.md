@@ -514,15 +514,44 @@ run on a mismatch, so a box cannot keep an older contract or a local fork of
 the script after a release install. That hash proves the installed bytes and
 nothing about where they came from: a release that ships a bad wrapper hashes
 it consistently, so review of the release, not this check, is the provenance
-gate. The wrapper then:
+gate.
+
+**Input source (I3, decided 2026-12-28).** The regeneration input is a
+retained snapshot plus `<snapshot>.manifest.json`, not a live dump. Prune
+resolves the file in this order: `LLMUX_IMPORT_SNAPSHOT` from `import.env`;
+the default `~/llmux2/export.snapshot.json`; `--input PATH` in `IMPORT_FLAGS`
+(the hold records that same path); or, only when none of those is configured
+and `export.snapshot.json` is absent, the legacy transient
+`~/llmux2/export.json` that an older drop-in still produces. A declared
+snapshot may be neither reserved transient, and a declared snapshot may not
+be a hard link to one either. Before the candidate is removed or the import
+starts, the wrapper refuses a missing file, a mode other than `0600`/`0400`,
+and a missing, stale, future-dated, back-dated, or serving-short manifest. A
+retained snapshot is read only after those checks pass; the legacy transient
+is shredded on exit, so no path reuses it silently.
+
+**No producer ships in this repository.** The box's dump was a site-local
+`ExecStartPre` step plus untracked scripts; this release owns neither, so on
+that box regeneration stays stopped until a producer exists in tracked form.
+Nothing here restores OmniRoute, runs a container, or derives input from the
+gateway. `producer.env`, when present, only declares a site-local producer's
+prerequisites (`PRODUCER_CONTAINER`, `PRODUCER_IMAGE`, `PRODUCER_DB`,
+`PRODUCER_KEY`); the wrapper checks those declarations and produces nothing.
+Where no tracked producer exists, the run stops at the snapshot check or the
+manifest check and the unit's `OnFailure` alerts: that stop is the correct
+state, not a bypass. A raw dump is not a substitute for a snapshot: the
+importer needs the filtered export, which is why the old `filter-export.py`
+ran before it.
+
+The wrapper then:
 
 - proves the producer's declared prerequisites from `~/llmux2/producer.env`
   (`PRODUCER_CONTAINER`, `PRODUCER_IMAGE`, `PRODUCER_DB`, `PRODUCER_KEY`)
   before it reads any input, so a missing container, image, DB or key is a
   named failure here instead of an opaque systemd `ExecStartPre` error. The
-  wrapper never chooses how the snapshot is produced, and it never assumes
-  one: with no `producer.env` it proves nothing and only the snapshot and its
-  manifest decide. When one is declared, `podman container exists` and
+  wrapper never chooses how the snapshot is produced, never produces one, and
+  never assumes one: with no `producer.env` it proves nothing and only the
+  snapshot and its manifest decide. When one is declared, `podman container exists` and
   `podman image exists` are queries about that declaration — the wrapper
   never starts, execs into or reads a container. Note the repository: the
   live path is the drop-in's rootful call
@@ -534,29 +563,34 @@ gate. The wrapper then:
   is read as a declaration only: it is sourced in a subshell that must finish
   and print its sentinel, so a file that redefines `fail()`, clears `set -e`
   or calls `exit 0` stops the run instead of deciding it;
-- refuses to run while an untracked helper is still installed, because a
-  release install would drop it and each turns a missing precondition into a
-  silent success instead of a failure: `filter-export.py` (it rewrote a
-  connection key from a secret file), `site-patch.py` (it appended a block
+- refuses to run while an untracked helper is still installed, because the
+  new wrapper stops calling its step and each turns a missing precondition
+  into a silent success instead of a failure: `filter-export.py` (it rewrote
+  a connection key from a secret file), `site-patch.py` (it appended a block
   when its anchor was missing and exited 0), `apply-runtime-state.sh` (it
   re-applied a credential's disabled state through the admin API and skipped
   when the id was absent) and `sync-ci2-models.sh` (it re-derives
   `allowed_models` with `podman exec` against the live `omniroute` container,
   and it is the script the live 15-minute `omniroute-keysync.service`
   timer runs — stop and disable that site-local unit first, an operational
-  change the site owner approves, or every keysync run fails once a release
-  drops it). Any other top-level `.py`, `.sh` or `.bash` file in `~/llmux2`,
-  dotfiles included, is refused the same way. Their behavior belongs in
-  tracked data: `import.env` flags, `site-patch.toml` blocks, or
-  `disabled = true` on the credential in `site.toml`; the catalog is the
-  importer's own output. Two limits are stated rather than fixed. The scan
-  knows the four hook names at any depth plus every top-level script, so a
-  helper under another name in another subdirectory passes this check; a
-  release install still drops it. And `filter-export.py`'s three rules have
-  no tracked equivalent yet: the importer has no flag for them, and no
-  self-bridge blocks them, so its migration path is unproven and a site must
-  translate the rules before removing the file. The released wrapper
-  executes no container step;
+  change the site owner approves, or every keysync run fails if the script is
+  removed while the unit is enabled). Any other top-level `.py`, `.sh` or
+  `.bash` file in `~/llmux2`, dotfiles included, is refused the same way.
+  Their behavior belongs in tracked data: `import.env` flags,
+  `site-patch.toml` blocks, or `disabled = true` on the credential in
+  `site.toml`; the catalog is the importer's own output. Two limits are
+  stated rather than fixed. The scan knows the four hook names at any depth
+  plus every top-level script, so a helper under another name in another
+  subdirectory passes this check; the new wrapper still stops calling it, and
+  that limit stays stated. And `filter-export.py`'s three rules have no
+  tracked equivalent yet: the importer has no flag for them, and no
+  self-bridge blocks them, so its migration path is unproven. Prune runs no
+  filter either: the snapshot it consumes must already be the filter's
+  output, so a site with only a raw dump has no producer for the next
+  snapshot, and the run stops at the snapshot check by design. Because prune
+  never invokes the filter, no filter artifact exists to print a value; the
+  snapshot path's own no-echo tests cover what this wrapper does run. The
+  released wrapper executes no container step;
 - requires `<snapshot>.manifest.json` beside the snapshot it will import and
   checks the statement before the import starts: `schema_version = 1`,
   `observed_at_unix`, `source`, and the models, deployments and credentials
@@ -566,10 +600,11 @@ gate. The wrapper then:
   bytes only to prove they existed before the statement was made; it never
   parses the snapshot, so a producer that over-states its coverage is caught
   by the inventory guard at deploy time instead;
-- treats the snapshot as a secret file, because it is one: the dump opens the
-  producer's database read-only, decrypts the `enc:v1:` fields with the
-  producer's `STORAGE_ENCRYPTION_KEY` and writes the result, `api_keys` rows
-  included, to stdout. The wrapper refuses a snapshot whose mode is not `0600`
+- treats the snapshot as a secret file, because it is one: the dump, wherever
+  the site's producer runs it, opens the producer's database read-only,
+  decrypts the `enc:v1:` fields with the producer's
+  `STORAGE_ENCRYPTION_KEY` and writes the result, `api_keys` rows included,
+  to stdout. The wrapper refuses a snapshot whose mode is not `0600`
   (or `0400`) before the freshness check, and nothing here prints a value
   from it: every failure names the path, the mode, the age, or the missing
   coverage, and the manifest carries the producer's coverage plus the
@@ -656,8 +691,9 @@ producer, or the filter. That gate is deliberately left to a human: this
 wrapper never supplies an acknowledgement, so a regenerated catalog whose
 billing classes drift from the served slot stops here for a person to
 acknowledge, and a weekly unit that finds 127 drifts keeps failing until
-someone does. Nothing in this contract depends on a particular producer: if
-the snapshot or its manifest is absent or stale, the run fails closed.
+someone does. This repository ships no producer: if the snapshot or its
+manifest is absent or stale, the run fails closed, and a site without a
+tracked producer stays stopped.
 
 **Deployment prerequisite.** The wrapper's hash, the manifest contract and
 `site-patch.toml` are all mandatory, so the weekly prune fails closed until
@@ -687,7 +723,7 @@ billing gate. Losing those steps changes nothing today, in this order:
   job whose last run exited 0 and whose journal shows no failures. It works
   through the rootful store; the `omniroute` container is healthy there. So
   the unit must be stopped and disabled **before** the script is removed, or
-  every keysync run fails once a release drops it. That unit is site-local:
+  every keysync run fails if the script is removed while the unit is enabled. That unit is site-local:
   no code here owns it, stopping it is an operational change for the site
   owner, and `allowed_models` has to come from the importer's tracked
   catalog rather than from that script.
@@ -717,7 +753,8 @@ notifications wires its own notifier to that trigger. The unit stores no
 notification credential.
 
 Before any change to the export path, save a final export using the same site filters
-as before (such as removing self-references). Keep the snapshot outside
+as before (such as removing self-references); that saved and filtered file is
+the snapshot, because prune does not filter it. Keep the snapshot outside
 version control in an owner-only location (file mode `0600`). It contains
 plaintext credentials. The name `~/llmux2/export.json` is reserved for
 transient exports; prune rejects a snapshot at that path or a link to

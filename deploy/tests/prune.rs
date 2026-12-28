@@ -391,6 +391,42 @@ fn a_filter_result_may_not_be_declared_as_the_snapshot() {
 }
 
 #[test]
+fn an_import_flag_may_not_name_a_reserved_transient_as_the_snapshot() {
+    // IMPORT_FLAGS is a declaration too: naming export.json or the old
+    // filter's result there would make the reserved transient the input the
+    // hold records and the freshness check reads, which the reservation
+    // forbids just as much as LLMUX_IMPORT_SNAPSHOT does.
+    for snapshot_name in ["export.json", "export.filtered.json"] {
+        let fixture = Fixture::new();
+        let dir = fixture.dir();
+        if snapshot_name == "export.filtered.json" {
+            fs::write(dir.join(snapshot_name), b"{\"credentials\":[]}").unwrap();
+            set_private(&dir.join(snapshot_name));
+        }
+        fs::write(
+            dir.join("import.env"),
+            format!("IMPORT_FLAGS=(--input \"$HOME/llmux2/{snapshot_name}\")\n"),
+        )
+        .unwrap();
+        fixture.import_stub();
+        fixture.deploy_stub();
+        let output = fixture.run();
+        assert!(
+            !output.status.success(),
+            "prune accepted {snapshot_name} as an --input snapshot: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("reserved for transient filter results"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!fixture.candidate_exists(), "import must not run");
+    }
+}
+
+#[test]
 fn the_export_is_shredded_when_import_env_fails() {
     let fixture = Fixture::new();
     fs::write(

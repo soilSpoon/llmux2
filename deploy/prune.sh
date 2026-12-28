@@ -13,7 +13,11 @@
 # deployments and credentials it covers. The freshness step refuses a missing,
 # stale, or serving-inconsistent manifest before the import runs. This wrapper
 # does not choose how the snapshot is produced; it only refuses an input whose
-# producer did not state its observation and coverage.
+# producer did not state its observation and coverage. The input source is a
+# retained snapshot plus its manifest (I3): no dump, filter or container runs
+# here, so the snapshot must already be the export the importer accepts, the
+# transformations the old filter applied included. With no producer, the run
+# stops at the snapshot check and never invents one.
 #
 # The site's importer arguments live in ~/llmux2/import.env as a bash array —
 # the same supplemental flags the original import used (e.g.
@@ -38,15 +42,17 @@
 # rather than an opaque error from a systemd ExecStartPre step.
 #
 # No step here executes a container. check_producer only asks podman whether a
-# declared container or image exists; it never runs one. The box's untracked
-# helpers are hard failures instead: filter-export.py (which rewrote a
-# connection key from a secret file), site-patch.py (which appended a block
-# when its anchor was missing and exited 0), apply-runtime-state.sh (which
-# skipped a credential the admin API did not know) and sync-ci2-models.sh
-# (which re-derives allowed_models by running a command inside the live
-# `omniroute` container and is the script a 15-minute systemd unit runs). Each
-# behavior belongs in tracked data, a stopped unit, or the importer's own
-# output.
+# declared container or image exists; it never runs one and never produces a
+# snapshot. The installed fork called four untracked helpers; this wrapper
+# calls none of them, so each helper's step would stop silently instead of
+# failing. Their presence is a hard failure: filter-export.py (which rewrote a
+# connection key from a secret file and is the site's snapshot producer),
+# site-patch.py (which appended a block when its anchor was missing and exited
+# 0), apply-runtime-state.sh (which skipped a credential the admin API did not
+# know) and sync-ci2-models.sh (which re-derives allowed_models by running a
+# command inside the live `omniroute` container and is the script a 15-minute
+# systemd unit runs). Each behavior belongs in tracked data, a stopped unit,
+# or the importer's own output.
 set -euo pipefail
 
 dir="$HOME/llmux2"
@@ -80,7 +86,8 @@ verify_released_wrapper() {
 
 # When producer.env declares how this site produces the snapshot, prove its
 # prerequisites before the import can read a stale, absent or unfresh file.
-# The declared names are the site's; the wrapper never chooses a source.
+# The declared names are the site's; the wrapper never chooses a source and
+# never produces one.
 # producer.env is a declaration, not code that may decide the run: it is
 # sourced in a subshell, which prints a sentinel only after the file finishes.
 # A file that redefined fail(), cleared `set -e` or exited 0 would otherwise
@@ -131,11 +138,19 @@ use_legacy_export() {
 # Both names are reserved transients: export.json is the legacy dump output,
 # export.filtered.json is the old filter's result, which replaced the dump file
 # and holds the same decrypted provider keys. A site may not declare either as
-# its snapshot, and neither may outlive a run.
+# its snapshot — under LLMUX_IMPORT_SNAPSHOT, the default name, or --input in
+# IMPORT_FLAGS — and neither may outlive a run. The one exception is the
+# implicit legacy lane below: when nothing is declared, an older drop-in's
+# export.json is imported and shredded, never retained.
 snapshot_uses_legacy_export() {
-    local snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"
-    [[ "$snapshot" == "$dir/export.json" || "$snapshot" -ef "$dir/export.json" ||
-        "$snapshot" == "$dir/export.filtered.json" || "$snapshot" -ef "$dir/export.filtered.json" ]]
+    local snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}" declared
+    if declared="$(flags_snapshot)"; then
+        snapshot="$declared"
+    fi
+    [[ "$(absolute_name "$snapshot")" == "$(absolute_name "$dir/export.json")" ||
+        "$snapshot" -ef "$dir/export.json" ||
+        "$(absolute_name "$snapshot")" == "$(absolute_name "$dir/export.filtered.json")" ||
+        "$snapshot" -ef "$dir/export.filtered.json" ]]
 }
 
 # A key-bearing transient is shredded, not merely unlinked: rm -f leaves the
@@ -210,8 +225,8 @@ shred_legacy_export() {
     rm -f "$dir/export.filtered.json.manifest.json"
 }
 
-# The box runs four helper scripts that are not in the release. A release
-# install would drop them, and each turns a missing precondition into a silent
+# The box ran four helper scripts that are not in the release. The new wrapper
+# calls none of them, and each turns a missing precondition into a silent
 # success instead of a failure: apply-runtime-state.sh re-applied a
 # credential's disabled state through the admin API and skipped when the id was
 # absent (the two ids it named are in neither serving config, the admin listing
@@ -226,26 +241,27 @@ shred_legacy_export() {
 # The scan covers every known hook name at any depth (the live keysync unit
 # runs bin/sync-ci2-models.sh) plus every top-level .py/.sh/.bash file, dotfiles
 # included. A helper under another name in another subdirectory is outside this
-# scan; the release install still drops it, and the README says so.
-# Scripts the producer owns (dump-omniroute.js) are not in this list: the input
-# source is still a user decision.
+# scan; the new wrapper calls nothing outside the release, so such a helper
+# stops silently, and the README says so.
+# dump-omniroute.js is not in this list: this wrapper runs no producer, and the
+# input source is the retained snapshot (I3).
 refuse_hook() {
     local display="$1"
     case "${display##*/}" in
         filter-export.py)
-            fail "untracked input filter $dir/$display is still installed; it rewrote a connection key from a secret file. The repository has no importer flag for its other rules yet, so declare what has a tracked equivalent in $dir/import.env and remove it only then, otherwise the filter would be dropped silently"
+            fail "untracked input filter $dir/$display is still installed; it rewrote a connection key from a secret file and produced the export this prune imported. This wrapper runs no filter, so the snapshot it consumes must already be that filtered export. The repository has no importer flag for the filter's other rules yet, so declare what has a tracked equivalent in $dir/import.env before removing the file: without it the site can produce no new snapshot, and the run stops at the snapshot check"
             ;;
         site-patch.py)
-            fail "untracked site postprocessor $dir/$display is still installed; declare its blocks in $dir/site-patch.toml and remove it, otherwise its hooks would be dropped silently"
+            fail "untracked site postprocessor $dir/$display is still installed; this wrapper runs no post-patch step, so its blocks would stop silently. Declare its blocks in $dir/site-patch.toml and remove it"
             ;;
         apply-runtime-state.sh)
             fail "untracked post-deploy hook $dir/$display is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare disabled = true on that credential in $dir/site.toml and remove the hook"
             ;;
         sync-ci2-models.sh)
-            fail "untracked post-deploy hook $dir/$display is still installed; it re-derives allowed_models by running a command inside the live omniroute container and is the script ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes. A release install would drop it and every keysync run would fail: stop and disable that site-local unit first (an operational change the site owner approves), then remove the script. This wrapper does not run it"
+            fail "untracked post-deploy hook $dir/$display is still installed; it re-derives allowed_models by running a command inside the live omniroute container and is the script ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes. This wrapper never calls it, so prune stops re-deriving allowed_models here. You must stop and disable that site-local unit first (an operational change the site owner approves), then remove the script: deleting it while the unit is enabled makes every keysync run fail"
             ;;
         *)
-            fail "untracked helper $dir/$display is installed; this wrapper runs no postprocessor outside the release, so a helper whose presence a release install would drop cannot stay here"
+            fail "untracked helper $dir/$display is installed; this wrapper runs no postprocessor outside the release, so a helper whose step the new wrapper stops calling cannot stay here"
             ;;
     esac
 }
