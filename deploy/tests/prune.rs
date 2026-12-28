@@ -324,7 +324,8 @@ fn prune_rejects_a_snapshot_that_uses_the_legacy_export_file() {
             "prune accepted a snapshot using the reserved legacy export: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("export.json is reserved"));
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("reserved for transient filter results"));
         assert!(!fixture.candidate_exists(), "import must not run");
         assert_eq!(
             fs::read(dir.join("export.json")).ok().as_deref(),
@@ -890,7 +891,7 @@ fn a_failed_check_never_echoes_snapshot_content() {
     set_private(&fixture.dir().join("export.json"));
     fs::remove_file(fixture.dir().join("export.json.manifest.json")).unwrap();
     fixture.import_stub();
-    fixture.deploy_stub();
+    fixture.real_deploy();
     let output = fixture.run();
     assert_rejected(&fixture, &output, "no readable snapshot manifest");
     let error = String::from_utf8_lossy(&output.stderr);

@@ -265,6 +265,13 @@ mod tests {
         [[models.deployments]]\nid = \"test-leg\"\nprovider = \"openai_responses\"\n\
         upstream_model = \"gpt-5-mini\"\nbilling = \"free\"\n";
 
+    /// A candidate that is still a configuration the gateway loads, with the
+    /// served model gone: the removal the evidence has to explain.
+    const WITHOUT_SERVED: &str =
+        "[server]\nlisten = \"127.0.0.1:8090\"\n\n[[models]]\nname = \"other-model\"\n\
+        [[models.deployments]]\nid = \"other-leg\"\nprovider = \"openai_responses\"\n\
+        upstream_model = \"gpt-5-mini\"\nbilling = \"free\"\n";
+
     /// The M11 shape: same model, leg and credential ids, one billing class
     /// flipped. Item 3 compares identity only, so the guard must pass and
     /// leave the class change to the billing gate.
@@ -292,7 +299,7 @@ mod tests {
         )
         .unwrap();
         let candidate = dir.0.join("llmux-next.toml");
-        fs::write(&candidate, "[server]\nlisten = \"127.0.0.1:8090\"\n").unwrap();
+        fs::write(&candidate, WITHOUT_SERVED).unwrap();
         let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
         assert!(error.contains("run_id"), "{error}");
     }
@@ -303,7 +310,7 @@ mod tests {
         fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
         fs::write(dir.0.join("dead-models.json"), "[\"test-model\"]").unwrap();
         let candidate = dir.0.join("llmux-next.toml");
-        fs::write(&candidate, "[server]\nlisten = \"127.0.0.1:8090\"\n").unwrap();
+        fs::write(&candidate, WITHOUT_SERVED).unwrap();
         let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
         assert!(error.contains("bare model list"), "{error}");
     }
@@ -323,7 +330,7 @@ mod tests {
         )
         .unwrap();
         let candidate = dir.0.join("llmux-next.toml");
-        fs::write(&candidate, "[server]\nlisten = \"127.0.0.1:8090\"\n").unwrap();
+        fs::write(&candidate, WITHOUT_SERVED).unwrap();
         check(&dir.0, "a", &candidate).expect("the sweep's own evidence explains the removal");
     }
 

@@ -174,7 +174,11 @@ flags_snapshot() {
 }
 
 shred_legacy_export() {
-    if use_legacy_export; then
+    local declared="${LLMUX_IMPORT_SNAPSHOT:-}"
+    # A file the site declared as its snapshot is left alone, even when the run
+    # that declared it failed. Every other export.json is the legacy transient
+    # and goes, because it holds the decrypted keys too.
+    if [[ -z "$declared" ]] || ! [[ "$declared" -ef "$dir/export.json" ]]; then
         # A hard link means the bytes are shared with a retained snapshot, so
         # only this name goes.
         if [[ "$(stat -c %h -- "$dir/export.json" 2>/dev/null)" == 1 ]]; then
@@ -252,8 +256,9 @@ refuse_untracked_hooks() {
 load_import_flags() {
     local file="$dir/import.env"
     [[ -f "$file" ]] || return 0
-    local out line index=0
+    local out line index=0 status
     IMPORT_FLAGS=()
+    set +e
     out="$(
         set +u
         # Clear the inherited declarations first: only what the file assigns
@@ -262,15 +267,19 @@ load_import_flags() {
         LLMUX_IMPORT_SNAPSHOT=
         LLMUX_SNAPSHOT_MAX_AGE_SECONDS=
         # shellcheck source=/dev/null
-        source "$file" >/dev/null 2>&1 || { echo '!source-failed'; exit 3; }
+        source "$file" >/dev/null 2>&1
+        source_status=$?
         # Only the documented declarations cross back: the array, the snapshot
-        # override and the age bound. Everything else the file set stays in
-        # this subshell.
+        # override and the age bound. They cross back even when the file fails,
+        # so the cleanup knows which file the site meant and leaves it alone.
         printf '!ok\n%s\n%s\n!flags\n' "${LLMUX_IMPORT_SNAPSHOT:-}" "${LLMUX_SNAPSHOT_MAX_AGE_SECONDS:-}"
         if [[ "${#IMPORT_FLAGS[@]}" -gt 0 ]]; then
             printf '%s\n' "${IMPORT_FLAGS[@]}"
         fi
-    )" || fail "import.env at $file could not be read as a bash declaration"
+        exit "$source_status"
+    )"
+    status=$?
+    set -e
     [[ "${out%%$'\n'*}" == '!ok' ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
     while IFS= read -r line; do
         case "$index" in
@@ -286,6 +295,7 @@ load_import_flags() {
         index=$((index + 1))
     done <<< "${out#*$'\n'}"
     [[ "$index" -ge 3 ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
+    [[ "$status" -eq 0 ]] || fail "import.env at $file could not be read as a bash declaration"
 }
 
 verify_released_wrapper
