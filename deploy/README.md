@@ -502,8 +502,30 @@ recorded in the shared ledger while this run was spaced out or over its cap.
 `llmux2-prune.timer` (weekly) then re-runs the import with
 `--exclude-models dead-models.json` and deploys through `llmux2-deploy`, so
 dead routes stop being advertised without manual pruning. The service runs
-`llmux2-prune.sh` (installed alongside the binaries), which:
+`llmux2-prune.sh`, which the release installs at
+`~/llmux2/bin/llmux2-prune.sh` beside
+`~/llmux2/bin/llmux2-prune.sh.sha256`, the hash of those installed bytes.
+The wrapper's first step compares its own bytes with that hash and refuses to
+run on a mismatch, so a box cannot keep an older contract or a local fork of
+the script after a release install. The wrapper then:
 
+- proves the producer's declared prerequisites from `~/llmux2/producer.env`
+  (`PRODUCER_CONTAINER`, `PRODUCER_IMAGE`, `PRODUCER_DB`, `PRODUCER_KEY`)
+  before it reads any input, so a missing container, image, DB or key is a
+  named failure here instead of an opaque systemd `ExecStartPre` error. The
+  wrapper never chooses how the snapshot is produced;
+- refuses to run while an untracked `filter-export.py` or `site-patch.py` is
+  still installed: a release install would drop them silently, so their
+  rules move to `import.env` flags and their blocks to `site-patch.toml`;
+- requires `<snapshot>.manifest.json` beside the snapshot it will import and
+  checks the statement before the import starts: `schema_version = 1`,
+  `observed_at_unix`, `source`, and the models, deployments and credentials
+  the producer says it covers. A missing, stale (older than
+  `LLMUX_SNAPSHOT_MAX_AGE_SECONDS`, default 86400), back-dated, or
+  serving-inconsistent manifest stops the run. The check reads the snapshot
+  bytes only to prove they existed before the statement was made; it never
+  parses the snapshot, so a producer that over-states its coverage is caught
+  by the inventory guard at deploy time instead;
 - regenerates `llmux-next.toml` with the site's supplemental importer flags
   sourced from `~/llmux2/import.env` as a bash array (`IMPORT_FLAGS=(--omniroute-fallback
   … --nous-state …)` — the same arguments the original import used, so a
@@ -511,6 +533,12 @@ dead routes stop being advertised without manual pruning. The service runs
 - merges the site's overlay (`~/llmux2/site.toml`: extra `[server]`/`[routing]`
   settings and site-added credentials/models) via `--overlay` — required, so
   a prune never drops local settings; an empty file is a valid no-op;
+- applies the site's declared deployments from `~/llmux2/site-patch.toml`
+  with `llmux2-deploy site-patch`: a missing anchor model is a hard error,
+  each inserted block is re-read to prove it sits where its anchor declared,
+  a rerun of the same input produces the same bytes, and an existing leg may
+  not be rewritten or moved. `schema_version = 1` with no `[[patch]]` entries
+  is a valid no-op, but the file itself is required;
 - passes the deployed slot's own `--listen` address read back from
   `active.json` (deploy rejects a regenerated config on a different port);
 - removes only the stale candidate config — the shared `~/llmux2/secrets/`
@@ -521,6 +549,11 @@ dead routes stop being advertised without manual pruning. The service runs
   `llmux2-deploy hold-drift` (no acknowledgment is ever supplied), records
   the held plan and the build inputs it consumed, and fails the run before
   any swap when the hold refuses the candidate;
+- deploys only after the inventory guard compares the candidate with the
+  serving slot using the gateway's own parser. A candidate that drops a served
+  model, deployment or credential fails the deploy; a model named in
+  `dead-models.json` is the only explainable removal, credentials are never
+  explainable, and additions are always allowed;
 - deploys the installed release binary with `--canary 300` so a bad
   regenerated config never takes the port alone;
 - reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
@@ -530,8 +563,17 @@ dead routes stop being advertised without manual pruning. The service runs
 - cleans up the legacy transient `~/llmux2/export.json` when selected as
   a fallback, including on an early failure before a snapshot is configured.
   If the file has multiple hard links, prune removes only the transient
-  name without overwriting the shared data;
+  name without overwriting the shared data, and its manifest goes with it;
 - skips the run entirely when no sweep output exists yet.
+
+**Deployment prerequisite.** The wrapper's hash, the manifest contract and
+`site-patch.toml` are all mandatory, so the weekly prune fails closed until
+(a) a release has installed `llmux2-prune.sh` and its `.sha256` sidecar via
+autodeploy, and (b) the operator has moved the untracked `site-patch.py`
+hooks into `site-patch.toml` and any `filter-export.py` rules into
+`import.env`. That is deliberate: the previous box ran a local fork of the
+wrapper with an untracked postprocessor, and both failures are exactly what
+the contract refuses.
 
 Before retiring OmniRoute, save a final export using the same site filters
 as before (such as removing self-references). Keep the snapshot outside
@@ -643,7 +685,12 @@ a park or a free-end date becomes a `[[leg]]` row; a new credential or model
 waits for the next prune or a manual regenerate plus `/admin/reload`.
 
 ```sh
+# llmux2-autodeploy installs the released wrapper and writes its sidecar hash
+# from the installed bytes. A manual install has to write the sidecar too,
+# otherwise the wrapper refuses to run:
 install -m 700 deploy/prune.sh "$HOME/llmux2/bin/llmux2-prune.sh"
+sha256sum "$HOME/llmux2/bin/llmux2-prune.sh" \
+  | awk '{print $1}' > "$HOME/llmux2/bin/llmux2-prune.sh.sha256"
 install -m 700 target/release/llmux-import "$HOME/llmux2/bin/"
 systemctl --user enable --now llmux2-sweep.timer llmux2-prune.timer
 ```
