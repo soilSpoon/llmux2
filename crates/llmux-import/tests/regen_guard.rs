@@ -482,7 +482,8 @@ fn a_route_that_still_carries_another_supply_is_refused_after_the_patch() {
     let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
     assert!(
         !verify.status.success(),
-        "the post-patch guard accepted a served free route carrying another supply"
+        "the post-patch guard accepted a served free route carrying another supply: {}",
+        fs::read_to_string(&output_path).unwrap()
     );
     let stderr = String::from_utf8_lossy(&verify.stderr);
     assert!(
