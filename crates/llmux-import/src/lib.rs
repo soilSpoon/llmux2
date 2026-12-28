@@ -1707,18 +1707,21 @@ pub fn import_with_options(
             })?,
             other => other.clone(),
         };
-        let listed: Vec<String> = serde_json::from_value(listed)
-            .ok()
-            .filter(|list| {
-                list.iter()
-                    .all(|name| !name.is_empty() && !name.contains('*'))
-            })
-            .ok_or_else(|| {
-                format!(
-                    "--exclude-models {} must be a JSON array of nonempty model names",
-                    path.display()
-                )
-            })?;
+        let listed: Vec<String> = serde_json::from_value(listed).map_err(|_| {
+            format!(
+                "--exclude-models {} must be a JSON array of nonempty model names",
+                path.display()
+            )
+        })?;
+        if listed
+            .iter()
+            .any(|name| name.is_empty() || name.contains('*'))
+        {
+            return Err(format!(
+                "--exclude-models {} must be a JSON array of nonempty model names",
+                path.display()
+            ));
+        }
         explicit_dead.extend(listed.iter().cloned());
         dead.extend(listed);
     }
