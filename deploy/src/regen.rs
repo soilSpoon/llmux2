@@ -1335,7 +1335,7 @@ fn rows(document: &mut Value, rules: &Rules, counts: &mut Counts) -> Result<()> 
         .map(|row| (row.model.clone(), row.id.clone(), row.upstream.clone()))
         .collect();
     let mut extracted: BTreeMap<String, Value> = BTreeMap::new();
-    if let Some(list) = models_mut(document).ok() {
+    if let Ok(list) = models_mut(document) {
         for model in list.iter_mut() {
             let model_name = name(model).unwrap_or("").to_owned();
             let Some(legs) = deployments_mut(model) else {
@@ -1535,7 +1535,7 @@ fn lane_expiries(
             .expect("datetime() returns a datetime"),
     )?;
     let mut present = BTreeSet::new();
-    if let Some(list) = models_mut(document).ok() {
+    if let Ok(list) = models_mut(document) {
         for model in list.iter_mut() {
             let Some(legs) = deployments_mut(model) else {
                 continue;
