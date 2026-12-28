@@ -444,3 +444,79 @@ pub(crate) fn hold(candidate: &[u8], live: &[u8], observed_at: SystemTime) -> Re
         unheld,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "llmux2-billing-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const CREDENTIAL: &str = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2";
+
+    /// The shape of the 2026-12-25 stop: one credential serving 70 models
+    /// that the served slot carries as free and a regeneration would carry at
+    /// `billing`.
+    fn seventy_legs(billing: &str) -> String {
+        let mut text = format!(
+            "[server]\nlisten = \"127.0.0.1:8090\"\n\n[[credentials]]\nkind = \"api_key\"\nid = \"{CREDENTIAL}\"\nprovider = \"openai\"\nkey = \"test\"\n"
+        );
+        for index in 0..70 {
+            text.push_str(&format!(
+                "\n[[models]]\nname = \"mistral-model-{index}\"\naliases = []\n\n[[models.deployments]]\nid = \"mistral-{index}-1\"\nbase_url = \"https://api.mistral.ai/v1\"\nupstream_model = \"mistral-leg-{index}\"\ncredential = \"{CREDENTIAL}\"\nbilling = \"{billing}\"\n"
+            ));
+        }
+        text
+    }
+
+    /// The same credential and a surviving leg, with the 70 parked legs gone:
+    /// the candidate a prune writes once the list names them.
+    fn candidate_without_parked_legs() -> String {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:8090\"\n\n[[credentials]]\nkind = \"api_key\"\nid = \"{CREDENTIAL}\"\nprovider = \"openai\"\nkey = \"test\"\n\n[[models]]\nname = \"other-model\"\naliases = []\n\n[[models.deployments]]\nid = \"other-leg\"\nbase_url = \"https://api.mistral.ai/v1\"\nupstream_model = \"other\"\ncredential = \"{CREDENTIAL}\"\nbilling = \"free\"\n"
+        )
+    }
+
+    #[test]
+    fn seventy_legs_flipping_to_billed_demand_an_acknowledgement() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), seventy_legs("free")).unwrap();
+        let error = check(&dir.0, "a", seventy_legs("billed").as_bytes(), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--ack-billing-change"), "{error}");
+        assert_eq!(
+            error.matches("--ack-billing-change=mistral-").count(),
+            70,
+            "every flipped leg must be named: {error}"
+        );
+    }
+
+    #[test]
+    fn parked_legs_absent_from_the_candidate_demand_no_acknowledgement() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), seventy_legs("free")).unwrap();
+        check(&dir.0, "a", candidate_without_parked_legs().as_bytes(), &[])
+            .expect("a leg the candidate does not carry has no class to compare");
+    }
+}

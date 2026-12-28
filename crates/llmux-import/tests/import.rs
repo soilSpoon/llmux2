@@ -1580,6 +1580,42 @@ fn exclude_models_accepts_the_sweep_evidence_object() {
 }
 
 #[test]
+fn exclude_models_refuses_an_evidence_object_whose_models_is_not_a_string_list() {
+    // The guard reads the same file and requires the sweep's evidence object,
+    // so the importer's reader must refuse an object whose `models` is not a
+    // list of model names instead of excluding nothing. The refusal keeps the
+    // bare-list message, so a site sees one error for both shapes.
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.toml");
+    let dead = dir.path().join("dead-models.json");
+    fs::write(
+        &dead,
+        r#"{"schema_version": 1, "run_id": "probe-1", "observed_at_unix": 1700000000, "models": "swe-2"}"#,
+    )
+    .unwrap();
+    let error = match llmux_import::import_with_options(
+        FIXTURE,
+        &output,
+        None,
+        &llmux_import::ImportOptions {
+            exclude_models: Some(&dead),
+            ..Default::default()
+        },
+    ) {
+        Ok(_) => panic!("an evidence object with a string `models` must be refused"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("must be a JSON array of nonempty model names"),
+        "the object form must keep the bare-list error: {error}"
+    );
+    assert!(
+        !output.exists(),
+        "a refused exclusion list must not write a catalog"
+    );
+}
+
+#[test]
 fn overlay_client_keys_and_allowed_keys_validate_without_export_keys() {
     unsafe { std::env::set_var("OVERLAY_KEY", "synthetic") };
     unsafe { std::env::set_var("OVERLAY_GATE", "synthetic") };

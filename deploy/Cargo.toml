@@ -37,3 +37,8 @@ path = "src/bin/autodeploy.rs"
 [[bin]]
 name = "llmux2-reload"
 path = "src/bin/reload.rs"
+
+[dev-dependencies]
+# The gate-level rollback test drives the released importer to write both the
+# parked and the unparked candidate, then asks the guard to decide each one.
+llmux-import = { path = "../crates/llmux-import" }

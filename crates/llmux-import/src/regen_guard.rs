@@ -1,5 +1,5 @@
 use crate::{approved_drops, overlay_value};
-use llmux_config::ConfigInventory;
+use llmux_config::{parked_legs::ParkedLegs, ConfigInventory};
 use llmux_types::Billing;
 use serde_json::Value;
 use std::{
@@ -310,6 +310,22 @@ fn credential_stopped(config: &Value, deployment: &Value) -> bool {
     credential_rows(config)
         .get(id)
         .is_some_and(|credential| credential["disabled"].as_bool() == Some(true))
+}
+
+/// A route the parked list names: the site took it out of regeneration on
+/// purpose, so a missing one is not a route regeneration lost. The list is
+/// keyed by the supply (model, credential, upstream model), because the ids
+/// regeneration writes are per-run positions.
+fn parked_route(
+    parked: &ParkedLegs,
+    model: &str,
+    route: &Value,
+    siblings: usize,
+) -> Result<bool, String> {
+    let upstream = route["upstream_model"].as_str().unwrap_or("");
+    Ok(parked
+        .resolve(model, route["credential"].as_str(), upstream, siblings)?
+        .is_some())
 }
 
 fn deployment_expired_in_final(config: &Value, route: &Value, now: SystemTime) -> bool {
@@ -892,10 +908,14 @@ fn final_model_has_free_route(
         })
 }
 
+/// Restores the trusted same-version free routes regeneration lost, except a
+/// route the parked list names: that leg is absent on purpose, so it is left
+/// out instead of restored, and its absence is not a loss to report.
 pub(super) fn restore_free_routes(
     config: &mut Value,
     trusted: &TrustedConfig,
     dead: &HashSet<String>,
+    parked: &ParkedLegs,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let now = SystemTime::now();
@@ -914,14 +934,23 @@ pub(super) fn restore_free_routes(
             .collect();
         let mut names = vec![name.clone()];
         names.extend(aliases.iter().cloned());
-        let routes: Vec<Value> = trusted_route_candidates(trusted, index, &names, now)?
-            .into_iter()
-            .filter(|route| {
-                !credential_stopped(config, route)
-                    && !deployment_expired_in_final(config, route, now)
-            })
-            .cloned()
-            .collect();
+        let candidates = trusted_route_candidates(trusted, index, &names, now)?;
+        let mut routes = Vec::new();
+        for route in candidates.iter().copied() {
+            let credential = route["credential"].as_str();
+            let siblings = candidates
+                .iter()
+                .filter(|other| other["credential"].as_str() == credential)
+                .count();
+            if parked_route(parked, &name, route, siblings)? {
+                continue;
+            }
+            if credential_stopped(config, route) || deployment_expired_in_final(config, route, now)
+            {
+                continue;
+            }
+            routes.push(route.clone());
+        }
         if routes.is_empty() {
             merge_allowed_keys_into_existing_model(config, &trusted.raw["models"][index], &name)?;
             continue;
@@ -945,6 +974,9 @@ pub(super) fn restore_free_routes(
         if final_model_has_free_route(config, &name, &names, now) {
             continue;
         }
+        // Parked routes were left out above, so a model whose every route is
+        // parked never reaches `required`: its absence is the decision, not a
+        // regression to refuse.
         let stopped = !routes.is_empty()
             && routes.iter().all(|route| {
                 credential_stopped(config, route) || deployment_expired_in_final(config, route, now)

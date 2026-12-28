@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-const RELEASE_FILES: [&str; 9] = [
+const RELEASE_FILES: [&str; 10] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -20,6 +20,7 @@ const RELEASE_FILES: [&str; 9] = [
     "llmux2-autodeploy",
     "llmux2-reload",
     "llmux2-prune.sh",
+    "parked-legs.toml",
 ];
 const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
     "llmux2-autodeploy.service",
@@ -518,6 +519,25 @@ fn deploys_exact_candidate_and_records_success() {
             .trim(),
         sha256(&wrapper),
         "the installed hash must be the hash of the installed wrapper"
+    );
+    // The reviewed parked-legs list lands the same way: the bytes, the mode
+    // that marks it as data, and the hash prune proves before reading it.
+    let parked = fixture.root.join("bin/parked-legs.toml");
+    assert!(
+        parked.is_file(),
+        "the release must install the parked-legs list"
+    );
+    assert_eq!(
+        fs::metadata(&parked).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "the installed list is data, not a program"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("bin/parked-legs.toml.sha256"))
+            .unwrap()
+            .trim(),
+        sha256(&parked),
+        "the installed hash must be the hash of the installed list"
     );
     assert!(fixture.root.join("bin/llmux2-autodeploy").is_file());
     assert!(fixture

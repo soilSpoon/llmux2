@@ -246,6 +246,56 @@ fn credentialed_trusted_config_still_restores_as_control() {
         .any(|deployment| deployment.id.as_ref() == "deepai-claude-haiku-5-5"));
 }
 
+/// A route the parked list names is absent on purpose. The trusted-config
+/// guard must not put it back, and must not read its absence as a regression.
+/// This export carries no leg for that model, so the import also reports the
+/// entry as not served: the guard still leaves the model out, because the
+/// parked route is the only one it would have restored.
+#[test]
+fn a_parked_leg_is_not_restored_and_its_absence_is_not_a_regression() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let parked = write(
+        dir.path(),
+        "parked-legs.toml",
+        r#"schema_version = 1
+
+[[parked]]
+deployment = "deepai-claude-haiku-5-5"
+model = "claude-haiku-5.5"
+credential = "deepai-free"
+reason = "regeneration_flips_billing_free_to_billed"
+evidence_date = "2026-12-28"
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--parked-legs"), parked],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(
+        inventory
+            .models
+            .iter()
+            .flat_map(|entry| entry.deployments.iter())
+            .all(|deployment| deployment.id.as_ref() != "deepai-claude-haiku-5-5"),
+        "the parked route was restored from the trusted config"
+    );
+    assert!(
+        model(&inventory, "claude-haiku-5.5").is_none(),
+        "the model left with its only leg"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("they stay parked"),
+        "the parked entry must be read and reported: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A restored free route may bind a credit pool instead of a request-limit
 /// quota. Its pool definition must travel with the route, or regeneration
 /// rejects a config the runtime loader and the inventory both accept.
