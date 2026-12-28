@@ -22,7 +22,7 @@ const DEFAULT_REPO: &str = "soilSpoon/llmux2";
 const DEFAULT_TAG: &str = "main-autodeploy";
 const REQUIRED_CHECKS: [&str; 4] = ["check", "coverage", "advisories", "tlc"];
 const EXPECTED_WORKFLOW: &str = ".github/workflows/deploy-release.yml";
-const RELEASE_FILES: [&str; 8] = [
+const RELEASE_FILES: [&str; 9] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -31,6 +31,9 @@ const RELEASE_FILES: [&str; 8] = [
     "llmux2-alert",
     "llmux2-autodeploy",
     "llmux2-reload",
+    // The prune wrapper is guarded by a startup self-hash, so it ships with
+    // the binaries and is installed where the prune unit runs it.
+    "llmux2-prune.sh",
 ];
 const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
     "llmux2-autodeploy.service",
@@ -1211,6 +1214,16 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
             0o700,
         )?;
     }
+    // The prune wrapper verifies itself against the release hash before it
+    // runs anything, so the install must publish the hash of the exact bytes
+    // it just installed. A local edit then disagrees with this file and the
+    // wrapper refuses to run.
+    let wrapper_hash = crate::file_sha256(&root.join("bin").join("llmux2-prune.sh"))?;
+    atomic_write(
+        &root.join("bin/llmux2-prune.sh.sha256"),
+        |output| output.write_all(format!("{wrapper_hash}\n").as_bytes()),
+        0o600,
+    )?;
     let discovery_message = if discovery_activation_supported(root) {
         if install_discovery_units(release_dir)? {
             "; discovery user units installed and timer enabled"

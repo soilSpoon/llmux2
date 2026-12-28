@@ -157,12 +157,34 @@ struct Fixture {
     config: PathBuf,
 }
 const FREE_CONFIG: &str = r#"
+[server]
+listen = "127.0.0.1:8090"
+
 [[models]]
 name = "test-model"
 [[models.deployments]]
 id = "test-leg"
+provider = "openai_responses"
+upstream_model = "gpt-5-mini"
 billing = "free"
 "#;
+
+/// One deployment under the model it follows, complete enough for the
+/// gateway's own inventory loader: the guard compares configurations the
+/// runtime would accept, not ad-hoc fragments.
+fn leg(id: &str, billing: &str) -> String {
+    format!(
+        "[[models.deployments]]\nid = \"{id}\"\nprovider = \"openai_responses\"\nupstream_model = \"gpt-5-mini\"\nbilling = \"{billing}\"\n"
+    )
+}
+
+fn model(name: &str, legs: &[String]) -> String {
+    let mut text = format!("[[models]]\nname = \"{name}\"\n");
+    for leg in legs {
+        text.push_str(leg);
+    }
+    text
+}
 
 impl Fixture {
     fn new() -> Self {
@@ -310,16 +332,87 @@ fn billing_guard_rejects_an_unavailable_or_invalid_live_baseline() {
 }
 
 #[test]
-fn billing_guard_allows_unchanged_ids_and_ignores_additions_and_removals() {
+fn inventory_guard_rejects_a_candidate_that_drops_a_served_leg() {
     let mut f = Fixture::new();
     fs::write(
         f.temp.0.join("llmux-a.toml"),
-        FREE_CONFIG.to_owned() + "[[models.deployments]]\nid = 'removed'\nbilling = 'free'\n[[models.deployments]]\nid = 'default-billed'\n",
+        FREE_CONFIG.to_owned() + &leg("removed", "free"),
+    )
+    .unwrap();
+    let error = f.deploy().unwrap_err().to_string();
+    assert!(
+        error.contains("deployments dropped without sweep evidence") && error.contains("removed"),
+        "{error}"
+    );
+    assert!(
+        !f.called("start", "b"),
+        "the guard must stop the deploy before the idle slot starts"
+    );
+}
+
+#[test]
+fn inventory_guard_rejects_a_candidate_that_drops_a_served_model_without_sweep_evidence() {
+    let mut f = Fixture::new();
+    fs::write(
+        f.temp.0.join("llmux-a.toml"),
+        FREE_CONFIG.to_owned() + &model("unprobed", &[leg("unprobed-leg", "free")]),
+    )
+    .unwrap();
+    let error = f.deploy().unwrap_err().to_string();
+    assert!(
+        error.contains("models dropped without sweep evidence") && error.contains("unprobed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn inventory_guard_allows_a_model_the_sweep_named_dead() {
+    let mut f = Fixture::new();
+    fs::write(
+        f.temp.0.join("llmux-a.toml"),
+        FREE_CONFIG.to_owned() + &model("swept", &[leg("swept-leg", "free")]),
+    )
+    .unwrap();
+    fs::write(f.temp.0.join("dead-models.json"), b"[\"swept\"]").unwrap();
+    // The candidate keeps every surviving lane and adds one; the swept model
+    // and its leg are the only removals, and the sweep named that model.
+    fs::write(&f.config, FREE_CONFIG.to_owned() + &leg("added", "billed")).unwrap();
+    assert_eq!(f.deploy().unwrap(), "b");
+}
+
+#[test]
+fn inventory_guard_rejects_a_dropped_credential_even_when_a_model_was_swept() {
+    let mut f = Fixture::new();
+    let credential = "[[credentials]]\nkind = \"api_key\"\nid = \"served-credential\"\nprovider = \"openai\"\nkey = \"test\"\n\n";
+    fs::write(
+        f.temp.0.join("llmux-a.toml"),
+        format!("{credential}{FREE_CONFIG}"),
     )
     .unwrap();
     fs::write(
         &f.config,
-        "[[models]]\nname = 'renamed-model'\n[[models.deployments]]\nid = 'default-billed'\nbilling = 'billed'\n[[models.deployments]]\nid = 'test-leg'\nbilling = 'free'\n[[models.deployments]]\nid = 'added'\nbilling = 'billed'\n",
+        FREE_CONFIG.to_owned() + &model("swept", &[leg("swept-leg", "free")]),
+    )
+    .unwrap();
+    fs::write(f.temp.0.join("dead-models.json"), b"[\"swept\"]").unwrap();
+    let error = f.deploy().unwrap_err().to_string();
+    assert!(
+        error.contains("credentials dropped") && error.contains("served-credential"),
+        "{error}"
+    );
+}
+
+#[test]
+fn billing_guard_allows_unchanged_ids_and_additions() {
+    let mut f = Fixture::new();
+    fs::write(
+        f.temp.0.join("llmux-a.toml"),
+        FREE_CONFIG.to_owned() + &leg("default-billed", "billed"),
+    )
+    .unwrap();
+    fs::write(
+        &f.config,
+        FREE_CONFIG.to_owned() + &leg("default-billed", "billed") + &leg("added", "billed"),
     )
     .unwrap();
     assert_eq!(f.deploy().unwrap(), "b");

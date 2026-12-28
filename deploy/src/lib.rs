@@ -5,7 +5,10 @@ mod cli;
 mod drift;
 mod handoff;
 mod host;
+mod inventory;
 pub mod reload;
+mod site_patch;
+mod snapshot;
 
 pub use cli::{main_entry, Tool};
 pub use host::{health, http_get, systemctl_args, unit_active, Host};
@@ -87,6 +90,26 @@ pub fn atomic_write(
     drop(output);
     fs::rename(&temporary.0, path)
 }
+pub(crate) fn file_sha256(path: &Path) -> Result<String> {
+    use sha2::Digest;
+    let mut input = File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut block = [0_u8; 65536];
+    loop {
+        let count = io::Read::read(&mut input, &mut block)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&block[..count]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
 fn temporary_path(path: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     path.with_file_name(format!(
@@ -315,6 +338,10 @@ impl<R: Runtime> Deployment<R> {
             _ => None,
         };
         let live_config = if let Some(slot) = old {
+            // Structural inventory first: a candidate that drops a served
+            // model, leg or credential is a smaller catalog, not a changed
+            // class, and the billing gate below would never see it.
+            inventory::check(&self.root, slot, &config)?;
             let live_config = billing::check(&self.root, slot, &candidate, billing_acks)?;
             if let ProbeModels::Billed(model) = probes {
                 handoff::check_billed_model(&candidate, model)?;

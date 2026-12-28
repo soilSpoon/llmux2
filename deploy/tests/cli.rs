@@ -1045,7 +1045,9 @@ fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
         "#!/bin/sh\n[ \"$1\" = --check ] || exit 9\necho 127.0.0.1:8080\n",
     );
     let config = home.0.join("source.toml");
-    let toml = "[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'leg'\n";
+    // The deploy gate loads both configurations with the gateway's own
+    // parser, so the fixture is a configuration the gateway accepts.
+    let toml = "[server]\nlisten = '127.0.0.1:8090'\n\n[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'leg'\nprovider = 'openai_responses'\nupstream_model = 'gpt-5-mini'\n";
     fs::write(&config, toml).unwrap();
     fs::write(root.join("llmux-a.toml"), toml).unwrap();
     let output = home.run(
@@ -1089,7 +1091,7 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
         "#!/bin/sh\necho 127.0.0.1:8080\n",
     );
     let config = |first, second| {
-        format!("[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'first'\nbilling = '{first}'\n[[models.deployments]]\nid = '-second'\nbilling = '{second}'\n")
+        format!("[server]\nlisten = '127.0.0.1:8090'\n\n[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'first'\nprovider = 'openai_responses'\nupstream_model = 'gpt-5-mini'\nbilling = '{first}'\n[[models.deployments]]\nid = '-second'\nprovider = 'openai_responses'\nupstream_model = 'gpt-5-mini'\nbilling = '{second}'\n")
     };
     fs::write(root.join("llmux-a.toml"), config("free", "billed")).unwrap();
     fs::write(root.join("llmux.toml"), config("billed", "free")).unwrap();
