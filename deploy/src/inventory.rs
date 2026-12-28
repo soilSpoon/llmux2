@@ -450,6 +450,7 @@ mod tests {
         format!(
             "{}[[models]]\nname = \"test-model\"\n\
              [[models.deployments]]\nid = \"test-leg\"\n\
+             base_url = \"https://api.openai.com/v1\"\n\
              upstream_model = \"gpt-5-mini\"\n\
              credential = \"{PARKED_CREDENTIAL}\"\nbilling = \"free\"\n",
             head()
