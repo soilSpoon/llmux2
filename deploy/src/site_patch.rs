@@ -164,13 +164,13 @@ pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
             .get_mut("models")
             .and_then(toml::Value::as_array_mut)
             .ok_or("candidate configuration has no models array")?;
-        let anchor = find_model(models, &entry.model).ok_or_else(|| {
+        let anchor = find_model(&models[..], &entry.model).ok_or_else(|| {
             format!(
                 "site patch anchor model {} is not in the candidate; refusing to attach its deployment {id} anywhere else",
                 entry.model
             )
         })?;
-        let found = find_all(models, &id);
+        let found = find_all(&models[..], &id);
         if found.is_empty() {
             let anchor_model = models[anchor]
                 .as_table_mut()

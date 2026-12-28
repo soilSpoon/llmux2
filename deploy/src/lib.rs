@@ -325,7 +325,7 @@ impl<R: Runtime> Deployment<R> {
             );
         }
         let old = active.first().map(String::as_str);
-        let candidate = fs::read(config)?;
+        let candidate = fs::read(&config)?;
         // Read the active slot's free catalog before the candidate starts:
         // afterwards both slots share `listen` and a read could reach either.
         // Only a file-backed probe key resolves here: `env:` references read
