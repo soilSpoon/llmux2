@@ -52,7 +52,11 @@ struct PatchEntry {
     model: String,
     #[serde(default)]
     position: Position,
-    deployment: toml::Value,
+    /// `Option` so a declaration without `[patch.deployment]` reaches this
+    /// module's own refusal instead of a serde "missing field" parse error
+    /// that says nothing about what to add.
+    #[serde(default)]
+    deployment: Option<toml::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
@@ -140,23 +144,24 @@ pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
     let mut resolved: Vec<Declared> = Vec::new();
     let mut inserted = 0_usize;
     for entry in declared.patch {
-        if !entry.deployment.is_table() {
+        let PatchEntry {
+            model,
+            position,
+            deployment: declared_deployment,
+        } = entry;
+        let deployment = declared_deployment.filter(toml::Value::is_table);
+        let Some(deployment) = deployment else {
             return Err(format!(
-                "site patch entry for model {} has no [patch.deployment] table",
-                entry.model
+                "site patch entry for model {model} has no [patch.deployment] table"
             )
             .into());
-        }
-        let id = entry
-            .deployment
+        };
+        let id = deployment
             .get("id")
             .and_then(toml::Value::as_str)
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| {
-                format!(
-                    "site patch entry for model {} has no nonempty deployment id",
-                    entry.model
-                )
+                format!("site patch entry for model {model} has no nonempty deployment id")
             })?
             .to_owned();
 
@@ -164,12 +169,14 @@ pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
             .get_mut("models")
             .and_then(toml::Value::as_array_mut)
             .ok_or("candidate configuration has no models array")?;
-        let anchor = find_model(&models[..], &entry.model).ok_or_else(|| {
+        let anchor = find_model(&models[..], &model).ok_or_else(|| {
             format!(
-                "site patch anchor model {} is not in the candidate; refusing to attach its deployment {id} anywhere else",
-                entry.model
+                "site patch anchor model {model} is not in the candidate; refusing to attach its deployment {id} anywhere else"
             )
         })?;
+        if resolved.iter().any(|other| other.id == id) {
+            return Err(format!("site patch declares deployment {id} more than once").into());
+        }
         let found = find_all(&models[..], &id);
         if found.is_empty() {
             let anchor_model = models[anchor]
@@ -182,27 +189,24 @@ pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
                 .get_mut("deployments")
                 .and_then(toml::Value::as_array_mut)
                 .ok_or("site patch anchor deployments is not an array")?;
-            let at = match entry.position {
+            let at = match position {
                 // Each `first` block goes after the ones declared before it,
                 // so the head reads in declaration order on a rerun as well.
                 Position::First => resolved
                     .iter()
-                    .filter(|other| {
-                        other.model == entry.model && other.position == Position::First
-                    })
+                    .filter(|other| other.model == model && other.position == Position::First)
                     .count(),
                 Position::Last => list.len(),
             };
-            list.insert(at, entry.deployment.clone());
+            list.insert(at, deployment.clone());
             inserted += 1;
         } else if found.len() == 1 && found[0].0 == anchor {
             let existing = deployments(&models[anchor])
                 .and_then(|list| list.get(found[0].1))
                 .ok_or("site patch found a deployment it cannot read back")?;
-            if existing != &entry.deployment {
+            if existing != &deployment {
                 return Err(format!(
-                    "deployment {id} is already under model {} with different fields; a patch may not rewrite an existing leg",
-                    entry.model
+                    "deployment {id} is already under model {model} with different fields; a patch may not rewrite an existing leg"
                 )
                 .into());
             }
@@ -223,13 +227,10 @@ pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
             )
             .into());
         }
-        if resolved.iter().any(|other| other.id == id) {
-            return Err(format!("site patch declares deployment {id} more than once").into());
-        }
         resolved.push(Declared {
-            model: entry.model,
-            position: entry.position,
-            deployment: entry.deployment,
+            model,
+            position,
+            deployment,
             id,
         });
     }

@@ -191,7 +191,13 @@ fn an_id_under_another_model_may_not_move() {
 #[test]
 fn an_existing_leg_may_not_be_rewritten() {
     let fixture = Fixture::new();
-    fixture.write_patch(&PATCH.replace("id = \"site-leg\"", "id = \"anchor-0\""));
+    // Declares an id that already exists under the anchor with the same
+    // fields — except billing, so this is a rewrite, not a rerun.
+    fixture.write_patch(
+        &PATCH
+            .replace("id = \"site-leg\"", "id = \"anchor-0\"")
+            .replace("billing = \"free\"", "billing = \"billed\""),
+    );
     let output = fixture.run();
     assert_rejected(&output, "may not rewrite an existing leg");
 }
@@ -238,7 +244,11 @@ fn a_patch_entry_without_a_deployment_table_is_rejected() {
 #[test]
 fn the_same_deployment_id_declared_twice_is_rejected() {
     let fixture = Fixture::new();
-    fixture.write_patch(&format!("{PATCH}\n{}", PATCH));
+    let entry = PATCH
+        .split_once("schema_version = 1")
+        .expect("the base patch declares a schema")
+        .1;
+    fixture.write_patch(&format!("schema_version = 1\n{entry}\n{entry}"));
     let output = fixture.run();
     assert_rejected(&output, "declares deployment site-leg more than once");
 }

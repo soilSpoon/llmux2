@@ -149,6 +149,21 @@ exit 0
         );
     }
 
+    /// The real `freshness` checker. A test that asserts the wrapper stops on
+    /// a bad manifest has to run the checker itself: a logging stub exits 0
+    /// no matter what the wrapper asks, which would prove only that the
+    /// wrapper called something.
+    fn real_deploy(&self) {
+        let binary = env!("CARGO_BIN_EXE_llmux2-deploy");
+        let target = self.dir().join("bin/llmux2-deploy");
+        fs::write(
+            &target,
+            format!("#!/usr/bin/env bash\nexec '{binary}' \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     fn run(&self) -> Output {
         self.run_path(&Self::script())
     }
@@ -537,7 +552,7 @@ fn a_snapshot_without_a_manifest_stops_before_the_import() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.dir().join("export.json.manifest.json")).unwrap();
     fixture.import_stub();
-    fixture.deploy_stub();
+    fixture.real_deploy();
     let output = fixture.run();
     assert_rejected(&fixture, &output, "no readable snapshot manifest");
     assert!(
@@ -564,7 +579,7 @@ fn a_stale_snapshot_manifest_stops_before_the_import() {
         CREDENTIALS,
     );
     fixture.import_stub();
-    fixture.deploy_stub();
+    fixture.real_deploy();
     let output = fixture.run();
     assert_rejected(&fixture, &output, "past the 10s freshness limit");
 }
@@ -581,7 +596,7 @@ fn a_manifest_short_of_the_serving_slot_stops_before_the_import() {
         CREDENTIALS,
     );
     fixture.import_stub();
-    fixture.deploy_stub();
+    fixture.real_deploy();
     let output = fixture.run();
     assert_rejected(&fixture, &output, "disagrees with the serving slot");
     assert!(
