@@ -917,7 +917,7 @@ fn the_untracked_admin_state_hook_stops_the_run() {
     assert_rejected(&fixture, &output, "untracked post-deploy hook");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("disabled = true") && error.contains("site.toml"),
+        error.contains("disable_credentials") && error.contains("site-patch.toml"),
         "the failure must say how to declare the credential state: {error}"
     );
     assert!(
