@@ -22,7 +22,7 @@ const DEFAULT_REPO: &str = "soilSpoon/llmux2";
 const DEFAULT_TAG: &str = "main-autodeploy";
 const REQUIRED_CHECKS: [&str; 4] = ["check", "coverage", "advisories", "tlc"];
 const EXPECTED_WORKFLOW: &str = ".github/workflows/deploy-release.yml";
-const RELEASE_FILES: [&str; 10] = [
+const RELEASE_FILES: [&str; 14] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -38,6 +38,17 @@ const RELEASE_FILES: [&str; 10] = [
     // match its released hash, and the deploy inventory guard reads it to
     // accept the legs a regeneration left out on purpose.
     "parked-legs.toml",
+    // The export filter's rules: `llmux2-deploy export-filter` reads them from
+    // bin/, so a site's producer step names no rules path.
+    "export-filter.toml",
+    // The regeneration rules a site installs at ~/llmux2/site-patch.toml. The
+    // release ships a copy under bin/; the root file is the site's and is never
+    // overwritten by a release.
+    "site-patch.toml",
+    // The only snapshot producer: the dump the prune drop-in runs, and the
+    // drop-in a site installs on its own prune unit. Nothing starts them.
+    "dump-omniroute.js",
+    "refresh-export.conf",
 ];
 /// Release files whose released hash a run proves against a sidecar beside
 /// them: the wrapper before it runs anything, and the list it reads to decide
