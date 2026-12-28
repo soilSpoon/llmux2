@@ -142,15 +142,29 @@ use_legacy_export() {
 # IMPORT_FLAGS — and neither may outlive a run. The one exception is the
 # implicit legacy lane below: when nothing is declared, an older drop-in's
 # export.json is imported and shredded, never retained.
+reserved_transient() {
+    local candidate="$1"
+    [[ -n "$candidate" ]] || return 1
+    [[ "$(absolute_name "$candidate")" == "$(absolute_name "$dir/export.json")" ||
+        "$candidate" -ef "$dir/export.json" ||
+        "$(absolute_name "$candidate")" == "$(absolute_name "$dir/export.filtered.json")" ||
+        "$candidate" -ef "$dir/export.filtered.json" ]]
+}
+
+# Every declaration source is checked on its own: the environment name, the
+# default name, and the --input name in IMPORT_FLAGS. A valid value in one
+# source must not stand in for the checks of another, or a reserved name in
+# the environment would be hidden behind a valid --input and the run would
+# succeed while leaving a key-bearing dump on disk.
 snapshot_uses_legacy_export() {
-    local snapshot="${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}" declared
-    if declared="$(flags_snapshot)"; then
-        snapshot="$declared"
+    local declared
+    if reserved_transient "${LLMUX_IMPORT_SNAPSHOT:-$dir/export.snapshot.json}"; then
+        return 0
     fi
-    [[ "$(absolute_name "$snapshot")" == "$(absolute_name "$dir/export.json")" ||
-        "$snapshot" -ef "$dir/export.json" ||
-        "$(absolute_name "$snapshot")" == "$(absolute_name "$dir/export.filtered.json")" ||
-        "$snapshot" -ef "$dir/export.filtered.json" ]]
+    if declared="$(flags_snapshot)"; then
+        reserved_transient "$declared" && return 0
+    fi
+    return 1
 }
 
 # A key-bearing transient is shredded, not merely unlinked: rm -f leaves the

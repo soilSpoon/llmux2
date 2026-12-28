@@ -523,7 +523,10 @@ the default `~/llmux2/export.snapshot.json`; `--input PATH` in `IMPORT_FLAGS`
 (the hold records that same path); or, only when none of those is configured
 and `export.snapshot.json` is absent, the legacy transient
 `~/llmux2/export.json` that an older drop-in still produces. A declared
-snapshot may be neither reserved transient nor a hard link to one. Before the
+snapshot may be neither reserved transient nor a hard link to one, and each
+of those declarations is checked on its own: a reserved name in the
+environment or in `--input` is refused even when the other one names a valid
+file. Before the
 candidate is removed or the import starts, the wrapper refuses an absent file,
 a mode other than `0600`/`0400`, and a manifest that is absent, stale,
 future-dated, back-dated, or short of the serving inventory. A

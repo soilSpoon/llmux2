@@ -426,6 +426,75 @@ fn an_import_flag_may_not_name_a_reserved_transient_as_the_snapshot() {
     }
 }
 
+/// Declare a reserved transient in the environment, in `--input`, or in both,
+/// and prove the run is refused before the import. Each source is checked on
+/// its own: a valid value in one must not stand in for the other's check.
+fn assert_mixed_declaration_refused(env_name: &str, flag_name: &str, filtered_declared: bool) {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    let filtered = dir.join("export.filtered.json");
+    if filtered_declared {
+        fs::write(&filtered, b"{\"credentials\":[]}").unwrap();
+        set_private(&filtered);
+    }
+    let snapshot = dir.join("site-snapshot.json");
+    fs::write(&snapshot, b"{\"credentials\":[]}").unwrap();
+    set_private(&snapshot);
+    Fixture::write_manifest_for(&snapshot, unix_now(), &[], &[], &[]);
+    fs::write(
+        dir.join("import.env"),
+        format!(
+            "IMPORT_FLAGS=(--input \"$HOME/llmux2/{flag_name}\")\nLLMUX_IMPORT_SNAPSHOT=\"$HOME/llmux2/{env_name}\"\n"
+        ),
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert!(
+        !output.status.success(),
+        "prune accepted the mixed declaration env={env_name} --input={flag_name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("reserved for transient filter results"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.candidate_exists(), "import must not run");
+    assert!(
+        !dir.join("import.args").exists(),
+        "the importer must not be invoked at all"
+    );
+    assert!(
+        !filtered.exists(),
+        "a refused run must not leave the filter's result behind"
+    );
+    assert_eq!(
+        fs::read(&snapshot).ok().as_deref(),
+        Some(b"{\"credentials\":[]}".as_slice()),
+        "the site's named snapshot must survive the refusal"
+    );
+}
+
+#[test]
+fn a_reserved_environment_name_is_not_hidden_by_a_valid_import_flag() {
+    // The regression: the environment name was overwritten by the --input
+    // name, so this mix succeeded and left export.json (a decrypted dump) on
+    // disk after a run that exited 0.
+    assert_mixed_declaration_refused("export.json", "site-snapshot.json", false);
+}
+
+#[test]
+fn a_valid_environment_name_is_not_hidden_by_a_reserved_import_flag() {
+    assert_mixed_declaration_refused("site-snapshot.json", "export.json", false);
+}
+
+#[test]
+fn two_reserved_names_in_one_declaration_are_refused() {
+    assert_mixed_declaration_refused("export.json", "export.filtered.json", true);
+}
+
 #[test]
 fn the_export_is_shredded_when_import_env_fails() {
     let fixture = Fixture::new();
