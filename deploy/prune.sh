@@ -253,9 +253,14 @@ load_import_flags() {
     local file="$dir/import.env"
     [[ -f "$file" ]] || return 0
     local out line index=0
+    IMPORT_FLAGS=()
     out="$(
         set +u
+        # Clear the inherited declarations first: only what the file assigns
+        # may cross back.
         IMPORT_FLAGS=()
+        LLMUX_IMPORT_SNAPSHOT=
+        LLMUX_SNAPSHOT_MAX_AGE_SECONDS=
         # shellcheck source=/dev/null
         source "$file" >/dev/null 2>&1 || { echo '!source-failed'; exit 3; }
         # Only the documented declarations cross back: the array, the snapshot
@@ -269,19 +274,18 @@ load_import_flags() {
     [[ "${out%%$'\n'*}" == '!ok' ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
     while IFS= read -r line; do
         case "$index" in
-            0) ;;
-            1) LLMUX_IMPORT_SNAPSHOT="$line" ;;
-            2)
+            0) LLMUX_IMPORT_SNAPSHOT="$line" ;;
+            1)
                 if [[ -n "$line" ]]; then
                     LLMUX_SNAPSHOT_MAX_AGE_SECONDS="$line"
                 fi
                 ;;
-            3) ;;
+            2) ;;
             *) IMPORT_FLAGS+=("$line") ;;
         esac
         index=$((index + 1))
     done <<< "${out#*$'\n'}"
-    [[ "$index" -ge 4 ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
+    [[ "$index" -ge 3 ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
 }
 
 verify_released_wrapper
