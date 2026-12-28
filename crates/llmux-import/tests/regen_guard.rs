@@ -533,7 +533,7 @@ fn leg_billing(document: &toml::Value, model: &str, id: &str) -> Option<String> 
 #[test]
 fn a_site_class_difference_is_deferred_until_the_patch_runs() {
     let dir = tempfile::tempdir().unwrap();
-    let trusted = write(dir.path(), "trusted.toml", trusted_single(false, None));
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
     let overlay = write(dir.path(), "site.toml", SITE_CLASS_OVERLAY);
     let output_path = dir.path().join("out.toml");
     let output = run_import(
