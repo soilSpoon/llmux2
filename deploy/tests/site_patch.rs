@@ -244,6 +244,8 @@ fn a_patch_entry_that_puts_a_key_in_a_header_is_refused() {
 }
 
 
+#[test]
+fn an_id_under_another_model_may_not_move() {
     let fixture = Fixture::new();
     fixture.write_patch(&PATCH.replace("id = \"site-leg\"", "id = \"other-0\""));
     let output = fixture.run();
