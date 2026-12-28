@@ -1053,16 +1053,25 @@ pub(super) fn verify_trusted_routes(
         // A declared site rule may remove the whole model; the patch stage's
         // own proof fails the run when a present anchor loses every leg, so a
         // model the patched config no longer carries is the site's decision.
-        if !config["models"]
+        let Some(patched_model) = config["models"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|model| model["name"].as_str() == Some(name.as_str()))
-        {
+            .find(|model| model["name"].as_str() == Some(name.as_str()))
+        else {
             warnings.push(format!(
                 "model {name}: not in the patched config; free-route survival not checked"
             ));
             continue;
+        };
+        // Key restrictions belong to the model row, not to a restored route: a
+        // served set is compared whenever the patched config carries the model,
+        // even when every trusted free route is stopped, so a widened set
+        // cannot ride through on an empty route list.
+        if !allowed_keys_within(patched_model, &trusted.raw["models"][index]) {
+            return Err(format!(
+                "trusted free route model {name} key restrictions differ from regenerated model; refusing to write regressed config"
+            ));
         }
         let mut routes = Vec::new();
         for route in candidates.iter().copied() {
@@ -1105,19 +1114,6 @@ pub(super) fn verify_trusted_routes(
         }
         if routes.is_empty() {
             continue;
-        }
-        let raw_model = &trusted.raw["models"][index];
-        if let Some(model) = config["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|model| model["name"].as_str() == Some(name.as_str()))
-        {
-            if !allowed_keys_within(model, raw_model) {
-                return Err(format!(
-                    "trusted free route model {name} key restrictions differ from regenerated model; refusing to write regressed config"
-                ));
-            }
         }
         required.push((name.clone(), names, routes.clone()));
     }
