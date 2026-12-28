@@ -151,6 +151,7 @@ impl Fixture {
     fn site_patch(&self, rules: &str) {
         let patch = self.root.join("site-patch.toml");
         fs::write(&patch, rules).unwrap();
+        let now = NOW.to_string();
         let output = Command::new(env!("CARGO_BIN_EXE_llmux2-deploy"))
             .args([
                 "site-patch",
@@ -159,7 +160,7 @@ impl Fixture {
                 "--patch",
                 patch.to_str().unwrap(),
                 "--now",
-                &NOW.to_string(),
+                now.as_str(),
             ])
             .env("HOME", &self.root)
             .output()
@@ -193,12 +194,15 @@ impl Drop for Fixture {
 }
 
 fn leg_billing(document: &toml::Value, id: &str) -> Option<String> {
-    document["models"]
+    document
+        .get("models")?
         .as_array()?
         .iter()
-        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
-        .find(|deployment| deployment["id"].as_str() == Some(id))
-        .and_then(|deployment| deployment["billing"].as_str())
+        .filter_map(|model| model.get("deployments").and_then(toml::Value::as_array))
+        .flatten()
+        .find(|deployment| deployment.get("id").and_then(toml::Value::as_str) == Some(id))
+        .and_then(|deployment| deployment.get("billing"))
+        .and_then(toml::Value::as_str)
         .map(str::to_owned)
 }
 
