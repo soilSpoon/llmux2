@@ -141,6 +141,16 @@ snapshot_uses_legacy_export() {
 # A key-bearing transient is shredded, not merely unlinked: rm -f leaves the
 # bytes on disk. When shred is absent (BSD, a minimal image) the unlink is the
 # best available.
+# The file a path names, with its parent directory resolved: `./x`, `a/../x`
+# and `$dir/x` are one name, while two hard links are two names that share
+# bytes. A declared snapshot is kept by name.
+absolute_name() {
+    local path="$1" base parent
+    base="$(basename -- "$path")"
+    parent="$(cd -- "$(dirname -- "$path")" 2>/dev/null && pwd -P)" || parent="$(dirname -- "$path")"
+    printf '%s/%s' "${parent%/}" "$base"
+}
+
 shred_transient() {
     local file="$1"
     [[ -e "$file" ]] || return 0
@@ -175,13 +185,16 @@ flags_snapshot() {
 
 shred_legacy_export() {
     local declared="${LLMUX_IMPORT_SNAPSHOT:-}"
-    # A file the site declared as its snapshot is left alone, even when the run
-    # that declared it failed. Every other export.json is the legacy transient
-    # and goes, because it holds the decrypted keys too.
-    if [[ -z "$declared" ]] || ! [[ "$declared" -ef "$dir/export.json" ]]; then
-        # A hard link means the bytes are shared with a retained snapshot, so
-        # only this name goes.
-        if [[ "$(stat -c %h -- "$dir/export.json" 2>/dev/null)" == 1 ]]; then
+    # A file the site declared by name is left alone, even when the run that
+    # declared it failed. A hard link under another name shares the bytes but
+    # not the name, so only this name goes and the declared link keeps the
+    # content.
+    if [[ -z "$declared" || "$(absolute_name "$declared")" != "$(absolute_name "$dir/export.json")" ]]; then
+        local links
+        links="$(stat -c '%h' -- "$dir/export.json" 2>/dev/null || stat -f '%l' -- "$dir/export.json" 2>/dev/null || echo unknown)"
+        # A shared inode means a declared snapshot reads these bytes: wiping
+        # them would empty that file, so only the name goes.
+        if [[ "$links" == 1 ]]; then
             shred_transient "$dir/export.json"
         else
             rm -f "$dir/export.json"
@@ -259,43 +272,71 @@ load_import_flags() {
     local out line index=0 status
     IMPORT_FLAGS=()
     set +e
-    out="$(
-        set +u
-        # Clear the inherited declarations first: only what the file assigns
-        # may cross back.
-        IMPORT_FLAGS=()
-        LLMUX_IMPORT_SNAPSHOT=
-        LLMUX_SNAPSHOT_MAX_AGE_SECONDS=
+    # The file runs in its own bash process, so it cannot redefine this shell's
+    # fail(), clear its errexit or exit it. errexit is on there, and the EXIT
+    # trap reports the declarations as they stood when the file stopped, so a
+    # site that names its snapshot before a failing command keeps that name for
+    # the cleanup instead of losing it.
+    out="$(bash -c '
+        set -euo pipefail
+        report() {
+            printf "!fail %s\n%s\n%s\n" "$?" "${LLMUX_IMPORT_SNAPSHOT:-}" "${LLMUX_SNAPSHOT_MAX_AGE_SECONDS:-}"
+        }
+        trap report EXIT
         # shellcheck source=/dev/null
-        source "$file" >/dev/null 2>&1
-        source_status=$?
-        # Only the documented declarations cross back: the array, the snapshot
-        # override and the age bound. They cross back even when the file fails,
-        # so the cleanup knows which file the site meant and leaves it alone.
-        printf '!ok\n%s\n%s\n!flags\n' "${LLMUX_IMPORT_SNAPSHOT:-}" "${LLMUX_SNAPSHOT_MAX_AGE_SECONDS:-}"
+        source "$1" >/dev/null 2>&1
+        [[ -o errexit ]] || { echo "!noerrexit"; exit 3; }
+        trap - EXIT
+        printf "!ok\n%s\n%s\n!flags\n" "${LLMUX_IMPORT_SNAPSHOT:-}" "${LLMUX_SNAPSHOT_MAX_AGE_SECONDS:-}"
         if [[ "${#IMPORT_FLAGS[@]}" -gt 0 ]]; then
-            printf '%s\n' "${IMPORT_FLAGS[@]}"
+            printf "%s\n" "${IMPORT_FLAGS[@]}"
         fi
-        exit "$source_status"
-    )"
+    ' _ "$file")"
     status=$?
     set -e
-    [[ "${out%%$'\n'*}" == '!ok' ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
-    while IFS= read -r line; do
-        case "$index" in
-            0) LLMUX_IMPORT_SNAPSHOT="$line" ;;
-            1)
-                if [[ -n "$line" ]]; then
-                    LLMUX_SNAPSHOT_MAX_AGE_SECONDS="$line"
-                fi
-                ;;
-            2) ;;
-            *) IMPORT_FLAGS+=("$line") ;;
-        esac
-        index=$((index + 1))
-    done <<< "${out#*$'\n'}"
-    [[ "$index" -ge 3 ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
-    [[ "$status" -eq 0 ]] || fail "import.env at $file could not be read as a bash declaration"
+    case "${out%%$'\n'*}" in
+        '!ok')
+            while IFS= read -r line; do
+                case "$index" in
+                    0) LLMUX_IMPORT_SNAPSHOT="$line" ;;
+                    1)
+                        if [[ -n "$line" ]]; then
+                            LLMUX_SNAPSHOT_MAX_AGE_SECONDS="$line"
+                        fi
+                        ;;
+                    2) ;;
+                    *) IMPORT_FLAGS+=("$line") ;;
+                esac
+                index=$((index + 1))
+            done <<< "${out#*$'\n'}"
+            [[ "$index" -ge 3 ]] || fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
+            ;;
+        '!noerrexit')
+            fail "import.env at $file cleared errexit: a declaration may not change how the shell reacts to a failing command"
+            ;;
+        '!fail'*)
+            # Adopt the declarations the file had made, then stop: the cleanup
+            # needs the name of any snapshot the site meant to keep.
+            while IFS= read -r line; do
+                case "$index" in
+                    0) LLMUX_IMPORT_SNAPSHOT="$line" ;;
+                    1)
+                        if [[ -n "$line" ]]; then
+                            LLMUX_SNAPSHOT_MAX_AGE_SECONDS="$line"
+                        fi
+                        ;;
+                esac
+                index=$((index + 1))
+            done <<< "${out#*$'\n'}"
+            if [[ "${out%%$'\n'*}" == '!fail 0' ]]; then
+                fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
+            fi
+            fail "import.env at $file failed on a command; a declaration file may not run commands that can fail"
+            ;;
+        *)
+            fail "import.env at $file did not complete: a declaration may not exit the shell or swallow a failure"
+            ;;
+    esac
 }
 
 verify_released_wrapper
