@@ -4,12 +4,12 @@
 # A parked leg is a supply a regeneration would carry with a different billing
 # class (or one that answered nothing for a week). An entry names a supply as
 # the model it is filed under plus the credential it draws on (the deployment
-# id and base_url are recorded for the reader, because the ids regeneration
-# writes are per-run positions). The importer drops that supply from the
-# candidate, refuses to restore it from the trusted config, and the deploy
-# inventory guard accepts the drop because this file names it. Because the
-# candidate no longer carries the supply, the billing gate has no class to
-# compare for it and demands no acknowledgement.
+# id is recorded for the reader, because the ids regeneration writes are
+# per-run positions; `base_url` is optional and this list records none). The
+# importer drops that supply from the candidate, refuses to restore it from the
+# trusted config, and the deploy inventory guard accepts the drop because this
+# file names it. Because the candidate no longer carries the supply, the billing
+# gate has no class to compare for it and demands no acknowledgement.
 #
 # Installed from a release at ~/llmux2/bin/parked-legs.toml with its sha256
 # beside it; the release stages this exact file only when its bytes match the

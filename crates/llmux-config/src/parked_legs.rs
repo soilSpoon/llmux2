@@ -15,9 +15,10 @@
 //! assigns `{model}-{position}` ids to the legs of each run, so an id can name
 //! another leg once a supply disappears from the export. The key is the model
 //! the leg is filed under plus the credential it draws on, and optionally the
-//! upstream model that credential serves under it. `deployment` and `base_url`
-//! are recorded so a reader can find the run the decision came from, and are
-//! not what a match uses. Two entries that would cover the same supply are
+//! upstream model that credential serves under it. `deployment` is recorded so
+//! a reader can find the run the decision came from; `base_url` is an optional
+//! record and a list may omit it. Neither is what a match uses. Two entries
+//! that would cover the same supply are
 //! refused at load time, and a supply covered by two entries is refused at
 //! match time: an entry that cannot say which supply it parks must not drop
 //! two of them.

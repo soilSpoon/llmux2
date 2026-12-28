@@ -1203,9 +1203,10 @@ reviewed data, not code: `deploy/parked-legs.toml` lists one `[[parked]]` entry
 per supply, each naming the `model` the leg is filed under, the `credential` it
 draws on, an optional `upstream_model` that narrows the entry when one
 credential serves more than one leg under that model, a `reason`, and an
-`evidence_date`. The `deployment` and `base_url` fields record the run the
-decision came from; they are not the match key, because the ids regeneration
-writes are per-run positions. `schema_version = 1` is the only format the
+`evidence_date`. The `deployment` field records the run the decision came
+from; `base_url` is an optional record and a list may omit it. Neither is the
+match key, because the ids regeneration writes are per-run positions.
+`schema_version = 1` is the only format the
 importer reads; a newer schema, an empty required field, a wildcard, a repeated
 entry, or two entries that would park one supply SHALL fail the read instead of
 being treated as an empty list.
@@ -1228,10 +1229,16 @@ with it.
 
 The trusted-config regeneration guard SHALL NOT restore a parked route and
 SHALL NOT count its absence as a lost route. The deploy inventory guard SHALL
-accept the removal of a parked leg and of a model whose every leg is parked,
-and SHALL still refuse every other removal, including any credential. Because
-the candidate no longer carries the parked supply, the billing gate has no
-class to compare for it and SHALL demand no acknowledgement for it.
+read the installed list only when its bytes match the sha256 the install wrote
+beside it, and SHALL accept the removal of a parked leg and of a model whose
+every leg is parked or expired. A leg past its effective expiry (the earlier of
+`expires_at` and `free_until`) is no longer supply the slot serves: it SHALL
+NOT count as a sibling an entry must narrow, its absence SHALL NOT count as a
+lost deployment, and the guard SHALL report how many legs it left out that
+way. The guard SHALL still refuse every other removal, including any
+credential. Because the candidate no longer carries the parked supply, the
+billing gate has no class to compare for it and SHALL demand no acknowledgement
+for it.
 
 Rollback SHALL be the deletion of that entry in the reviewed file: the next
 regeneration carries the leg again at whatever class the supply then
@@ -1254,6 +1261,14 @@ THEN the import reports the entry and drops no leg.
 WHEN the entry is deleted from the reviewed file and a release installs the
 file again
 THEN the next regeneration carries the leg at the class the supply announces.
+
+#### Scenario: A leg past its expiry is not a sibling the entry must narrow
+
+WHEN one credential serves two legs under one model and one of them is past
+its effective expiry
+THEN the wide entry parks the leg that still serves, the expired leg's
+absence is not counted as a lost deployment, and the guard reports how many
+expired legs it left out.
 
 ### Requirement: Free-model discovery scan
 
