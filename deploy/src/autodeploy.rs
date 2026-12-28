@@ -22,7 +22,7 @@ const DEFAULT_REPO: &str = "soilSpoon/llmux2";
 const DEFAULT_TAG: &str = "main-autodeploy";
 const REQUIRED_CHECKS: [&str; 4] = ["check", "coverage", "advisories", "tlc"];
 const EXPECTED_WORKFLOW: &str = ".github/workflows/deploy-release.yml";
-const RELEASE_FILES: [&str; 9] = [
+const RELEASE_FILES: [&str; 10] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -34,6 +34,10 @@ const RELEASE_FILES: [&str; 9] = [
     // The prune wrapper is guarded by a startup self-hash, so it ships with
     // the binaries and is installed where the prune unit runs it.
     "llmux2-prune.sh",
+    // The reviewed parked-legs list: the wrapper refuses a copy that does not
+    // match its released hash, and the deploy inventory guard reads it to
+    // accept the legs a regeneration left out on purpose.
+    "parked-legs.toml",
 ];
 const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
     "llmux2-autodeploy.service",
@@ -1269,11 +1273,26 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
         let source = release_dir.join(name);
         let destination = root.join("bin").join(name);
         fs::create_dir_all(destination.parent().unwrap())?;
+        // The reviewed data file is not a program: it keeps its own mode so
+        // nobody reads it as one.
+        let mode = if name.ends_with(".toml") { 0o600 } else { 0o700 };
         let mut input = File::open(&source)?;
         atomic_write(
             &destination,
             |output| io::copy(&mut input, output).map(|_| ()),
-            0o700,
+            mode,
+        )?;
+    }
+    // The prune wrapper and the parked-legs list each verify themselves
+    // against their released hash before the run uses them, so the install
+    // publishes the hash of the exact bytes it just installed. A local edit
+    // then disagrees with that file and prune refuses to run.
+    for name in ["llmux2-prune.sh", "parked-legs.toml"] {
+        let hash = crate::file_sha256(&root.join("bin").join(name))?;
+        atomic_write(
+            &root.join("bin").join(format!("{name}.sha256")),
+            |output| output.write_all(format!("{hash}\n").as_bytes()),
+            0o600,
         )?;
     }
     // Re-read what the install wrote: a copy that silently kept older bytes
@@ -1287,16 +1306,6 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
             );
         }
     }
-    // The prune wrapper verifies itself against the release hash before it
-    // runs anything, so the install must publish the hash of the exact bytes
-    // it just installed. A local edit then disagrees with this file and the
-    // wrapper refuses to run.
-    let wrapper_hash = crate::file_sha256(&root.join("bin").join("llmux2-prune.sh"))?;
-    atomic_write(
-        &root.join("bin/llmux2-prune.sh.sha256"),
-        |output| output.write_all(format!("{wrapper_hash}\n").as_bytes()),
-        0o600,
-    )?;
     let discovery_message = if discovery_activation_supported(root) {
         if install_discovery_units(release_dir)? {
             "; discovery user units installed and timer enabled"

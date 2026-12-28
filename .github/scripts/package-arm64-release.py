@@ -36,6 +36,12 @@ SYSTEMD_UNITS = [
 # same bytes.
 SCRIPTS = [("llmux2-prune.sh", "deploy/prune.sh")]
 
+# Reviewed data the release installs beside the tools. The parked-legs list is
+# read by the prune wrapper (which refuses a copy that does not match its
+# released hash) and by the deploy inventory guard, so it ships like a binary:
+# the installed file and the reviewed source are the same bytes.
+DATA = [("parked-legs.toml", "deploy/parked-legs.toml")]
+
 
 def run(args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs)
@@ -99,6 +105,21 @@ def main():
         dest = package / name
         shutil.copy2(source, dest)
         dest.chmod(0o700)
+        files.append(
+            {
+                "name": name,
+                "size": dest.stat().st_size,
+                "sha256": sha256(dest),
+            }
+        )
+
+    for name, relative in DATA:
+        source = Path(relative)
+        if not source.is_file():
+            raise SystemExit(f"missing release data: {source}")
+        dest = package / name
+        shutil.copy2(source, dest)
+        dest.chmod(0o600)
         files.append(
             {
                 "name": name,

@@ -1196,6 +1196,65 @@ in the dead-route exclusion list, or the regenerated config explicitly
 disables or expires every restored path
 THEN regeneration proceeds without making that model available again.
 
+### Requirement: Parked legs
+
+A leg the site keeps served but takes out of regeneration SHALL be declared as
+reviewed data, not code: `deploy/parked-legs.toml` lists one `[[parked]]` entry
+per supply, each naming the `model` the leg is filed under, the `credential` it
+draws on, an optional `upstream_model` that narrows the entry when one
+credential serves more than one leg under that model, a `reason`, and an
+`evidence_date`. The `deployment` and `base_url` fields record the run the
+decision came from; they are not the match key, because the ids regeneration
+writes are per-run positions. `schema_version = 1` is the only format the
+importer reads; a newer schema, an empty required field, a wildcard, a repeated
+entry, or two entries that would park one supply SHALL fail the read instead of
+being treated as an empty list.
+
+The release SHALL ship the file beside the tools and install it at
+`~/llmux2/bin/parked-legs.toml`. The package manifest SHALL declare its sha256
+beside the tool hashes, the stage step SHALL verify the extracted bytes against
+that hash before installing, the install SHALL write the sha256 of the bytes it
+installed, and `llmux2-prune.sh` SHALL refuse to run when the installed copy
+does not match that hash. A box therefore cannot run a hand-edited list.
+
+The scheduled import SHALL read the installed file as `--parked-legs` and
+SHALL drop each named supply from the candidate, including one the site overlay
+re-adds. A supply the export no longer carries under that model and credential
+SHALL be reported and left parked, dropping nothing, so a typo cannot remove
+supply silently. An entry that cannot name one supply — no `upstream_model`
+while that credential serves more than one leg under that model, or two entries
+covering one supply — SHALL fail the import rather than take unreviewed supply
+with it.
+
+The trusted-config regeneration guard SHALL NOT restore a parked route and
+SHALL NOT count its absence as a lost route. The deploy inventory guard SHALL
+accept the removal of a parked leg and of a model whose every leg is parked,
+and SHALL still refuse every other removal, including any credential. Because
+the candidate no longer carries the parked supply, the billing gate has no
+class to compare for it and SHALL demand no acknowledgement for it.
+
+Rollback SHALL be the deletion of that entry in the reviewed file: the next
+regeneration carries the leg again at whatever class the supply then
+announces, with no acknowledgement and no other change.
+
+#### Scenario: A parked leg leaves the candidate and needs no acknowledgement
+
+WHEN the regenerated candidate would carry a listed supply at a billing class
+different from the served slot
+THEN the import drops that supply, the deploy inventory guard accepts its
+absence, and the billing gate writes the catalog without an acknowledgement.
+
+#### Scenario: A parked entry that names nothing served drops nothing
+
+WHEN an entry names a model and credential the export does not serve
+THEN the import reports the entry and drops no leg.
+
+#### Scenario: Deleting the entry carries the leg again
+
+WHEN the entry is deleted from the reviewed file and a release installs the
+file again
+THEN the next regeneration carries the leg at the class the supply announces.
+
 ### Requirement: Free-model discovery scan
 
 `llmux-import --scan-free PROVIDER` SHALL list candidate free-model ids

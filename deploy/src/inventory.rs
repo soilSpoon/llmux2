@@ -10,19 +10,28 @@
 //! gateway loads them with and fails the deploy before the idle slot starts
 //! when anything the serving slot carries is gone.
 //!
-//! A removal is allowed only when the sweep named its model in
-//! `dead-models.json`: that file is the evidence a lane was probed dead, and
-//! the importer reads the same list as `--exclude-models`. Every other
-//! removal, including any credential, fails. Additions are always allowed.
+//! A removal is allowed only when one of two reviewed files explains it. The
+//! sweep's `dead-models.json` names a model it probed dead, and the importer
+//! reads the same list as `--exclude-models`. The site's
+//! `bin/parked-legs.toml` names a deployment an operator took out of
+//! regeneration on purpose, with its model, credential, reason and evidence
+//! date, and the importer reads it as `--parked-legs`; a model whose every leg
+//! is parked leaves with them. Every other removal, including any credential,
+//! fails. Additions are always allowed.
 //!
 //! This guard compares identity only. It never compares a billing class: a
 //! candidate that keeps every id and flips `free` to `billed` passes here and
 //! is refused by the billing gate, which owns that class of change.
 
 use crate::Result;
-use llmux_config::ConfigInventory;
+use llmux_config::{parked_legs::ParkedLegs, ConfigInventory, DeploymentInventory};
 use serde_json::Value;
-use std::{collections::BTreeSet, fs, path::Path, time::SystemTime};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    time::SystemTime,
+};
 
 /// Load a configuration the way the gateway loads it. Both files sit in the
 /// same root, so the discovered free lanes folded in from the catalog cache
@@ -165,6 +174,38 @@ fn dead_models(root: &Path) -> Result<BTreeSet<String>> {
     Ok(names.into_iter().collect())
 }
 
+/// The legs the site parked in `bin/parked-legs.toml`, the file the release
+/// installs with its `.sha256` beside it (and prune refuses a copy that
+/// disagrees with that hash). A missing file is an empty list: a box that has
+/// not installed one yet may not remove a parked leg.
+fn parked_legs(root: &Path) -> Result<ParkedLegs> {
+    let path = root.join("bin/parked-legs.toml");
+    if !path.is_file() {
+        return Ok(ParkedLegs::default());
+    }
+    ParkedLegs::load(&path).map_err(Into::into)
+}
+
+/// Whether the site parked this leg, by the supply the list names: the model
+/// it is filed under, the credential it draws on, and the upstream model that
+/// credential serves. The deployment id is a per-run position, so it is not
+/// what a parked entry matches.
+fn parked_leg(
+    parked: &ParkedLegs,
+    model: &str,
+    deployment: &DeploymentInventory,
+    siblings: usize,
+) -> Result<bool> {
+    Ok(parked
+        .resolve(
+            model,
+            deployment.credential.as_deref(),
+            &deployment.upstream_model,
+            siblings,
+        )?
+        .is_some())
+}
+
 fn sample(names: &BTreeSet<String>) -> String {
     let mut listed: Vec<_> = names.iter().take(8).cloned().collect();
     if names.len() > listed.len() {
@@ -184,6 +225,7 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
     let live = load(&live_path, &format!("active slot {slot} configuration"))?;
     let candidate = load(candidate, "candidate configuration")?;
     let allowed = dead_models(root)?;
+    let list = parked_legs(root)?;
 
     let candidate_models = model_names(&candidate);
     let candidate_deployments = deployment_ids(&candidate);
@@ -196,12 +238,41 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
     lost_credentials.retain(|id| !candidate_credentials.contains(id));
 
     for model in &live.models {
+        // How many legs each credential serves under this model: a parked
+        // entry without `upstream_model` may only take the one leg when it is
+        // the only one that credential serves there.
+        let mut served: BTreeMap<&str, usize> = BTreeMap::new();
+        for deployment in &model.deployments {
+            *served
+                .entry(deployment.credential.as_deref().unwrap_or(""))
+                .or_default() += 1;
+        }
+        let parked: Vec<bool> = model
+            .deployments
+            .iter()
+            .map(|deployment| {
+                let siblings = served
+                    .get(deployment.credential.as_deref().unwrap_or(""))
+                    .copied()
+                    .unwrap_or(1);
+                parked_leg(&list, &model.name, deployment, siblings)
+            })
+            .collect::<Result<Vec<bool>>>()?;
+        // The parked list names this leg, so its absence is the decision the
+        // list records, not supply the deploy lost.
+        for (deployment, parked) in model.deployments.iter().zip(&parked) {
+            if *parked {
+                lost_deployments.remove(deployment.id.as_ref());
+            }
+        }
         if candidate_models.contains(model.name.as_ref()) {
             continue;
         }
-        if allowed.contains(model.name.as_ref()) {
-            // The sweep named this model dead, so the importer drops it and
-            // its legs on purpose.
+        // The sweep named this model dead, or the parked list names every leg
+        // it had; either way the importer drops it and its legs on purpose. A
+        // model with no leg is never explained by the parked list.
+        let every_leg_parked = !parked.is_empty() && parked.iter().all(|parked| *parked);
+        if allowed.contains(model.name.as_ref()) || every_leg_parked {
             for deployment in &model.deployments {
                 lost_deployments.remove(deployment.id.as_ref());
             }
@@ -227,7 +298,7 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
         return Ok(());
     }
     Err(format!(
-        "candidate drops inventory the active slot serves; a deploy may only remove a model the sweep named in dead-models.json and may not remove a credential:\n  {}",
+        "candidate drops inventory the active slot serves; a deploy may only remove a model the sweep named in dead-models.json or a leg the site parked in bin/parked-legs.toml, and may not remove a credential:\n  {}",
         parts.join("\n  ")
     )
     .into())
@@ -260,17 +331,41 @@ mod tests {
         }
     }
 
-    const SERVED: &str =
-        "[server]\nlisten = \"127.0.0.1:8090\"\n\n[[models]]\nname = \"test-model\"\n\
-        [[models.deployments]]\nid = \"test-leg\"\nprovider = \"openai_responses\"\n\
-        upstream_model = \"gpt-5-mini\"\nbilling = \"free\"\n";
+    /// The credential the parked legs draw on, and every config in this
+    /// module carries it: a parked entry names the supply as model plus
+    /// credential, so a leg without a credential could not be parked.
+    const PARKED_CREDENTIAL: &str = "upstream-parked";
+
+    fn head() -> String {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:8090\"\n\n[[credentials]]\nkind = \"api_key\"\n\
+             id = \"{PARKED_CREDENTIAL}\"\nprovider = \"openai\"\nkey = \"test\"\n\n"
+        )
+    }
+
+    fn served() -> String {
+        format!(
+            "{}[[models]]\nname = \"test-model\"\n\
+             [[models.deployments]]\nid = \"test-leg\"\n\
+             base_url = \"https://api.openai.com/v1\"\n\
+             upstream_model = \"gpt-5-mini\"\n\
+             credential = \"{PARKED_CREDENTIAL}\"\nbilling = \"free\"\n",
+            head()
+        )
+    }
 
     /// A candidate that is still a configuration the gateway loads, with the
     /// served model gone: the removal the evidence has to explain.
-    const WITHOUT_SERVED: &str =
-        "[server]\nlisten = \"127.0.0.1:8090\"\n\n[[models]]\nname = \"other-model\"\n\
-        [[models.deployments]]\nid = \"other-leg\"\nprovider = \"openai_responses\"\n\
-        upstream_model = \"gpt-5-mini\"\nbilling = \"free\"\n";
+    fn without_served() -> String {
+        format!(
+            "{}[[models]]\nname = \"other-model\"\n\
+             [[models.deployments]]\nid = \"other-leg\"\n\
+             base_url = \"https://api.openai.com/v1\"\n\
+             upstream_model = \"gpt-5-mini\"\n\
+             credential = \"{PARKED_CREDENTIAL}\"\nbilling = \"free\"\n",
+            head()
+        )
+    }
 
     /// The M11 shape: same model, leg and credential ids, one billing class
     /// flipped. Item 3 compares identity only, so the guard must pass and
@@ -278,11 +373,11 @@ mod tests {
     #[test]
     fn the_guard_compares_identity_and_not_a_billing_class() {
         let dir = Dir::new();
-        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        fs::write(dir.0.join("llmux-a.toml"), served()).unwrap();
         let candidate = dir.0.join("llmux-next.toml");
         fs::write(
             &candidate,
-            SERVED.replace("billing = \"free\"", "billing = \"billed\""),
+            served().replace("billing = \"free\"", "billing = \"billed\""),
         )
         .unwrap();
         check(&dir.0, "a", &candidate)
@@ -292,14 +387,14 @@ mod tests {
     #[test]
     fn a_nonempty_dead_list_without_sweep_evidence_cannot_explain_a_removal() {
         let dir = Dir::new();
-        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        fs::write(dir.0.join("llmux-a.toml"), served()).unwrap();
         fs::write(
             dir.0.join("dead-models.json"),
             r#"{"schema_version": 1, "models": ["test-model"]}"#,
         )
         .unwrap();
         let candidate = dir.0.join("llmux-next.toml");
-        fs::write(&candidate, WITHOUT_SERVED).unwrap();
+        fs::write(&candidate, without_served()).unwrap();
         let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
         assert!(error.contains("run_id"), "{error}");
     }
@@ -307,10 +402,10 @@ mod tests {
     #[test]
     fn a_bare_model_list_cannot_explain_a_removal() {
         let dir = Dir::new();
-        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        fs::write(dir.0.join("llmux-a.toml"), served()).unwrap();
         fs::write(dir.0.join("dead-models.json"), "[\"test-model\"]").unwrap();
         let candidate = dir.0.join("llmux-next.toml");
-        fs::write(&candidate, WITHOUT_SERVED).unwrap();
+        fs::write(&candidate, without_served()).unwrap();
         let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
         assert!(error.contains("bare model list"), "{error}");
     }
@@ -318,7 +413,7 @@ mod tests {
     #[test]
     fn a_swept_model_with_run_evidence_may_be_removed() {
         let dir = Dir::new();
-        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        fs::write(dir.0.join("llmux-a.toml"), served()).unwrap();
         let observed = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |span| span.as_secs());
@@ -330,17 +425,220 @@ mod tests {
         )
         .unwrap();
         let candidate = dir.0.join("llmux-next.toml");
-        fs::write(&candidate, WITHOUT_SERVED).unwrap();
+        fs::write(&candidate, without_served()).unwrap();
         check(&dir.0, "a", &candidate).expect("the sweep's own evidence explains the removal");
+    }
+
+    /// Two legs under one model, one of which the site parked.
+    fn two_legs() -> String {
+        format!(
+            "{}[[models]]\nname = \"test-model\"\n\
+             [[models.deployments]]\nid = \"test-leg\"\n\
+             base_url = \"https://api.openai.com/v1\"\n\
+             upstream_model = \"gpt-5-mini\"\n\
+             credential = \"{PARKED_CREDENTIAL}\"\nbilling = \"free\"\n\
+             [[models.deployments]]\nid = \"parked-leg\"\n\
+             base_url = \"https://api.openai.com/v1\"\n\
+             upstream_model = \"gpt-5.4-mini\"\n\
+             credential = \"{PARKED_CREDENTIAL}\"\nbilling = \"free\"\n",
+            head()
+        )
+    }
+
+    /// The same model with the parked leg gone: the candidate a prune writes.
+    fn one_leg_left() -> String {
+        format!(
+            "{}[[models]]\nname = \"test-model\"\n\
+             [[models.deployments]]\nid = \"test-leg\"\n\
+             upstream_model = \"gpt-5-mini\"\n\
+             credential = \"{PARKED_CREDENTIAL}\"\nbilling = \"free\"\n",
+            head()
+        )
+    }
+
+    fn parked_doc(entries: &[(&str, &str, &str, &str)]) -> String {
+        let mut text = String::from("schema_version = 1\n");
+        for (deployment, model, credential, upstream) in entries {
+            text.push_str(&format!(
+                "\n[[parked]]\ndeployment = \"{deployment}\"\nmodel = \"{model}\"\n\
+                credential = \"{credential}\"\nupstream_model = \"{upstream}\"\n\
+                reason = \"regeneration_flips_billing_free_to_billed\"\n\
+                evidence_date = \"2026-12-28\"\n"
+            ));
+        }
+        text
+    }
+
+    fn write_parked(dir: &Dir, text: &str) {
+        fs::create_dir_all(dir.0.join("bin")).unwrap();
+        fs::write(dir.0.join("bin/parked-legs.toml"), text).unwrap();
+    }
+
+    #[test]
+    fn a_parked_leg_explains_its_own_removal() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), two_legs()).unwrap();
+        write_parked(
+            &dir,
+            &parked_doc(&[(
+                "parked-leg",
+                "test-model",
+                "upstream-parked",
+                "gpt-5.4-mini",
+            )]),
+        );
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, one_leg_left()).unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("the parked list names this leg, so its removal is reviewed");
+    }
+
+    #[test]
+    fn a_model_whose_every_leg_is_parked_may_leave_with_them() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), served()).unwrap();
+        write_parked(
+            &dir,
+            &parked_doc(&[(
+                "test-leg",
+                "test-model",
+                "upstream-parked",
+                "gpt-5-mini",
+            )]),
+        );
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, without_served()).unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("every leg of the dropped model is parked, so the model goes with them");
+    }
+
+    #[test]
+    fn a_parked_leg_still_missing_from_the_candidate_is_not_an_error() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), one_leg_left()).unwrap();
+        write_parked(
+            &dir,
+            &parked_doc(&[(
+                "parked-leg",
+                "test-model",
+                "upstream-parked",
+                "gpt-5.4-mini",
+            )]),
+        );
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, one_leg_left()).unwrap();
+        check(&dir.0, "a", &candidate).expect("nothing was removed");
+    }
+
+    #[test]
+    fn a_parked_list_that_names_another_leg_explains_nothing() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), two_legs()).unwrap();
+        write_parked(
+            &dir,
+            &parked_doc(&[(
+                "some-other-leg",
+                "test-model",
+                "upstream-parked",
+                "gpt-5-other",
+            )]),
+        );
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, one_leg_left()).unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(error.contains("parked-leg"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_parked_file_stops_the_guard_instead_of_reading_empty() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), two_legs()).unwrap();
+        write_parked(
+            &dir,
+            "schema_version = 1\n[[parked]]\ndeployment = \"parked-leg\"\nmodel = \"test-model\"\n",
+        );
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, one_leg_left()).unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(error.contains("credential"), "{error}");
+    }
+
+    /// The shape of the 2026-12-25 stop: one credential whose regeneration
+    /// would carry 70 legs at a class the served slot does not have. `billing`
+    /// is the class this file writes; the parked list names every leg. As on
+    /// the box, each of the 70 is its own model serving one upstream on that
+    /// shared credential.
+    fn seventy_legs(billing: &str) -> String {
+        let mut text = format!(
+            "[server]\nlisten = \"127.0.0.1:8090\"\n\n\
+             [[credentials]]\nkind = \"api_key\"\n\
+             id = \"{SEVENTY_CREDENTIAL}\"\n\
+             provider = \"openai\"\nkey = \"test\"\n"
+        );
+        for index in 0..70 {
+            let id = format!("mistral-{index}-1");
+            let model = format!("mistral-model-{index}");
+            let upstream = format!("mistral-leg-{index}");
+            text.push_str(&format!(
+                "\n[[models]]\nname = \"{model}\"\naliases = []\n\
+                 [[models.deployments]]\nid = \"{id}\"\n\
+                 base_url = \"https://api.mistral.ai/v1\"\n\
+                 upstream_model = \"{upstream}\"\n\
+                 credential = \"{SEVENTY_CREDENTIAL}\"\n\
+                 billing = \"{billing}\"\n"
+            ));
+        }
+        text
+    }
+
+    const SEVENTY_CREDENTIAL: &str = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2";
+
+    fn parked_seventy() -> String {
+        let mut text = String::from("schema_version = 1\n");
+        for index in 0..70 {
+            let id = format!("mistral-{index}-1");
+            let model = format!("mistral-model-{index}");
+            text.push_str(&format!(
+                "\n[[parked]]\ndeployment = \"{id}\"\nmodel = \"{model}\"\n\
+                 credential = \"{SEVENTY_CREDENTIAL}\"\n\
+                 reason = \"regeneration_flips_billing_free_to_billed\"\n\
+                 evidence_date = \"2026-12-28\"\n"
+            ));
+        }
+        text
+    }
+
+    #[test]
+    fn seventy_parked_legs_pass_the_guard_together() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), seventy_legs("free")).unwrap();
+        write_parked(&dir, &parked_seventy());
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            "[server]\nlisten = \"127.0.0.1:8090\"\n\n\
+             [[credentials]]\nkind = \"api_key\"\n\
+             id = \"upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2\"\n\
+             provider = \"openai\"\nkey = \"test\"\n\n\
+             [[models]]\nname = \"other-model\"\naliases = []\n\n\
+             [[models.deployments]]\nid = \"other-leg\"\n\
+             base_url = \"https://api.mistral.ai/v1\"\n\
+             upstream_model = \"other\"\n\
+             credential = \"upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2\"\n\
+             billing = \"free\"\n",
+        )
+        .unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("the parked list explains all 70 legs, so the regeneration deploys");
     }
 
     #[test]
     fn an_empty_list_needs_no_evidence() {
         let dir = Dir::new();
-        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        fs::write(dir.0.join("llmux-a.toml"), served()).unwrap();
         fs::write(dir.0.join("dead-models.json"), "[]").unwrap();
         let candidate = dir.0.join("llmux-next.toml");
-        fs::write(&candidate, SERVED).unwrap();
+        fs::write(&candidate, served()).unwrap();
         check(&dir.0, "a", &candidate).expect("nothing removed, nothing to explain");
     }
 }

@@ -44,7 +44,7 @@ pub fn write_xplabs_free_variant_evidence(
     xplabs::write_free_variant_evidence(path, rows, measured_at)
 }
 
-use llmux_config::{model_identity_conflict, snapshot_retarget};
+use llmux_config::{model_identity_conflict, parked_legs::ParkedLegs, snapshot_retarget};
 
 /// Removes every leg whose upstream is not the model it is filed under, and
 /// every `[[model_upgrades]]` pair the result cannot serve. Configuration
@@ -66,6 +66,103 @@ fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) -> Vec<S
         ));
     }
     emptied
+}
+
+/// Removes every leg the parked list names and reports the models the removal
+/// left without a leg, so the caller drops them everywhere.
+///
+/// The match is the supply, not the deployment id: the ids this import writes
+/// are per-run positions, so an id that named one leg can name another after a
+/// supply leaves the export. A supply the list names two ways stops the import
+/// instead of dropping either leg, and so does a model that would be dropped
+/// twice under one name.
+fn drop_parked_legs(
+    config: &mut Value,
+    parked: &ParkedLegs,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    if parked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut emptied = Vec::new();
+    let mut dropped = Vec::new();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    if let Some(models) = config["models"].as_array_mut() {
+        for model in models.iter_mut() {
+            let model_name = string(model, "name").to_owned();
+            let Some(deployments) = model.get_mut("deployments").and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            let length = deployments.len();
+            // How many legs each credential serves under this model: a parked
+            // entry without `upstream_model` is refused when that is more than
+            // the one leg it would otherwise take with it.
+            let mut served: BTreeMap<String, usize> = BTreeMap::new();
+            for deployment in deployments.iter() {
+                *served
+                    .entry(string(deployment, "credential").to_owned())
+                    .or_default() += 1;
+            }
+            let mut kept = Vec::with_capacity(length);
+            for deployment in deployments.drain(..) {
+                let credential = deployment["credential"].as_str();
+                let upstream = string(&deployment, "upstream_model").to_owned();
+                let siblings = credential
+                    .and_then(|credential| served.get(credential).copied())
+                    .unwrap_or(1);
+                let Some(entry) = parked.resolve(&model_name, credential, &upstream, siblings)? else {
+                    kept.push(deployment);
+                    continue;
+                };
+                matched.insert(entry.deployment.clone());
+                dropped.push(format!(
+                    "{} ({})",
+                    string(&deployment, "id"),
+                    entry.deployment
+                ));
+            }
+            let left = kept.len();
+            *deployments = kept;
+            if left == 0 && length > 0 {
+                emptied.push(model_name);
+            }
+        }
+    }
+    if !dropped.is_empty() {
+        let sample: Vec<&str> = dropped.iter().take(3).map(String::as_str).collect();
+        let tail = if dropped.len() > sample.len() {
+            format!(" and {} more", dropped.len() - sample.len())
+        } else {
+            String::new()
+        };
+        warnings.push(format!(
+            "parked legs: dropped {} deployment(s) from the candidate ({}{})",
+            dropped.len(),
+            sample.join(", "),
+            tail
+        ));
+    }
+    let missing: Vec<&str> = parked
+        .entries()
+        .filter(|(label, _)| !matched.contains(*label))
+        .map(|(label, _)| label)
+        .collect();
+    if !missing.is_empty() {
+        let sample: Vec<&str> = missing.iter().take(3).copied().collect();
+        let tail = if missing.len() > sample.len() {
+            format!(" and {} more", missing.len() - sample.len())
+        } else {
+            String::new()
+        };
+        warnings.push(format!(
+            "parked legs: {} listed leg(s) are not served under that model and credential in this export ({}{}); they stay parked",
+            missing.len(),
+            sample.join(", "),
+            tail
+        ));
+    }
+    Ok(emptied)
 }
 
 /// Removes identity-conflicting legs. Returns their ids and the models that
@@ -205,7 +302,7 @@ use llmux_types::provider::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -256,6 +353,14 @@ pub struct ImportOptions<'a> {
     /// their aliases are pruned, and with `--omniroute-fallback` they land in
     /// the catch-all's `exclude` so the wildcard never serves them again.
     pub exclude_models: Option<&'a Path>,
+    /// TOML list of parked legs (see `llmux_config::parked_legs`): reviewed
+    /// entries naming the supply as model plus credential (optionally narrowed
+    /// by upstream model), a reason and an evidence date. Each listed supply
+    /// is dropped from the regenerated catalog, and a trusted free route for
+    /// it is not restored, so the candidate never carries a class the billing
+    /// gate would have to compare. An entry that cannot name one supply stops
+    /// the import instead of dropping supply the list did not review.
+    pub parked_legs: Option<&'a Path>,
     /// Trusted active configuration from the running slot. When regeneration
     /// loses a model whose trusted config carries eligible same-version free
     /// routes, those routes and aliases are restored; an unsafe loss fails
@@ -1725,6 +1830,10 @@ pub fn import_with_options(
         explicit_dead.extend(listed.iter().cloned());
         dead.extend(listed);
     }
+    let parked = match options.parked_legs {
+        Some(path) => ParkedLegs::load(path)?,
+        None => ParkedLegs::default(),
+    };
     let nous = match (options.nous_state, options.nous_models) {
         (None, None) => None,
         (Some(state), Some(models)) => Some(nous::Nous::load(state, models)?),
@@ -2949,10 +3058,17 @@ pub fn import_with_options(
             }
         }
     }
-    if let Some(trusted) = &trusted {
-        regen_guard::restore_free_routes(&mut config, trusted, &dead, &mut warnings)?;
+    // Parked legs leave before the trusted-config restore, which is told the
+    // same list: a route this list parked is intentionally absent, not a route
+    // regeneration lost, so the guard neither restores it nor reports it.
+    let mut emptied = drop_parked_legs(&mut config, &parked, &mut warnings)?;
+    for name in &emptied {
+        dead.insert(name.clone());
     }
-    let emptied = drop_unserving_parts(&mut config, &mut warnings);
+    if let Some(trusted) = &trusted {
+        regen_guard::restore_free_routes(&mut config, trusted, &dead, &parked, &mut warnings)?;
+    }
+    emptied.extend(drop_unserving_parts(&mut config, &mut warnings));
     if !emptied.is_empty() {
         // A model without a leg fails validation; the same cleanup that
         // handles user-approved drops removes it everywhere. Its aliases

@@ -36,6 +36,17 @@
 # somewhere else. A file with `schema_version = 1` and no [[patch]] entries is
 # a valid no-op, so this file is required even when the site adds no legs.
 #
+# ~/llmux2/bin/parked-legs.toml ships with the release tools, together with the
+# hash of the exact bytes the release reviewed, and this wrapper refuses a
+# copy that disagrees with it. It lists the legs the site keeps served but
+# takes out of regeneration, one [[parked]] entry per deployment id with its
+# model, credential, reason and evidence date; llmux-import drops them
+# (--parked-legs) and the deploy inventory guard accepts their absence
+# because the same file names them. A billing class that flipped, or a leg
+# that stopped answering, is parked there instead of acknowledged run after
+# run. Deleting an entry is the whole rollback: the next run carries that leg
+# again. A file with only `schema_version = 1` parks nothing.
+#
 # ~/llmux2/producer.env is optional. When present it declares the snapshot
 # producer's name and prerequisites; the wrapper proves them before it touches
 # any input, so a missing container, image, DB or key is a named failure here
@@ -82,6 +93,20 @@ verify_released_wrapper() {
     [[ -n "$want" ]] || fail "released wrapper hash at $expected is empty"
     actual="$(sha256_of "${BASH_SOURCE[0]}")"
     [[ "$want" == "$actual" ]] || fail "wrapper ${BASH_SOURCE[0]} is not the released file (sha256 $actual, release $want); reinstall it from a release"
+}
+
+# The parked-legs list decides which served legs a regeneration leaves out of
+# the candidate and which of them the deploy guard lets go, so this process
+# must run the released list and not a local edit of it.
+verify_released_parked_legs() {
+    local file="$dir/bin/parked-legs.toml" expected="$dir/bin/parked-legs.toml.sha256"
+    [[ -f "$file" ]] || fail "no parked-legs list at $file; reinstall the release tools before running prune"
+    [[ -f "$expected" ]] || fail "no released parked-legs hash at $expected; reinstall the release tools before running prune"
+    local want actual
+    want="$(tr -d '[:space:]' < "$expected")"
+    [[ -n "$want" ]] || fail "released parked-legs hash at $expected is empty"
+    actual="$(sha256_of "$file")"
+    [[ "$want" == "$actual" ]] || fail "parked-legs list $file is not the released file (sha256 $actual, release $want); reinstall it from a release"
 }
 
 # When producer.env declares how this site produces the snapshot, prove its
@@ -370,6 +395,7 @@ load_import_flags() {
 }
 
 verify_released_wrapper
+verify_released_parked_legs
 
 check_producer
 
@@ -443,6 +469,7 @@ import_args+=(
     --output "$dir/llmux-next.toml"
     --secrets-dir "$dir/secrets"
     --exclude-models "$dir/dead-models.json"
+    --parked-legs "$dir/bin/parked-legs.toml"
     --listen "$listen"
     --overlay "$dir/site.toml"
     --trusted-config "$trusted"
