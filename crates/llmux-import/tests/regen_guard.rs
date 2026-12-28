@@ -1366,9 +1366,12 @@ fn a_retained_model_with_another_key_restriction_is_refused_after_the_patch() {
     let overlay = write(
         dir.path(),
         "site.toml",
-        &retained_route_overlay("").replace(
-            "name = \"claude-haiku-5.5\"\n",
-            "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:OTHER_CLIENT_KEY\"]\n",
+        &format!(
+            "[server]\nclient_keys = [\"env:TRUSTED_CLIENT_KEY\", \"env:OTHER_CLIENT_KEY\"]\n\n{}",
+            retained_route_overlay("").replace(
+                "name = \"claude-haiku-5.5\"\n",
+                "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:OTHER_CLIENT_KEY\"]\n",
+            )
         ),
     );
     let output_path = dir.path().join("out.toml");
@@ -1382,7 +1385,7 @@ fn a_retained_model_with_another_key_restriction_is_refused_after_the_patch() {
     let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
     assert!(
         !verify.status.success(),
-        "the post-patch guard accepted narrower key restrictions"
+        "the post-patch guard accepted a served client key the served model does not allow"
     );
     let stderr = String::from_utf8_lossy(&verify.stderr);
     assert!(stderr.contains("key restrictions differ"), "{stderr}");
