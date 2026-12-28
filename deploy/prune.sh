@@ -36,6 +36,14 @@
 # producer's name and prerequisites; the wrapper proves them before it touches
 # any input, so a missing container, image, DB or key is a named failure here
 # rather than an opaque error from a systemd ExecStartPre step.
+#
+# No step here executes a container. The box's untracked helpers are hard
+# failures instead: filter-export.py (which rewrote a connection key from a
+# secret file), site-patch.py (which appended a block when its anchor was
+# missing and exited 0), apply-runtime-state.sh (which skipped a credential the
+# admin API did not know) and sync-ci2-models.sh (which re-derived
+# allowed_models through the retired `omniroute` container, which no longer
+# exists). Each behavior belongs in tracked data or the importer's own output.
 set -euo pipefail
 
 dir="$HOME/llmux2"
@@ -135,6 +143,44 @@ shred_legacy_export() {
     fi
 }
 
+# The box ran four helper scripts that are not in the release. A release
+# install would drop them, and two of them hide a failure when the thing they
+# touch is gone: apply-runtime-state.sh re-applied a credential's disabled
+# state through the admin API and skipped when the id was absent, and
+# sync-ci2-models.sh re-derived allowed_models through the retired `omniroute`
+# container, which no longer exists. A step that depends on an absent container
+# must never reach exit 0, so their presence is a named failure here instead.
+# Each hook's behavior belongs in tracked data or in the importer's own output.
+# Scripts the producer owns (dump-omniroute.js) are not in this list: the input
+# source is still a user decision.
+refuse_hook() {
+    case "$1" in
+        filter-export.py)
+            fail "untracked input filter $dir/$1 is still installed; it rewrote a connection key from a secret file. Declare its rules as importer flags in $dir/import.env and remove it, otherwise the filter would be dropped silently"
+            ;;
+        site-patch.py)
+            fail "untracked site postprocessor $dir/$1 is still installed; declare its blocks in $dir/site-patch.toml and remove it, otherwise its hooks would be dropped silently"
+            ;;
+        apply-runtime-state.sh)
+            fail "untracked post-deploy hook $dir/$1 is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare disabled = true on that credential in $dir/site.toml and remove the hook"
+            ;;
+        sync-ci2-models.sh)
+            fail "untracked post-deploy hook $dir/$1 is still installed; it re-derived allowed_models through the retired omniroute container, which does not exist and whose database this path must not read. Remove the hook; the catalog is the importer's tracked output"
+            ;;
+        *)
+            fail "untracked helper $dir/$1 is installed; this wrapper runs no postprocessor outside the release, so a helper whose presence a release install would drop cannot stay here"
+            ;;
+    esac
+}
+
+refuse_untracked_hooks() {
+    local hook
+    for hook in "$dir"/*.py "$dir"/*.sh; do
+        [[ -e "$hook" ]] || continue
+        refuse_hook "${hook##*/}"
+    done
+}
+
 verify_released_wrapper
 
 check_producer
@@ -144,10 +190,7 @@ IMPORT_FLAGS=()
 # shellcheck source=/dev/null
 [[ -f "$dir/import.env" ]] && source "$dir/import.env"
 
-# Untracked postprocessors would be dropped by a release install, so their
-# presence is a failure until their blocks are declared in tracked data.
-[[ -f "$dir/filter-export.py" ]] && fail "untracked input filter $dir/filter-export.py is still installed; declare its rules as importer flags in $dir/import.env and remove it, otherwise the filter would be dropped silently"
-[[ -f "$dir/site-patch.py" ]] && fail "untracked site postprocessor $dir/site-patch.py is still installed; declare its blocks in $dir/site-patch.toml and remove it, otherwise its hooks would be dropped silently"
+refuse_untracked_hooks
 
 if snapshot_uses_legacy_export; then
     echo "llmux2-prune: export.json is reserved for the transient export; use a separate snapshot file" >&2

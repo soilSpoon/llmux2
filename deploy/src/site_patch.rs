@@ -92,6 +92,52 @@ fn deployment_id(deployment: &toml::Value) -> Option<&str> {
     deployment.get("id").and_then(toml::Value::as_str)
 }
 
+/// Deployment fields that would carry secret material. A deployment names a
+/// credential by id; the key itself lives in the secrets directory, so a site
+/// patch never needs a value here. The refusal names the field and never
+/// echoes the value.
+const SECRET_FIELDS: &[&str] = &[
+    "api_key",
+    "key",
+    "token",
+    "secret",
+    "password",
+    "auth_token",
+    "access_token",
+];
+
+/// Headers that would smuggle a credential into the candidate. Other headers
+/// (a version, a title) stay allowed.
+const SECRET_HEADERS: &[&str] = &["authorization", "x-api-key", "api-key"];
+
+fn refuse_secret_fields(model: &str, id: &str, deployment: &toml::Value) -> Result<()> {
+    let Some(table) = deployment.as_table() else {
+        return Ok(());
+    };
+    for (field, value) in table {
+        let lower = field.to_ascii_lowercase();
+        if SECRET_FIELDS.contains(&lower.as_str()) {
+            return Err(format!(
+                "site patch deployment {id} under model {model} declares the secret-shaped field {field}; a deployment names a credential id and never carries key material"
+            )
+            .into());
+        }
+        if lower != "headers" {
+            continue;
+        }
+        for name in value.as_table().into_iter().flat_map(|headers| headers.keys()) {
+            let name = name.to_ascii_lowercase();
+            if SECRET_HEADERS.contains(&name.as_str()) {
+                return Err(format!(
+                    "site patch deployment {id} under model {model} declares the secret-carrying header {name}; headers may not carry a credential"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn find_model(models: &[toml::Value], name: &str) -> Option<usize> {
     models
         .iter()
@@ -162,6 +208,7 @@ pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
                 format!("site patch entry for model {model} has no nonempty deployment id")
             })?
             .to_owned();
+        refuse_secret_fields(&model, &id, &deployment)?;
 
         let models = document
             .get_mut("models")

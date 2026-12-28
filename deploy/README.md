@@ -514,9 +514,19 @@ the script after a release install. The wrapper then:
   before it reads any input, so a missing container, image, DB or key is a
   named failure here instead of an opaque systemd `ExecStartPre` error. The
   wrapper never chooses how the snapshot is produced;
-- refuses to run while an untracked `filter-export.py` or `site-patch.py` is
-  still installed: a release install would drop them silently, so their
-  rules move to `import.env` flags and their blocks to `site-patch.toml`;
+- refuses to run while an untracked helper is still installed, because a
+  release install would drop it and two of the box's helpers turned an absent
+  dependency into a silent success: `filter-export.py` (it rewrote a
+  connection key from a secret file), `site-patch.py` (it appended a block
+  when its anchor was missing and exited 0), `apply-runtime-state.sh` (it
+  re-applied a credential's disabled state through the admin API and skipped
+  when the id was absent) and `sync-ci2-models.sh` (it re-derived
+  `allowed_models` through the retired `omniroute` container, which no longer
+  exists). Any other `.py` or `.sh` helper in `~/llmux2` is refused the same
+  way. Their behavior belongs in tracked data: `import.env` flags,
+  `site-patch.toml` blocks, or `disabled = true` on the credential in
+  `site.toml`; the catalog is the importer's own output. The released wrapper
+  executes no container step;
 - requires `<snapshot>.manifest.json` beside the snapshot it will import and
   checks the statement before the import starts: `schema_version = 1`,
   `observed_at_unix`, `source`, and the models, deployments and credentials
@@ -537,8 +547,12 @@ the script after a release install. The wrapper then:
   with `llmux2-deploy site-patch`: a missing anchor model is a hard error,
   each inserted block is re-read to prove it sits where its anchor declared,
   a rerun of the same input produces the same bytes, and an existing leg may
-  not be rewritten or moved. `schema_version = 1` with no `[[patch]]` entries
-  is a valid no-op, but the file itself is required;
+  not be rewritten or moved. A declaration may not carry key material either:
+  a secret-shaped field (`api_key`, `key`, `token`, `secret`, `password`, …)
+  or an authorization header is refused without echoing the value, because a
+  deployment names a credential id and the key stays in `~/llmux2/secrets/`.
+  `schema_version = 1` with no `[[patch]]` entries is a valid no-op, but the
+  file itself is required;
 - passes the deployed slot's own `--listen` address read back from
   `active.json` (deploy rejects a regenerated config on a different port);
 - removes only the stale candidate config — the shared `~/llmux2/secrets/`
@@ -569,11 +583,14 @@ the script after a release install. The wrapper then:
 **Deployment prerequisite.** The wrapper's hash, the manifest contract and
 `site-patch.toml` are all mandatory, so the weekly prune fails closed until
 (a) a release has installed `llmux2-prune.sh` and its `.sha256` sidecar via
-autodeploy, and (b) the operator has moved the untracked `site-patch.py`
-hooks into `site-patch.toml` and any `filter-export.py` rules into
-`import.env`. That is deliberate: the previous box ran a local fork of the
-wrapper with an untracked postprocessor, and both failures are exactly what
-the contract refuses.
+autodeploy, and (b) the operator has moved the untracked hooks into tracked
+data: `site-patch.py` blocks into `site-patch.toml`, `filter-export.py` rules
+into `import.env`, the two disabled credentials from `apply-runtime-state.sh`
+into `site.toml` as `disabled = true`, and `sync-ci2-models.sh` removed
+entirely because its `omniroute` container is retired and its database must
+not be read by this path. That is deliberate: the previous box ran a local
+fork of the wrapper with untracked postprocessors, and both failures are
+exactly what the contract refuses.
 
 Before retiring OmniRoute, save a final export using the same site filters
 as before (such as removing self-references). Keep the snapshot outside

@@ -186,7 +186,64 @@ fn a_missing_anchor_is_a_hard_failure() {
 }
 
 #[test]
-fn an_id_under_another_model_may_not_move() {
+fn the_box_append_when_the_wo312_anchor_is_missing_is_refused() {
+    // The box script looked for the WO312 dependency block and, when it did
+    // not find it, appended the block to the end of a model block and exited
+    // 0 with `inserted=True`. A patch whose anchor is absent must fail here
+    // and leave the candidate byte-identical instead.
+    let fixture = Fixture::new();
+    fixture.write_patch(&PATCH.replace(
+        "model = \"anchor\"",
+        "model = \"deepseek-v4.1-flash-1017-1\"",
+    ));
+    let before = fixture.config_text();
+    let output = fixture.run();
+    assert_rejected(&output, "anchor model deepseek-v4.1-flash-1017-1 is not in the candidate");
+    assert_eq!(
+        fixture.config_text(),
+        before,
+        "a missing WO312 anchor must not append the block anywhere"
+    );
+}
+
+#[test]
+fn a_patch_entry_that_carries_a_secret_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write_patch(&PATCH.replace(
+        "billing = \"free\"",
+        "billing = \"free\"\napi_key = \"sk-live-example-value\"",
+    ));
+    let before = fixture.config_text();
+    let output = fixture.run();
+    assert_rejected(&output, "secret-shaped field api_key");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !error.contains("sk-live-example-value"),
+        "the refusal must not echo the secret value: {error}"
+    );
+    assert_eq!(
+        fixture.config_text(),
+        before,
+        "a refused patch must leave the candidate untouched"
+    );
+}
+
+#[test]
+fn a_patch_entry_that_puts_a_key_in_a_header_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write_patch(&format!(
+        "{PATCH}\n[patch.deployment.headers]\nAuthorization = \"Bearer sk-live-example-value\"\n"
+    ));
+    let output = fixture.run();
+    assert_rejected(&output, "secret-carrying header authorization");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !error.contains("sk-live-example-value"),
+        "the refusal must not echo the header value: {error}"
+    );
+}
+
+
     let fixture = Fixture::new();
     fixture.write_patch(&PATCH.replace("id = \"site-leg\"", "id = \"other-0\""));
     let output = fixture.run();

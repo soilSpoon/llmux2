@@ -644,6 +644,95 @@ fn an_untracked_site_patch_script_stops_the_run() {
     fixture.deploy_stub();
     let output = fixture.run();
     assert_rejected(&fixture, &output, "untracked site postprocessor");
+    assert!(
+        !fixture.dir().join("deploy.log").exists(),
+        "the refusal must name the hook in tracked data, not run any step"
+    );
+}
+
+#[test]
+fn an_untracked_input_filter_stops_the_run() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("filter-export.py"),
+        b"# rewrote a connection key from secrets/\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "untracked input filter");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("import.env"),
+        "the failure must say where the filter's rules belong: {error}"
+    );
+}
+
+#[test]
+fn the_untracked_admin_state_hook_stops_the_run() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("apply-runtime-state.sh"),
+        b"#!/usr/bin/env bash\n# re-applies credential state through the admin API, skip if absent\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "untracked post-deploy hook");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("disabled = true") && error.contains("site.toml"),
+        "the failure must say how to declare the credential state: {error}"
+    );
+    assert!(
+        !fixture.dir().join("deploy.log").exists(),
+        "a hook that would touch post-deploy state must not run"
+    );
+}
+
+#[test]
+fn the_untracked_ci2_sync_hook_stops_the_run() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("sync-ci2-models.sh"),
+        b"#!/usr/bin/env bash\n# podman exec omniroute ... allowed_models\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "retired omniroute container");
+    assert!(
+        !fixture.dir().join("deploy.log").exists(),
+        "a step that depends on the absent container must never reach a deploy"
+    );
+}
+
+#[test]
+fn an_untracked_hook_with_no_migration_note_still_stops_the_run() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("post-deploy.sh"),
+        b"#!/usr/bin/env bash\nexit 0\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "untracked helper");
+}
+
+#[test]
+fn the_released_wrapper_executes_no_container_step() {
+    let script = fs::read_to_string(Fixture::script()).unwrap();
+    for forbidden in ["podman exec", "podman run", "podman start"] {
+        assert!(
+            !script.contains(forbidden),
+            "the released wrapper must not run a container step: {forbidden}"
+        );
+    }
 }
 
 #[test]
