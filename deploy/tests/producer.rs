@@ -64,6 +64,27 @@ fn sha256(path: &Path) -> String {
     out
 }
 
+/// One step of the unit parser: a backslash makes the next character literal,
+/// so `\"` reaches the shell as `"`. The box's failed read proved this happens
+/// inside the unit's own single quotes as well, which is why a pattern written
+/// with escaped quotes arrived without them.
+fn unit_unescape(argument: &str) -> String {
+    let mut out = String::with_capacity(argument.len());
+    let mut chars = argument.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(
+                chars
+                    .next()
+                    .expect("a unit escape must name the character it escapes"),
+            );
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The box paths in the drop-in's `ExecStartPre` replaced with a temporary
 /// site and the container dump replaced with a copy of the fixture dump. The
 /// slot read, both stages and their arguments stay the unit's own bytes.
@@ -82,8 +103,10 @@ fn script(root: &Path) -> String {
         !inner.contains('\''),
         "the payload cannot carry a single quote inside the unit's single-quoted command: {inner}"
     );
-    // systemd turns `$$` into one literal `$` before the shell sees the line.
-    let payload = inner.replace("$$", "$");
+    // systemd unescapes the argument first, then turns `$$` into one literal
+    // `$` before the shell sees the line. Skipping the unescape is what let
+    // the previous test stay green while the box read no slot.
+    let payload = unit_unescape(inner).replace("$$", "$");
     assert!(
         !payload.contains("$$"),
         "the unit's dollar escaping must be pairs: {payload}"
