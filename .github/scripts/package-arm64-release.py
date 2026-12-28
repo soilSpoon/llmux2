@@ -39,8 +39,16 @@ SCRIPTS = [("llmux2-prune.sh", "deploy/prune.sh")]
 # Reviewed data the release installs beside the tools. The parked-legs list is
 # read by the prune wrapper (which refuses a copy that does not match its
 # released hash) and by the deploy inventory guard, so it ships like a binary:
-# the installed file and the reviewed source are the same bytes.
-DATA = [("parked-legs.toml", "deploy/parked-legs.toml")]
+# the installed file and the reviewed source are the same bytes. The export
+# filter's rules are read by `llmux2-deploy export-filter` from bin/, so the
+# producer step a site writes needs no path argument.
+DATA = [
+    ("parked-legs.toml", "deploy/parked-legs.toml"),
+    ("export-filter.toml", "deploy/export-filter.toml"),
+    ("site-patch.toml", "deploy/site-patch.toml"),
+    ("dump-omniroute.js", "deploy/producer/dump-omniroute.js"),
+    ("refresh-export.conf", "deploy/producer/refresh-export.conf"),
+]
 
 
 def run(args, **kwargs):

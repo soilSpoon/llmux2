@@ -774,6 +774,21 @@ fn a_snapshot_without_a_manifest_stops_before_the_import() {
 }
 
 #[test]
+fn the_legacy_copy_of_the_dump_is_not_a_snapshot() {
+    // The box kept the dump's bytes under the default snapshot name and wrote
+    // no manifest. Renaming the legacy transient does not make it a snapshot:
+    // the run refuses it before it removes the candidate or starts the import.
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    fs::rename(dir.join("export.json"), dir.join("export.snapshot.json")).unwrap();
+    fs::remove_file(dir.join("export.json.manifest.json")).unwrap();
+    fixture.import_stub();
+    fixture.real_deploy();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "no readable snapshot manifest");
+}
+
+#[test]
 fn a_stale_snapshot_manifest_stops_before_the_import() {
     let fixture = Fixture::new();
     let dir = fixture.dir();
@@ -833,6 +848,25 @@ fn a_missing_site_patch_declaration_stops_the_run() {
 }
 
 #[test]
+fn an_untracked_lane_expiry_file_stops_the_run() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.dir().join("lane-expiries.toml"),
+        b"[expiries]\n\"leg-a\" = \"2026-12-16T23:59:59Z\"\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "untracked lane expiry file");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("site-patch.toml"),
+        "the failure must name the tracked replacement: {error}"
+    );
+}
+
+#[test]
 fn an_untracked_site_patch_script_stops_the_run() {
     let fixture = Fixture::new();
     fs::write(
@@ -864,8 +898,8 @@ fn an_untracked_input_filter_stops_the_run() {
     assert_rejected(&fixture, &output, "untracked input filter");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("import.env"),
-        "the failure must say where the filter's rules belong: {error}"
+        error.contains("bin/export-filter.toml"),
+        "the failure must say where the filter's rules live now: {error}"
     );
 }
 
@@ -883,7 +917,7 @@ fn the_untracked_admin_state_hook_stops_the_run() {
     assert_rejected(&fixture, &output, "untracked post-deploy hook");
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("disabled = true") && error.contains("site.toml"),
+        error.contains("disable_credentials") && error.contains("site-patch.toml"),
         "the failure must say how to declare the credential state: {error}"
     );
     assert!(

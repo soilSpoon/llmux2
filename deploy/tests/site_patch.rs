@@ -358,11 +358,14 @@ fn an_empty_patch_file_is_a_valid_no_op() {
 }
 
 #[test]
-fn a_schema_other_than_one_is_rejected() {
+fn a_schema_other_than_one_or_two_is_rejected() {
+    // Schema 1 is the block patch this test file exercises; schema 2 is the
+    // regeneration rule set (deploy/tests/regen.rs). Any other number is a
+    // rule file written by a stage this binary does not carry.
     let fixture = Fixture::new();
-    fixture.write_patch(&PATCH.replace("schema_version = 1", "schema_version = 2"));
+    fixture.write_patch(&PATCH.replace("schema_version = 1", "schema_version = 3"));
     let output = fixture.run();
-    assert_rejected(&output, "has schema_version 2, not 1");
+    assert_rejected(&output, "has schema_version 3, not 1 or 2");
 }
 
 #[test]

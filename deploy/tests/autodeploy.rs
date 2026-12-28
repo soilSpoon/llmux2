@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-const RELEASE_FILES: [&str; 10] = [
+const RELEASE_FILES: [&str; 14] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -21,6 +21,10 @@ const RELEASE_FILES: [&str; 10] = [
     "llmux2-reload",
     "llmux2-prune.sh",
     "parked-legs.toml",
+    "export-filter.toml",
+    "site-patch.toml",
+    "dump-omniroute.js",
+    "refresh-export.conf",
 ];
 const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
     "llmux2-autodeploy.service",

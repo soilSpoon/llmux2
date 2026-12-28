@@ -24,6 +24,11 @@
 //! A file with `schema_version = 1` and no `[[patch]]` entries is a valid
 //! no-op, so a site with no extra legs still declares the step.
 //!
+//! `schema_version = 2` is the regeneration rule set, the box's full
+//! `site-patch.py` as data (`deploy/site-patch.toml`, executed by
+//! `crate::regen`). This module reads only the version and dispatches; the
+//! rules and their order live beside that engine, not here.
+//!
 //! Rules:
 //! - The anchor model must exist; a missing anchor is an error, never a
 //!   silent append at the end of the file or a skipped block.
@@ -202,10 +207,31 @@ fn find_all(models: &[toml::Value], id: &str) -> Vec<(usize, usize)> {
 /// Apply every declared patch to the candidate in place. The written bytes
 /// are proven to hold each block where the declaration says before they
 /// replace the candidate.
-pub(crate) fn apply(config: &Path, patch: &Path) -> Result<String> {
+///
+/// `schema_version` selects the applier: 1 applies this module's declared
+/// deployments, 2 hands the document to [`crate::regen`], which applies the
+/// full tracked regeneration catalogue in `deploy/site-patch.toml`.
+pub(crate) fn apply(config: &Path, patch: &Path, now: u64) -> Result<String> {
     let patch_text = fs::read_to_string(patch)
         .map_err(|error| format!("cannot read site patch {}: {error}", patch.display()))?;
-    let declared: PatchFile = toml::from_str(&patch_text)
+    let declared: toml::Value = toml::from_str(&patch_text)
+        .map_err(|error| format!("site patch {} is not valid TOML: {error}", patch.display()))?;
+    match declared
+        .get("schema_version")
+        .and_then(toml::Value::as_integer)
+    {
+        Some(2) => crate::regen::apply(config, patch, now),
+        Some(1) | None => apply_v1(config, patch, &patch_text),
+        Some(other) => Err(format!(
+            "site patch {} has schema_version {other}, not 1 or 2",
+            patch.display()
+        )
+        .into()),
+    }
+}
+
+fn apply_v1(config: &Path, patch: &Path, patch_text: &str) -> Result<String> {
+    let declared: PatchFile = toml::from_str(patch_text)
         .map_err(|error| format!("site patch {} is not valid TOML: {error}", patch.display()))?;
     if declared.schema_version != 1 {
         return Err(format!(

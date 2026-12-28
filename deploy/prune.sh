@@ -30,11 +30,14 @@
 # without it a prune would silently drop them. Create an empty file when
 # the site has no overlay.
 #
-# ~/llmux2/site-patch.toml declares the extra deployments the site attaches to
-# specific models. It is applied by `llmux2-deploy site-patch`, which fails when
-# the anchor model is missing instead of skipping or appending the block
-# somewhere else. A file with `schema_version = 1` and no [[patch]] entries is
-# a valid no-op, so this file is required even when the site adds no legs.
+# ~/llmux2/site-patch.toml declares the site patch. It is applied by
+# `llmux2-deploy site-patch`, which fails when the anchor model is missing
+# instead of skipping or appending the block somewhere else. `schema_version =
+# 2` is the full regeneration rule set the box's site-patch.py applied: the
+# repository ships it as deploy/site-patch.toml, and a site installs that file
+# here and edits it as site data. `schema_version = 1` still adds [[patch]]
+# blocks; either version with no entries is a valid no-op, so this file is
+# required even when the site adds no legs.
 #
 # ~/llmux2/bin/parked-legs.toml ships with the release tools, together with the
 # hash of the exact bytes the release reviewed, and this wrapper refuses a
@@ -288,16 +291,19 @@ refuse_hook() {
     local display="$1"
     case "${display##*/}" in
         filter-export.py)
-            fail "untracked input filter $dir/$display is still installed; it rewrote a connection key from a secret file and produced the export this prune imported. This wrapper runs no filter, so the snapshot it consumes must already be that filtered export. The repository has no importer flag for the filter's other rules yet, so declare what has a tracked equivalent in $dir/import.env before removing the file: without it the site can produce no new snapshot, and the run stops at the snapshot check"
+            fail "untracked input filter $dir/$display is still installed; it rewrote a connection key from a secret file and produced the export this prune imported. This wrapper runs no filter, so the snapshot it consumes must already be that filtered export. The filter's rules now ship as $dir/bin/export-filter.toml and run as `llmux2-deploy export-filter`: a site's producer step should call that before it writes the manifest, and then this file can go"
             ;;
         site-patch.py)
-            fail "untracked site postprocessor $dir/$display is still installed; this wrapper runs no post-patch step, so its blocks would stop silently. Declare its blocks in $dir/site-patch.toml and remove it"
+            fail "untracked site postprocessor $dir/$display is still installed; this wrapper runs no post-patch step, so its rules would stop silently. Install the repository's deploy/site-patch.toml at $dir/site-patch.toml (schema_version = 2 carries the whole rule set, including the vibe/* lane rule), edit it as site data, and remove the helper"
             ;;
         apply-runtime-state.sh)
-            fail "untracked post-deploy hook $dir/$display is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare disabled = true on that credential in $dir/site.toml and remove the hook"
+            fail "untracked post-deploy hook $dir/$display is still installed; it re-applied a credential's disabled state through the admin API and skipped when the id was absent. Declare the credential in disable_credentials in $dir/site-patch.toml and remove the hook"
             ;;
         sync-ci2-models.sh)
             fail "untracked post-deploy hook $dir/$display is still installed; it re-derives allowed_models by running a command inside the live omniroute container and is the script ~/.config/systemd/user/omniroute-keysync.service runs every 15 minutes. This wrapper never calls it, so prune stops re-deriving allowed_models here. You must stop and disable that site-local unit first (an operational change the site owner approves), then remove the script: deleting it while the unit is enabled makes every keysync run fail"
+            ;;
+        lane-expiries.toml)
+            fail "untracked lane expiry file $dir/$display is still installed; its [expiries] and [parked] data is now in $dir/site-patch.toml (schema_version = 2), which the tracked site-patch stage reads. Install the repository's deploy/site-patch.toml at that path, carry any site edits into it, then remove this file"
             ;;
         *)
             fail "untracked helper $dir/$display is installed; this wrapper runs no postprocessor outside the release, so a helper whose step the new wrapper stops calling cannot stay here"
@@ -307,7 +313,7 @@ refuse_hook() {
 
 refuse_untracked_hooks() {
     local hook found
-    for hook in filter-export.py site-patch.py apply-runtime-state.sh sync-ci2-models.sh; do
+    for hook in filter-export.py site-patch.py apply-runtime-state.sh sync-ci2-models.sh lane-expiries.toml; do
         while IFS= read -r found; do
             refuse_hook "${found#"$dir"/}"
         done < <(find "$dir" \( -type f -o -type l \) -name "$hook" 2>/dev/null)
@@ -425,7 +431,7 @@ fi
 [[ -f "$dir/dead-models.json" ]] || { echo "llmux2-prune: no sweep output yet; nothing to do"; exit 0; }
 
 [[ -f "$dir/site.toml" ]] || fail "no site overlay at $dir/site.toml; create it (an empty file is a valid no-op)"
-[[ -f "$dir/site-patch.toml" ]] || fail "no site patch at $dir/site-patch.toml; create it with schema_version = 1 (no [[patch]] entries is a valid no-op)"
+[[ -f "$dir/site-patch.toml" ]] || fail "no site patch at $dir/site-patch.toml; install the repository's deploy/site-patch.toml (schema_version = 2), or create the file with schema_version = 1 and no [[patch]] entries as a valid no-op"
 
 # The deploy gate rejects a config whose listen differs from the installed
 # one; read the deployed address back from active.json instead of hardcoding.
@@ -479,8 +485,9 @@ if ((${#IMPORT_FLAGS[@]})); then
 fi
 "$dir/bin/llmux-import" "${import_args[@]}"
 
-# Site blocks are applied by declared data, and a missing anchor stops the
-# run instead of appending or skipping the block silently.
+# Site blocks are applied by declared data. A rule whose anchor model the
+# candidate no longer carries is a warning and changes nothing, as the helper
+# did; a present anchor whose declared leg disappears stops the run.
 "$dir/bin/llmux2-deploy" site-patch --config "$dir/llmux-next.toml" --patch "$dir/site-patch.toml"
 
 # Hold the billing classes that drifted from the served slot where the served
