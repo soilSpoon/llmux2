@@ -1542,6 +1542,44 @@ fn exclude_models_drops_overlay_models_too() {
 }
 
 #[test]
+fn exclude_models_accepts_the_sweep_evidence_object() {
+    // The sweep writes its dead list with the run that observed it, and the
+    // deploy guard requires those fields. The importer reads the same file,
+    // so the object form must import exactly like the bare list.
+    unsafe { std::env::set_var("OVERLAY_KEY_EVIDENCE", "synthetic") };
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.toml");
+    let overlay = dir.path().join("site.toml");
+    let dead = dir.path().join("dead-models.json");
+    fs::write(
+        &overlay,
+        "[[credentials]]\nid = \"overlay-cred\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\n\
+         key = \"env:OVERLAY_KEY_EVIDENCE\"\n\
+         [[models]]\nname = \"swe-2\"\n[[models.deployments]]\nid = \"overlay-swe2\"\ncredential = \"overlay-cred\"\n\
+         upstream_model = \"swe-2\"\nbase_url = \"https://overlay.example.com/v1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &dead,
+        r#"{"schema_version": 1, "run_id": "probe-1", "observed_at_unix": 1700000000, "models": ["swe-2"]}"#,
+    )
+    .unwrap();
+    llmux_import::import_with_options(
+        FIXTURE,
+        &output,
+        None,
+        &llmux_import::ImportOptions {
+            overlay: Some(&overlay),
+            exclude_models: Some(&dead),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let config = RuntimeConfig::load(&output).unwrap();
+    assert!(!config.models.iter().any(|m| m.name.as_ref() == "swe-2"));
+}
+
+#[test]
 fn overlay_client_keys_and_allowed_keys_validate_without_export_keys() {
     unsafe { std::env::set_var("OVERLAY_KEY", "synthetic") };
     unsafe { std::env::set_var("OVERLAY_GATE", "synthetic") };

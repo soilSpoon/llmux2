@@ -228,6 +228,22 @@ fn handoff_probe_fixture_with_log(
     toml.push_str(config_extra);
     fs::write(root.join("llmux.toml"), &toml).unwrap();
     fs::write(root.join("llmux-a.toml"), toml + live_extra).unwrap();
+    if !live_extra.is_empty() {
+        // A model only the live slot carries is exactly what the sweep leaves
+        // in dead-models.json. The inventory guard reads that file as the
+        // evidence for the removal, so it carries the run the sweep recorded.
+        fs::write(
+            root.join("dead-models.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "run_id": "probe-test",
+                "observed_at_unix": 1_700_000_000u64,
+                "models": live_only_model_names(live_extra),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     executable(
@@ -464,6 +480,22 @@ fn handoff_workers_probe_with_live_extra(
         log,
         live_extra,
     )
+}
+
+/// The model names a live-only config fragment declares, read the same way
+/// the sweep names them in dead-models.json.
+fn live_only_model_names(fragment: &str) -> Vec<String> {
+    fragment
+        .split("[[models]]")
+        .skip(1)
+        .filter_map(|block| {
+            block.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("name = '")
+                    .and_then(|rest| rest.rfind('\'').map(|end| rest[..end].to_owned()))
+            })
+        })
+        .collect()
 }
 
 fn workers_usage(day_offset: u64, deployment: &str, tokens: Option<u64>) -> String {
@@ -1045,7 +1077,9 @@ fn cli_deploy_checks_installed_copies_and_sends_show_properties_to_systemctl() {
         "#!/bin/sh\n[ \"$1\" = --check ] || exit 9\necho 127.0.0.1:8080\n",
     );
     let config = home.0.join("source.toml");
-    let toml = "[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'leg'\n";
+    // The deploy gate loads both configurations with the gateway's own
+    // parser, so the fixture is a configuration the gateway accepts.
+    let toml = "[server]\nlisten = '127.0.0.1:8090'\n\n[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'leg'\nprovider = 'openai_responses'\nupstream_model = 'gpt-5-mini'\n";
     fs::write(&config, toml).unwrap();
     fs::write(root.join("llmux-a.toml"), toml).unwrap();
     let output = home.run(
@@ -1089,7 +1123,7 @@ fn billing_guard_cli_requires_exact_acknowledgment_for_each_flip() {
         "#!/bin/sh\necho 127.0.0.1:8080\n",
     );
     let config = |first, second| {
-        format!("[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'first'\nbilling = '{first}'\n[[models.deployments]]\nid = '-second'\nbilling = '{second}'\n")
+        format!("[server]\nlisten = '127.0.0.1:8090'\n\n[[models]]\nname = 'model'\n[[models.deployments]]\nid = 'first'\nprovider = 'openai_responses'\nupstream_model = 'gpt-5-mini'\nbilling = '{first}'\n[[models.deployments]]\nid = '-second'\nprovider = 'openai_responses'\nupstream_model = 'gpt-5-mini'\nbilling = '{second}'\n")
     };
     fs::write(root.join("llmux-a.toml"), config("free", "billed")).unwrap();
     fs::write(root.join("llmux.toml"), config("billed", "free")).unwrap();

@@ -30,6 +30,12 @@ SYSTEMD_UNITS = [
     "llmux2-discovery.timer",
 ]
 
+# Repo-owned shell entry points that ship beside the binaries and are
+# installed where their systemd units run them. They are checked into the
+# release like a binary, so the installed copy and the reviewed source are the
+# same bytes.
+SCRIPTS = [("llmux2-prune.sh", "deploy/prune.sh")]
+
 
 def run(args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs)
@@ -78,6 +84,21 @@ def main():
         dest = package / name
         shutil.copy2(source, dest)
         dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        files.append(
+            {
+                "name": name,
+                "size": dest.stat().st_size,
+                "sha256": sha256(dest),
+            }
+        )
+
+    for name, relative in SCRIPTS:
+        source = Path(relative)
+        if not source.is_file():
+            raise SystemExit(f"missing release script: {source}")
+        dest = package / name
+        shutil.copy2(source, dest)
+        dest.chmod(0o700)
         files.append(
             {
                 "name": name,

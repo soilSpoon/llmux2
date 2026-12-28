@@ -1,13 +1,11 @@
 use crate::{
     alert::{self, Thresholds},
-    drift, reload, Deployment, Host, ProbeModels, Result,
+    drift, file_sha256, reload, site_patch, snapshot, Deployment, Host, ProbeModels, Result,
 };
-use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs::{self, File, OpenOptions},
-    io::Read,
+    fs::{self, OpenOptions},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, OpenOptionsExt},
@@ -34,6 +32,16 @@ enum Action {
     },
     Status,
     HoldDrift(drift::Inputs),
+    Freshness {
+        snapshot: PathBuf,
+        active: PathBuf,
+        now: u64,
+        max_age: u64,
+    },
+    SitePatch {
+        config: PathBuf,
+        patch: PathBuf,
+    },
     Deploy {
         binary: Option<PathBuf>,
         config: Option<PathBuf>,
@@ -47,6 +55,8 @@ enum Action {
     Help(String),
 }
 const HOLD_DRIFT_OPTIONS: &str = "[-h] --config CONFIG --observed-at SECONDS [--import-env PATH] --snapshot PATH --site PATH --dead-models PATH --importer PATH";
+const FRESHNESS_OPTIONS: &str = "[-h] --snapshot PATH --config PATH --now UNIX --max-age SECONDS";
+const SITE_PATCH_OPTIONS: &str = "[-h] --config PATH --patch PATH";
 const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX [--expected-active-alt-slot SLOT --expected-active-alt-binary-sha256 HEX --expected-active-alt-config-sha256 HEX]] [--allow-free-model-drop]";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +70,9 @@ struct ExpectedActive {
 fn usage(tool: Tool) -> &'static str {
     match tool {
         Tool::Guard => "usage: llmux2-guard [-h]",
-        Tool::Deploy => "usage: llmux2-deploy [-h] {deploy,status,hold-drift} ...",
+        Tool::Deploy => {
+            "usage: llmux2-deploy [-h] {deploy,status,hold-drift,freshness,site-patch} ..."
+        }
         Tool::Alert => "usage: llmux2-alert [-h] [--config CONFIG]",
         Tool::Reload => "usage: llmux2-reload [-h] --listen HOST:PORT --key-file PATH",
     }
@@ -173,9 +185,14 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     let Some(command) = args.first() else {
         return Err("the following arguments are required: command".into());
     };
-    if command != "deploy" && command != "status" && command != "hold-drift" {
+    if command != "deploy"
+        && command != "status"
+        && command != "hold-drift"
+        && command != "freshness"
+        && command != "site-patch"
+    {
         return Err(format!(
-            "argument command: invalid choice: '{}' (choose from 'deploy', 'status', 'hold-drift')",
+            "argument command: invalid choice: '{}' (choose from 'deploy', 'status', 'hold-drift', 'freshness', 'site-patch')",
             command.to_string_lossy()
         ));
     }
@@ -186,6 +203,8 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
             match command.to_string_lossy().as_ref() {
                 "deploy" => DEPLOY_OPTIONS,
                 "hold-drift" => HOLD_DRIFT_OPTIONS,
+                "freshness" => FRESHNESS_OPTIONS,
+                "site-patch" => SITE_PATCH_OPTIONS,
                 _ => "[-h]",
             }
         )));
@@ -202,6 +221,12 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     }
     if command == "hold-drift" {
         return parse_hold_drift(&args[1..]);
+    }
+    if command == "freshness" {
+        return parse_freshness(&args[1..]);
+    }
+    if command == "site-patch" {
+        return parse_site_patch(&args[1..]);
     }
     let mut binary = None;
     let mut config = None;
@@ -491,6 +516,104 @@ fn parse_hold_drift(args: &[OsString]) -> std::result::Result<Action, String> {
     }))
 }
 
+fn parse_freshness(args: &[OsString]) -> std::result::Result<Action, String> {
+    let mut snapshot = None;
+    let mut active = None;
+    let mut now = None;
+    let mut max_age = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-h" || args[index] == "--help" {
+            return Ok(Action::Help(format!(
+                "usage: llmux2-deploy freshness {FRESHNESS_OPTIONS}\n"
+            )));
+        }
+        let (flag, inline) = flag_value(args[index].as_bytes(), &args[index]);
+        let path = match flag.to_str() {
+            Some("--snapshot") => &mut snapshot,
+            Some("--config") => &mut active,
+            Some("--now" | "--max-age") => {
+                let value = flag_value_only(args, &mut index, flag, inline)?;
+                let number = value
+                    .to_str()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "argument {}: invalid value: '{}'",
+                            flag.to_string_lossy(),
+                            value.to_string_lossy()
+                        )
+                    })?;
+                if flag == OsStr::new("--now") {
+                    if now.is_some() {
+                        return Err("duplicate argument".into());
+                    }
+                    now = Some(number);
+                } else {
+                    if max_age.is_some() {
+                        return Err("duplicate argument".into());
+                    }
+                    max_age = Some(number);
+                }
+                index += 1;
+                continue;
+            }
+            _ => {
+                return Err(format!(
+                    "unrecognized arguments: {}",
+                    display_args(&args[index..])
+                ))
+            }
+        };
+        if path.is_some() {
+            return Err("duplicate argument".into());
+        }
+        let value = flag_value_only(args, &mut index, flag, inline)?;
+        *path = Some(PathBuf::from(value));
+        index += 1;
+    }
+    Ok(Action::Freshness {
+        snapshot: snapshot.ok_or("required: --snapshot, --config, --now, --max-age")?,
+        active: active.ok_or("required: --snapshot, --config, --now, --max-age")?,
+        now: now.ok_or("required: --snapshot, --config, --now, --max-age")?,
+        max_age: max_age.ok_or("required: --snapshot, --config, --now, --max-age")?,
+    })
+}
+
+fn parse_site_patch(args: &[OsString]) -> std::result::Result<Action, String> {
+    let mut config = None;
+    let mut patch = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-h" || args[index] == "--help" {
+            return Ok(Action::Help(format!(
+                "usage: llmux2-deploy site-patch {SITE_PATCH_OPTIONS}\n"
+            )));
+        }
+        let (flag, inline) = flag_value(args[index].as_bytes(), &args[index]);
+        let path = match flag.to_str() {
+            Some("--config") => &mut config,
+            Some("--patch") => &mut patch,
+            _ => {
+                return Err(format!(
+                    "unrecognized arguments: {}",
+                    display_args(&args[index..])
+                ))
+            }
+        };
+        if path.is_some() {
+            return Err("duplicate argument".into());
+        }
+        let value = flag_value_only(args, &mut index, flag, inline)?;
+        *path = Some(PathBuf::from(value));
+        index += 1;
+    }
+    Ok(Action::SitePatch {
+        config: config.ok_or("required: --config, --patch")?,
+        patch: patch.ok_or("required: --config, --patch")?,
+    })
+}
+
 /// The value of one flag, advancing past it when it was given separately.
 fn flag_value_only<'a>(
     args: &'a [OsString],
@@ -547,6 +670,22 @@ fn execute(action: Action) -> Result<()> {
     if let Action::Alert { config } = action {
         return alert(&root, config);
     }
+    // Freshness and the site patch only touch the files they are given, not
+    // the deploy state, so they need no deploy lock.
+    if let Action::Freshness {
+        snapshot,
+        active,
+        now,
+        max_age,
+    } = action
+    {
+        println!("{}", snapshot::check(&snapshot, &active, now, max_age)?);
+        return Ok(());
+    }
+    if let Action::SitePatch { config, patch } = action {
+        println!("{}", site_patch::apply(&config, &patch)?);
+        return Ok(());
+    }
     let lock = OpenOptions::new()
         .create(true)
         .append(true)
@@ -585,7 +724,11 @@ fn execute(action: Action) -> Result<()> {
             )?;
             println!("active slot: {slot}");
         }
-        Action::Alert { .. } | Action::Reload { .. } | Action::Help(_) => unreachable!(),
+        Action::Alert { .. }
+        | Action::Reload { .. }
+        | Action::Freshness { .. }
+        | Action::SitePatch { .. }
+        | Action::Help(_) => unreachable!(),
     }
     drop(lock);
     Ok(())
@@ -596,25 +739,6 @@ fn is_lower_sha256(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-fn file_sha256(path: &Path) -> Result<String> {
-    let mut input = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut block = [0_u8; 65536];
-    loop {
-        let count = input.read(&mut block)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&block[..count]);
-    }
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest.iter() {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    Ok(out)
 }
 
 fn verify_expected_active(root: &Path, expected: &ExpectedActive) -> Result<()> {

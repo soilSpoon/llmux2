@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-const RELEASE_FILES: [&str; 8] = [
+const RELEASE_FILES: [&str; 9] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -19,6 +19,7 @@ const RELEASE_FILES: [&str; 8] = [
     "llmux2-alert",
     "llmux2-autodeploy",
     "llmux2-reload",
+    "llmux2-prune.sh",
 ];
 const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
     "llmux2-autodeploy.service",
@@ -504,6 +505,20 @@ fn deploys_exact_candidate_and_records_success() {
     )));
     assert!(fixture.root.join("rollback/llmux-server").is_file());
     assert!(fixture.root.join("rollback/llmux.toml").is_file());
+    // The prune wrapper and the hash of its installed bytes land together, so
+    // the wrapper's startup self-check has something to prove itself against.
+    let wrapper = fixture.root.join("bin/llmux2-prune.sh");
+    assert!(
+        wrapper.is_file(),
+        "the release must install the prune wrapper"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("bin/llmux2-prune.sh.sha256"))
+            .unwrap()
+            .trim(),
+        sha256(&wrapper),
+        "the installed hash must be the hash of the installed wrapper"
+    );
     assert!(fixture.root.join("bin/llmux2-autodeploy").is_file());
     assert!(fixture
         .root
