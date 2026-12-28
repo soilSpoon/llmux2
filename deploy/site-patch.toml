@@ -1227,6 +1227,6 @@ billing_to = "free"
 [vibe.lane2]
 primary_suffix = "-0"
 added_suffix = "-1"
-# The helper rewrote the clone's priority, but its pattern was missing a
-# multiline flag, so it never matched: the clone keeps the primary's
-# priority. Parity keeps that behaviour.
+# The helper pinned the inserted clone's first priority line to 1 (its
+# `(?m)^priority = [0-9]+$` rewrite did match); the value is data here.
+clone_priority = 1

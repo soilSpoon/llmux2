@@ -23,10 +23,10 @@
 //!
 //! A rule input that cannot be read is a failure, never a silent skip: a
 //! missing declaration, an unparseable expiry, or a declared block that
-//! cannot be inserted stops the run. A deployment id that a declared expiry
-//! names but the candidate does not carry is reported as a warning, exactly
-//! as the helper did, because a regenerated supply may legitimately have
-//! dropped it.
+//! cannot be inserted stops the run. A rule that names a model the candidate
+//! does not carry is reported as a warning and changes nothing, exactly as the
+//! helper did: the regenerated supply may have dropped that model, and a
+//! deployment id a declared expiry names may be gone for the same reason.
 //!
 //! Two deliberate differences from the byte-level helper, both documented in
 //! the report:
@@ -258,6 +258,7 @@ struct Vibe {
 struct VibeLane2 {
     primary_suffix: String,
     added_suffix: String,
+    clone_priority: Option<i64>,
 }
 
 #[derive(Default)]
@@ -326,7 +327,7 @@ pub(crate) fn apply(config: &Path, patch: &Path, now: u64) -> Result<String> {
 /// Regenerate `text` and, only after the invariants hold, replace `config`
 /// with the regenerated document. Returns what the run changed.
 fn apply_text(text: &str, rules: &Rules, now: u64, config: &Path) -> Result<Counts> {
-    let (document, counts, missing) = regenerate(text, rules, now)?;
+    let (document, counts, warnings) = regenerate(text, rules, now)?;
     let bytes = toml::to_string_pretty(&document)
         .map_err(|error| format!("cannot encode the regenerated candidate: {error}"))?
         .into_bytes();
@@ -341,28 +342,33 @@ fn apply_text(text: &str, rules: &Rules, now: u64, config: &Path) -> Result<Coun
             config.display()
         )
     })?;
-    for id in missing {
-        eprintln!(
-            "WARN lane-expiries: {id} is declared but not in the candidate (regenerated supply may have dropped it)"
-        );
+    for warning in warnings {
+        eprintln!("{warning}");
     }
     Ok(counts)
 }
 
 /// Regenerate a candidate in memory: parse, apply, prove. The returned
-/// document is what the caller writes; `missing` lists declared lane ids the
-/// candidate no longer carries.
+/// document is what the caller writes; `warnings` lists declarations the
+/// candidate no longer carries and lanes it no longer serves.
 fn regenerate(text: &str, rules: &Rules, now: u64) -> Result<(Value, Counts, Vec<String>)> {
     let mut document: Value =
         toml::from_str(text).map_err(|error| format!("candidate is not valid TOML: {error}"))?;
     let mut counts = Counts::default();
-    let missing = run(&mut document, rules, now, &mut counts)?;
+    let mut warnings: Vec<String> = run(&mut document, rules, now, &mut counts)?
+        .into_iter()
+        .map(|id| {
+            format!(
+                "WARN lane-expiries: {id} is declared but not in the candidate (regenerated supply may have dropped it)"
+            )
+        })
+        .collect();
     // The helper removed whole `[[models.deployments]]` blocks, so a model
     // that lost its last leg ended with no `deployments` key at all. A re-emit
     // would keep an empty array; drop it so the parsed document matches.
     prune_empty_deployment_lists(&mut document);
-    verify(&document, rules)?;
-    Ok((document, counts, missing))
+    warnings.extend(verify(&document, rules)?);
+    Ok((document, counts, warnings))
 }
 
 fn prune_empty_deployment_lists(document: &mut Value) {
@@ -1683,9 +1689,11 @@ fn vibe_lane2(document: &mut Value, vibe: &Vibe, lane2: &VibeLane2, counts: &mut
         let mut clone = block.clone();
         set_field(&mut clone, "id", Value::String(new_id));
         set_field(&mut clone, "credential", Value::String(other));
-        // The helper's priority rewrite was inert (its pattern needed a
-        // multiline flag it did not pass), so the clone keeps the primary's
-        // priority. Parity with the helper-era output requires that.
+        // The helper pinned the clone's first priority line to 1. The value is
+        // declared in the data so a lane-priority change is a data edit.
+        if let Some(priority) = lane2.clone_priority {
+            set_field(&mut clone, "priority", Value::Integer(priority));
+        }
         let Ok(legs) = deployments_or_create(model) else {
             continue;
         };
@@ -1699,9 +1707,11 @@ fn vibe_lane2(document: &mut Value, vibe: &Vibe, lane2: &VibeLane2, counts: &mut
 // Proof
 
 /// Check the invariants the brief names on the document that is about to
-/// replace the candidate. A failure stops the run before the write.
-fn verify(document: &Value, rules: &Rules) -> Result<()> {
+/// replace the candidate. A failure stops the run before the write; an absent
+/// anchor is a warning, not a failure, because the helper skipped it.
+fn verify(document: &Value, rules: &Rules) -> Result<Vec<String>> {
     let list = models(document).ok_or("regenerated candidate has no models array")?;
+    let mut warnings = Vec::new();
 
     for model in list {
         let model_name = name(model).unwrap_or_default();
@@ -1748,9 +1758,10 @@ fn verify(document: &Value, rules: &Rules) -> Result<()> {
         }
     }
 
-    // A rule that names a model must find it. The untracked helper skipped a
-    // missing anchor silently; a declaration whose target the supply dropped
-    // is a wrong declaration, not a no-op, so the run stops here.
+    // A rule that names a model the candidate does not carry changes
+    // nothing. The untracked helper skipped that anchor silently; this stage
+    // reports it so a stale declaration is visible without failing a run
+    // whose regenerated supply legitimately dropped the model.
     let present: BTreeSet<&str> = list.iter().filter_map(name).collect();
     let mut declared: Vec<&str> = Vec::new();
     declared.extend(rules.deployment_add.iter().map(|add| add.model.as_str()));
@@ -1766,20 +1777,25 @@ fn verify(document: &Value, rules: &Rules) -> Result<()> {
             .iter()
             .filter_map(|rule| rule.model.as_deref()),
     );
+    declared.sort_unstable();
+    declared.dedup();
     for model in declared {
         if !present.contains(model) {
-            return Err(format!(
-                "site patch declares a rule for model {model}, which the regenerated candidate does not carry; the helper skipped this silently, so either the declaration is stale or the supply dropped it"
-            )
-            .into());
+            warnings.push(format!(
+                "WARN site-patch: {model} is declared but not in the candidate (regenerated supply may have dropped it)"
+            ));
         }
     }
 
-    // A declared leg must survive the whole run. It may legitimately leave the
-    // model it was declared on: the WO-312 row move relocates a free Alibaba
-    // row into the exact canonical after the add, so the model ends empty while
-    // the leg is served elsewhere. Losing it altogether is the failure.
+    // A declared leg on a present anchor must survive the whole run. It may
+    // legitimately leave the model it was declared on: the WO-312 row move
+    // relocates a free Alibaba row into the exact canonical after the add, so
+    // the model ends empty while the leg is served elsewhere. Losing it
+    // altogether is the failure.
     for add in &rules.deployment_add {
+        if !present.contains(add.model.as_str()) {
+            continue;
+        }
         let block = parse_block(
             "models.deployments",
             &add.block,
@@ -1962,7 +1978,7 @@ fn verify(document: &Value, rules: &Rules) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 fn string_field_any(model: &Value, id: &str) -> Option<String> {

@@ -659,7 +659,8 @@ The wrapper then:
   settings and site-added credentials/models) via `--overlay` — required, so
   a prune never drops local settings; an empty file is a valid no-op;
 - applies the site's declared deployments from `~/llmux2/site-patch.toml`
-  with `llmux2-deploy site-patch`: a missing anchor model is a hard error,
+  with `llmux2-deploy site-patch`: a rule whose anchor model the candidate no
+  longer carries is a warning and changes nothing, as the helper did,
   each inserted block is re-read to prove it sits where its anchor declared,
   a rerun of the same input produces the same bytes, and an existing leg may
   not be rewritten or moved. A declaration may not carry key material either:
@@ -680,8 +681,9 @@ The wrapper then:
   order the helper ran them — model shells, the per-model drops and
   corrections, the document-level inserts, the deny and catch-all rules, then
   lane expiries and the vibe restore plus its second lane. A declaration's
-  anchor model must exist; the helper skipped a missing anchor with `exit 0`,
-  and this stage is a hard error instead. `schema_version = 1` with no
+  anchor model is reported and skipped, exactly as the helper skipped it with
+  `exit 0`; a present anchor whose declared leg disappears altogether still
+  fails the run. `schema_version = 1` with no
   `[[patch]]` entries is still a valid no-op, but the file itself is required.
   The `[expiries]` and `[parked]` tables are the box's separate
   `lane-expiries.toml` carried verbatim: the same 9 deployment ids, the same

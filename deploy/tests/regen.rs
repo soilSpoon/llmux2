@@ -223,14 +223,12 @@ fn a_rerun_converges_where_the_helper_converged() {
 }
 
 #[test]
-fn a_declared_rule_for_a_model_the_supply_dropped_fails_before_writing() {
+fn a_declared_rule_for_a_model_the_supply_dropped_changes_nothing() {
     // The helper skipped a missing anchor silently and exited 0. This stage
-    // must refuse the same input: a declaration whose target is gone is a
-    // wrong declaration, not a no-op.
+    // reports the skip as a warning and changes nothing, so a regenerated
+    // supply that legitimately dropped a model does not stop the run.
     let fixture = Fixture::new();
-    fs::write(
-        &fixture.config,
-        r#"
+    let before = r#"
 [[models]]
 name = "present"
 [[models.deployments]]
@@ -238,9 +236,8 @@ id = "present-0"
 provider = "openai_compat"
 upstream_model = "gpt-5-mini"
 billing = "free"
-"#,
-    )
-    .unwrap();
+"#;
+    fs::write(&fixture.config, before).unwrap();
     fs::write(
         &fixture.patch,
         r#"
@@ -258,19 +255,71 @@ billing = "free"
 "#,
     )
     .unwrap();
-    let before = fixture.config_text();
     let output = fixture.run(NOW);
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{error}");
+    succeeded(&output);
+    let warning = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("declares a rule for model absent"),
-        "{error}"
+        warning.contains("WARN site-patch: absent is declared but not in the candidate"),
+        "{warning}"
     );
     assert_eq!(
-        fixture.config_text(),
-        before,
-        "a refused rule must leave the candidate untouched"
+        document(&fixture.config_text()),
+        document(before),
+        "a skipped rule must change nothing"
     );
+}
+
+#[test]
+fn the_second_vibe_lane_pins_the_clone_priority_in_data() {
+    // The helper rewrote the inserted clone's first priority line to 1. Copy
+    // its priority instead and this fails, as the real box candidate did.
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.config,
+        r#"
+[[models]]
+name = "vibe/zai-glm-5.3"
+[[models.deployments]]
+id = "vibe-zai-glm-5.3-0"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+priority = 0
+upstream_model = "zai/glm-5.3"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &fixture.patch,
+        r#"
+schema_version = 2
+
+[vibe]
+model_prefix = "vibe/"
+id_prefix = "vibe-"
+site_credential = "upstream-mistral-vibe"
+imported_credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+site_ids = []
+billing_from = "billed"
+billing_to = "free"
+
+[vibe.lane2]
+primary_suffix = "-0"
+added_suffix = "-1"
+clone_priority = 1
+"#,
+    )
+    .unwrap();
+    succeeded(&fixture.run(NOW));
+    let doc = document(&fixture.config_text());
+    let model = &doc["models"][0];
+    let clone = model["deployments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|leg| leg["id"].as_str() == Some("vibe-zai-glm-5.3-1"))
+        .expect("the second lane exists");
+    assert_eq!(clone["priority"].as_integer(), Some(1));
+    assert_eq!(clone["credential"].as_str(), Some("upstream-mistral-vibe"));
 }
 
 #[test]
