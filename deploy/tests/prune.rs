@@ -169,7 +169,16 @@ exit 0
     fn import_stub(&self) {
         self.stub(
             "llmux-import",
-            "printf '%s\n' \"$@\" > \"$HOME/llmux2/import.args\"\ntouch \"$HOME/llmux2/llmux-next.toml\"\n",
+            r#"printf '%s\n' "$@" >> "$HOME/llmux2/import.args"
+if [[ "$1" == "--verify-trusted" ]]; then
+    printf 'verify-trusted\n' >> "$HOME/llmux2/steps.log"
+    printf '%s\n' "$@" > "$HOME/llmux2/verify.args"
+    [[ ! -f "$HOME/llmux2/verify.refuses" ]] || exit 4
+    exit 0
+fi
+printf 'import\n' >> "$HOME/llmux2/steps.log"
+touch "$HOME/llmux2/llmux-next.toml"
+"#,
         );
     }
 
@@ -644,6 +653,60 @@ fn prune_never_deploys_when_the_hold_step_fails() {
         fs::read_to_string(dir.join("deploy.log")).unwrap(),
         "freshness\nsite-patch\nhold-drift\n",
         "the swap ran after the hold step failed"
+    );
+}
+
+#[test]
+fn the_patched_candidate_is_verified_before_the_hold_and_the_swap() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    fixture.import_stub();
+    fixture.stub(
+        "llmux2-deploy",
+        "printf '%s\\n' \"$1\" >> \"$HOME/llmux2/steps.log\"\nexit 0\n",
+    );
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("steps.log")).unwrap(),
+        "freshness\nimport\nsite-patch\nverify-trusted\nhold-drift\ndeploy\n",
+        "the guard must judge the bytes the declared rules produced"
+    );
+}
+
+#[test]
+fn a_refused_post_patch_guard_stops_the_run_before_the_hold_and_the_swap() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    fixture.import_stub();
+    fixture.stub(
+        "llmux2-deploy",
+        "printf '%s\\n' \"$1\" >> \"$HOME/llmux2/steps.log\"\nexit 0\n",
+    );
+    fs::write(dir.join("verify.refuses"), b"").unwrap();
+    let output = fixture.run();
+    assert!(
+        !output.status.success(),
+        "a refused candidate was held and swapped: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("steps.log")).unwrap(),
+        "freshness\nimport\nsite-patch\nverify-trusted\n",
+        "the run continued past a refused candidate"
+    );
+    let args = fs::read_to_string(dir.join("verify.args")).unwrap();
+    assert!(
+        args.contains("--verify-trusted\n")
+            && args.contains(&format!(
+                "--trusted-config\n{}\n",
+                dir.join("llmux-a.toml").display()
+            )),
+        "the guard did not receive the patched candidate and the served slot: {args}"
     );
 }
 

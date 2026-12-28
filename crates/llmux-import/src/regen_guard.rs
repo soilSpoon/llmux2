@@ -594,6 +594,7 @@ fn copy_missing_credentials(
     config: &mut Value,
     trusted: &TrustedConfig,
     routes: &[Value],
+    warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let trusted_credentials = credential_rows(&trusted.raw);
     if !routes.iter().any(|route| route["credential"].is_string()) {
@@ -623,8 +624,10 @@ fn copy_missing_credentials(
             if current["disabled"].as_bool() == Some(true) {
                 complete_disabled_credential_row(current, trusted_row);
             } else if !credential_identity_matches(current, trusted_row) {
-                return Err(format!(
-                    "trusted free route credential {id} authentication identity changed; refusing to write regressed config"
+                // A declared site rule may rewrite this credential's legs after
+                // regeneration; verify_trusted_routes judges the final copy.
+                warnings.push(format!(
+                    "trusted free route credential {id}: regenerated identity differs from the served copy; judged after the site patch"
                 ));
             }
         } else {
@@ -635,15 +638,14 @@ fn copy_missing_credentials(
     Ok(())
 }
 
-fn merge_allowed_keys(model: &mut Value, raw_model: &Value, name: &str) -> Result<(), String> {
+fn allowed_keys_within(model: &Value, raw_model: &Value) -> bool {
     let Some(trusted_keys) = raw_model.get("allowed_keys") else {
-        return Ok(());
+        return true;
     };
-    if model.get("allowed_keys").is_none() {
-        model["allowed_keys"] = trusted_keys.clone();
-        return Ok(());
-    }
-    let current: HashSet<&str> = model["allowed_keys"]
+    let Some(current) = model.get("allowed_keys") else {
+        return false;
+    };
+    let current: HashSet<&str> = current
         .as_array()
         .into_iter()
         .flatten()
@@ -655,20 +657,22 @@ fn merge_allowed_keys(model: &mut Value, raw_model: &Value, name: &str) -> Resul
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    if !current.is_empty() && current.is_subset(&trusted) {
-        Ok(())
-    } else {
-        Err(format!(
-            "trusted free route model {name} key restrictions differ from regenerated model; refusing to write regressed config"
-        ))
+    !current.is_empty() && current.is_subset(&trusted)
+}
+
+/// States the trusted key restrictions on a row that states none. A row that
+/// states its own is left alone: a declared site rule may own it, so the
+/// comparison belongs to [`verify_trusted_routes`].
+fn state_missing_allowed_keys(model: &mut Value, raw_model: &Value) {
+    let Some(trusted_keys) = raw_model.get("allowed_keys") else {
+        return;
+    };
+    if model.get("allowed_keys").is_none() {
+        model["allowed_keys"] = trusted_keys.clone();
     }
 }
 
-fn merge_allowed_keys_into_existing_model(
-    config: &mut Value,
-    raw_model: &Value,
-    name: &str,
-) -> Result<(), String> {
+fn state_missing_allowed_keys_on_model(config: &mut Value, raw_model: &Value, name: &str) {
     let Some(model) = config
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -678,9 +682,9 @@ fn merge_allowed_keys_into_existing_model(
                 .find(|model| model["name"].as_str() == Some(name))
         })
     else {
-        return Ok(());
+        return;
     };
-    merge_allowed_keys(model, raw_model, name)
+    state_missing_allowed_keys(model, raw_model);
 }
 
 fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result<(), String> {
@@ -746,7 +750,7 @@ fn ensure_header_references(route: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Result<(), String> {
+fn restore_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Result<(), String> {
     let Some(trusted_headers) = trusted["headers"].as_object() else {
         return Ok(());
     };
@@ -774,11 +778,9 @@ fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Resu
                 .map(|existing| (key, existing.clone()))
         }) {
             Some((_, existing)) if existing == *value => {}
-            Some((key, _)) => {
-                return Err(format!(
-                    "trusted free route {id} header {key} conflicts with regenerated route; refusing to write regressed config"
-                ));
-            }
+            // A declared site rule may own this header. The post-patch check
+            // judges it instead of stopping the import here.
+            Some(_) => {}
             None => {
                 let reference = value.as_str().unwrap_or_default();
                 if !(reference.starts_with("env:") || reference.starts_with("file:")) {
@@ -793,12 +795,36 @@ fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Resu
     Ok(())
 }
 
+fn verify_trusted_headers(current: &Value, trusted: &Value, id: &str) -> Result<(), String> {
+    let Some(trusted_headers) = trusted["headers"].as_object() else {
+        return Ok(());
+    };
+    if trusted_headers.is_empty() {
+        return Ok(());
+    }
+    for (name, value) in trusted_headers {
+        let current = current["headers"].as_object().and_then(|headers| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        });
+        if current.is_some_and(|current| current != value) {
+            return Err(format!(
+                "trusted free route {id} header {name} conflicts with regenerated route; refusing to write regressed config"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn merge_routes(
     config: &mut Value,
     raw_model: &Value,
     name: &str,
     aliases: &[String],
     routes: &[Value],
+    warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let models = config["models"]
         .as_array_mut()
@@ -808,7 +834,7 @@ fn merge_routes(
         .find(|model| model["name"].as_str() == Some(name))
     {
         merge_aliases(model, aliases);
-        merge_allowed_keys(model, raw_model, name)?;
+        state_missing_allowed_keys(model, raw_model);
         let deployments = model["deployments"]
             .as_array_mut()
             .ok_or_else(|| format!("model {name} deployments must be an array"))?;
@@ -819,11 +845,15 @@ fn merge_routes(
                 .position(|current| current["id"].as_str() == Some(id))
             {
                 if !deployment_identity_matches(&deployments[index], route) {
-                    return Err(format!(
-                        "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
+                    // A declared site rule may own this leg's class, credential
+                    // or address after regeneration. Leave the regenerated row
+                    // untouched so the patch sees what the importer wrote, and
+                    // let verify_trusted_routes decide on the patched config.
+                    warnings.push(format!(
+                        "trusted free route {id}: regenerated identity differs from the served copy; judged after the site patch"
                     ));
                 }
-                merge_trusted_headers(&mut deployments[index], route, id)?;
+                restore_trusted_headers(&mut deployments[index], route, id)?;
             } else {
                 ensure_header_references(route)?;
                 deployments.push(route.clone());
@@ -911,6 +941,13 @@ fn final_model_has_free_route(
 /// Restores the trusted same-version free routes regeneration lost, except a
 /// route the parked list names: that leg is absent on purpose, so it is left
 /// out instead of restored, and its absence is not a loss to report.
+///
+/// This stage only repairs. It states the served headers, key restrictions and
+/// credentials a regenerated leg lacks, and it clones a trusted free route the
+/// candidate dropped. It does not judge a leg the candidate already carries:
+/// declared site rules rewrite class, credential and address after this runs,
+/// so [`verify_trusted_routes`] compares that leg with the served copy on the
+/// config the patch produced.
 pub(super) fn restore_free_routes(
     config: &mut Value,
     trusted: &TrustedConfig,
@@ -920,7 +957,6 @@ pub(super) fn restore_free_routes(
 ) -> Result<(), String> {
     let now = SystemTime::now();
     complete_disabled_overlay_credentials(config, trusted);
-    let mut required = Vec::new();
     for (index, inventory_model) in trusted.inventory.models.iter().enumerate() {
         let name = inventory_model.name.to_string();
         if dead.contains(&name) {
@@ -952,11 +988,10 @@ pub(super) fn restore_free_routes(
             routes.push(route.clone());
         }
         if routes.is_empty() {
-            merge_allowed_keys_into_existing_model(config, &trusted.raw["models"][index], &name)?;
+            state_missing_allowed_keys_on_model(config, &trusted.raw["models"][index], &name);
             continue;
         }
-        required.push((name.clone(), names, routes.clone()));
-        copy_missing_credentials(config, trusted, &routes)?;
+        copy_missing_credentials(config, trusted, &routes, warnings)?;
         copy_missing_shared_quotas(config, trusted, &routes)?;
         merge_routes(
             config,
@@ -964,11 +999,127 @@ pub(super) fn restore_free_routes(
             &name,
             &aliases,
             &routes,
+            warnings,
         )?;
         warnings.push(format!(
             "model {name}: restored {} trusted same-version free route(s)",
             routes.len()
         ));
+    }
+    Ok(())
+}
+
+fn final_route_row<'a>(config: &'a Value, id: &str) -> Option<&'a Value> {
+    config["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .find(|deployment| deployment["id"].as_str() == Some(id))
+}
+
+/// Judges the configuration the site patch produced. The restore stage above
+/// repairs what regeneration lost, but a declared rule may rewrite a leg's
+/// class, credential or key restrictions after regeneration has run, so the
+/// comparison against the served copy belongs on the config that would ship:
+/// a trusted free route carrying another supply, another authentication
+/// identity, another header value or a narrower key set is still a regression,
+/// and a model left without any free same-version route is still a regression.
+/// Absence is not: a declared expiry or a parked supply is the site's decision.
+pub(super) fn verify_trusted_routes(
+    config: &Value,
+    trusted: &TrustedConfig,
+    dead: &HashSet<String>,
+    parked: &ParkedLegs,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let now = SystemTime::now();
+    let trusted_credentials = credential_rows(&trusted.raw);
+    let mut required = Vec::new();
+    for (index, inventory_model) in trusted.inventory.models.iter().enumerate() {
+        let name = inventory_model.name.to_string();
+        if dead.contains(&name) {
+            continue;
+        }
+        let aliases: Vec<String> = inventory_model
+            .aliases
+            .iter()
+            .map(|alias| alias.to_string())
+            .filter(|alias| !dead.contains(alias))
+            .collect();
+        let mut names = vec![name.clone()];
+        names.extend(aliases.iter().cloned());
+        let candidates = trusted_route_candidates(trusted, index, &names, now)?;
+        // A declared site rule may remove the whole model; the patch stage's
+        // own proof fails the run when a present anchor loses every leg, so a
+        // model the patched config no longer carries is the site's decision.
+        if !config["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|model| model["name"].as_str() == Some(name.as_str()))
+        {
+            warnings.push(format!(
+                "model {name}: not in the patched config; free-route survival not checked"
+            ));
+            continue;
+        }
+        let mut routes = Vec::new();
+        for route in candidates.iter().copied() {
+            let credential = route["credential"].as_str();
+            let siblings = candidates
+                .iter()
+                .filter(|other| other["credential"].as_str() == credential)
+                .count();
+            if parked_route(parked, &name, route, siblings)? {
+                continue;
+            }
+            if credential_stopped(config, route) || deployment_expired_in_final(config, route, now)
+            {
+                continue;
+            }
+            let id = route["id"].as_str().unwrap_or_default();
+            if let Some(current) = final_route_row(config, id) {
+                if !deployment_identity_matches(current, route) {
+                    return Err(format!(
+                        "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
+                    ));
+                }
+                verify_trusted_headers(current, route, id)?;
+                if let Some(id) = route["credential"].as_str() {
+                    let current_row = credential_rows(config).get(id).copied();
+                    if let (Some(current_row), Some(trusted_row)) =
+                        (current_row, trusted_credentials.get(id).copied())
+                    {
+                        if current_row["disabled"].as_bool() != Some(true)
+                            && !credential_identity_matches(current_row, trusted_row)
+                        {
+                            return Err(format!(
+                                "trusted free route credential {id} authentication identity changed; refusing to write regressed config"
+                            ));
+                        }
+                    }
+                }
+            }
+            routes.push(route.clone());
+        }
+        if routes.is_empty() {
+            continue;
+        }
+        let raw_model = &trusted.raw["models"][index];
+        if let Some(model) = config["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|model| model["name"].as_str() == Some(name.as_str()))
+        {
+            if !allowed_keys_within(model, raw_model) {
+                return Err(format!(
+                    "trusted free route model {name} key restrictions differ from regenerated model; refusing to write regressed config"
+                ));
+            }
+        }
+        required.push((name.clone(), names, routes.clone()));
     }
     for (name, names, routes) in required {
         if final_model_has_free_route(config, &name, &names, now) {
@@ -976,7 +1127,8 @@ pub(super) fn restore_free_routes(
         }
         // Parked routes were left out above, so a model whose every route is
         // parked never reaches `required`: its absence is the decision, not a
-        // regression to refuse.
+        // regression to refuse. A declared expiry stamps the leg in the patched
+        // config, so a route the site retired is stopped here, not lost.
         let stopped = !routes.is_empty()
             && routes.iter().all(|route| {
                 credential_stopped(config, route) || deployment_expired_in_final(config, route, now)

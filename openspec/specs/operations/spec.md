@@ -1154,24 +1154,39 @@ authenticates and how. Identity comparison SHALL use runtime defaults:
 omitted empty `args`/`env` equal explicit empty collections, and omitted `cwd`
 uses the row's `home`. A disable-only overlay row MAY be completed from the
 trusted credential without clearing that stop. Trusted model key restrictions
-SHALL be preserved whenever the regenerated config contains the model, even
-when every trusted free route is explicitly stopped, or the import SHALL fail
-closed. Restored free routes SHALL be ordered ahead of billed
+SHALL be stated on a regenerated model that states none, and SHALL be compared
+with the served model on the patched candidate whenever the regenerated config
+contains the model, even when every trusted free route is explicitly stopped;
+empty restrictions or a set that is not a subset of the served model's SHALL
+fail the run. Restored free routes SHALL be ordered ahead of billed
 routes for ordinary failover while preserving their existing priority ties and relative rank. Literal deployment header values SHALL NOT be
 copied because they may be credential material; operators must use
 `env:`/`file:` references. When the export contains no importable models,
 the empty-catalog failure SHALL be evaluated only after overlay and trusted
 restoration.
 
-If a trusted free route conflicts with a regenerated route identity or no
-eligible same-version free route survives and the loss is not an explicit
-config stop, import SHALL fail before writing the output configuration. A
-credential disabled in the regenerated config or a deployment expiry in the
-regenerated config is an explicit stop and SHALL NOT be reactivated. Such a
+Regeneration SHALL repair first and judge the patched candidate second. The
+importer SHALL state a served header, key restriction or credential row that a
+regenerated leg or model lacks, and SHALL clone a trusted free route the
+candidate dropped; a leg the candidate already carries SHALL be left as
+regeneration wrote it, because a declared site rule owns the class, credential
+and address of a leg it names and rewrites them after the import, so the same
+difference before the rules run may be the rule's input. `llmux-import
+--verify-trusted` SHALL then read the candidate the patch stage produced and
+apply the refusals to those bytes: a trusted free route whose upstream identity,
+billing class, base address, credential or header value differs from the served
+copy, and a model left without any eligible same-version free route, SHALL fail
+the run, and the verification SHALL write nothing. The scheduled prune SHALL
+run that verification between the site patch and the hold, so a declared rule
+that restores the served class or identity passes and one that leaves another
+supply in place does not. A
+credential disabled in the patched config or a deployment expiry in the
+patched config is an explicit stop and SHALL NOT be reactivated. Such a
 stopped trusted deployment SHALL NOT be reinserted or header-reconciled; the
 regenerated route state, including an intentionally changed or removed
 header, remains authoritative. Names in the dead-route exclusion list SHALL
-NOT count as same-version evidence through trusted aliases. Repeated
+NOT count as same-version evidence through trusted aliases. A declared expiry
+or a parked supply SHALL NOT count as a lost route. Repeated
 regeneration using the previous output as the next trusted config SHALL be
 byte-for-byte idempotent.
 
@@ -1185,9 +1200,11 @@ validation, with free capacity ordered ahead of billed capacity.
 
 #### Scenario: Unsafe regeneration fails closed
 
-WHEN regeneration would drop such a model or a regenerated deployment id
-conflicts with the trusted free route's upstream identity
-THEN import fails and writes no regressed output configuration.
+WHEN regeneration would drop such a model, a regenerated deployment id
+conflicts with the trusted free route's upstream identity, or a declared rule
+leaves the patched candidate with a route carrying another supply
+THEN the post-patch verification fails the run before the hold and the swap,
+and writes no serving configuration.
 
 #### Scenario: Intentional stop stays stopped
 
