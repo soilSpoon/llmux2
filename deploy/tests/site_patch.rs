@@ -198,7 +198,10 @@ fn the_box_append_when_the_wo312_anchor_is_missing_is_refused() {
     ));
     let before = fixture.config_text();
     let output = fixture.run();
-    assert_rejected(&output, "anchor model deepseek-v4.1-flash-1017-1 is not in the candidate");
+    assert_rejected(
+        &output,
+        "anchor model deepseek-v4.1-flash-1017-1 is not in the candidate",
+    );
     assert_eq!(
         fixture.config_text(),
         before,
@@ -242,7 +245,6 @@ fn a_patch_entry_that_puts_a_key_in_a_header_is_refused() {
         "the refusal must not echo the header value: {error}"
     );
 }
-
 
 #[test]
 fn an_id_under_another_model_may_not_move() {

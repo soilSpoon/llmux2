@@ -125,7 +125,11 @@ fn refuse_secret_fields(model: &str, id: &str, deployment: &toml::Value) -> Resu
         if lower != "headers" {
             continue;
         }
-        for name in value.as_table().into_iter().flat_map(|headers| headers.keys()) {
+        for name in value
+            .as_table()
+            .into_iter()
+            .flat_map(|headers| headers.keys())
+        {
             let name = name.to_ascii_lowercase();
             if SECRET_HEADERS.contains(&name.as_str()) {
                 return Err(format!(
