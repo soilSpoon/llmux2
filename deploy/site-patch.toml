@@ -1196,7 +1196,9 @@ host_marker = "morphllm"
 free_only = true
 
 # (t) lane expiries: deployment id -> RFC3339, and parked ids. A past date or
-# a parked id is stamped with parked_expires_at so it stays parked.
+# a parked id is stamped with parked_expires_at so it stays parked. These two
+# tables are the box's lane-expiries.toml carried verbatim (same 9 ids, same
+# dates, same 3 parked ids); a site installs this file and deletes that helper.
 [expiries]
 "packet-qwen2-5-1-5b-instruct" = "2026-12-16T23:59:59Z"
 "packet-deepseek-v4-1-flash-1017" = "2026-12-16T23:59:59Z"

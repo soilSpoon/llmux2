@@ -660,6 +660,13 @@ The wrapper then:
   anchor model must exist; the helper skipped a missing anchor with `exit 0`,
   and this stage is a hard error instead. `schema_version = 1` with no
   `[[patch]]` entries is still a valid no-op, but the file itself is required.
+  The `[expiries]` and `[parked]` tables are the box's separate
+  `lane-expiries.toml` carried verbatim: the same 9 deployment ids, the same
+  RFC3339 dates and the same 3 parked ids. The rule is unchanged — a date that
+  has passed, or a parked id, is stamped `1970-01-01T00:00:00Z`; a future date
+  is written as itself; an id the candidate no longer serves is a warning.
+  That file therefore has no reader in the tracked flow: a site installs this
+  `site-patch.toml` and deletes `lane-expiries.toml`.
   Parity with the helper is compared on parsed TOML, not bytes: the helper
   edited text, this stage re-emits the parsed document, so comments and
   layout change while every field does not. The differences are named in
@@ -722,6 +729,9 @@ script), `filter-export.py`'s three rules are the shipped
 `export-filter.toml` applied by `llmux2-deploy export-filter`, the disabled
 credentials from `apply-runtime-state.sh` are `disabled = true` entries in
 `site.toml`, and `sync-ci2-models.sh` is removed after its unit is stopped.
+`lane-expiries.toml` (installed 2026-12-27) is not a helper but loses its
+reader once `site-patch.toml` schema 2 is installed: its `[expiries]` and
+`[parked]` data is carried there verbatim, so the file goes after that install.
 The old helper is refused by name whatever its content, so it must actually
 go. Removing it, and stopping the keysync unit, changes nothing today, in
 this order:
