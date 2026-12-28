@@ -533,18 +533,24 @@ future-dated, back-dated, or short of the serving inventory. A
 retained snapshot is read only after those checks pass; the legacy transient
 is shredded on exit, so no path reuses it silently.
 
-**No producer ships in this repository.** The box's dump was a site-local
-`ExecStartPre` step plus untracked scripts; this release owns neither, so on
-that box regeneration stays stopped until a producer exists in tracked form.
-Nothing here restores OmniRoute, runs a container, or derives input from the
-gateway. `producer.env`, when present, only declares a site-local producer's
-prerequisites (`PRODUCER_CONTAINER`, `PRODUCER_IMAGE`, `PRODUCER_DB`,
-`PRODUCER_KEY`); the wrapper checks those declarations and produces nothing.
-Where no tracked producer exists, the run stops at the snapshot check or the
-manifest check and the unit's `OnFailure` alerts: that stop is the correct
-state, not a bypass. A raw dump is not a substitute for a snapshot: the
-importer needs the filtered export, which is why the old `filter-export.py`
-ran before it.
+**The producer's rules ship; the dump does not.** The box's dump step — open
+the OmniRoute database read-only, decrypt the `enc:v1:` fields with
+`STORAGE_ENCRYPTION_KEY`, print the rows — stays site-local, because it needs
+that container and that key. Everything after it is tracked here:
+`llmux2-deploy export-filter` applies `export-filter.toml` to the dump (drop
+the self-bridge node and connection, copy the approved Dahl key from the
+site's secret file, drop the ling-3 combo and its prefix mappings); with no
+`--rules` it reads `<root>/bin/export-filter.toml`, the copy a release
+installs beside the tools. `llmux2-deploy snapshot-record` writes
+`<snapshot>.manifest.json`. Both are rule files, not code: an id, a column or
+a secret path that moves is a data edit. Nothing here restores OmniRoute, runs a container, or derives input
+from the gateway. `producer.env`, when present, only declares a site-local
+producer's prerequisites (`PRODUCER_CONTAINER`, `PRODUCER_IMAGE`,
+`PRODUCER_DB`, `PRODUCER_KEY`); the wrapper checks those declarations and
+produces nothing. A raw dump is not a substitute for a snapshot: the importer
+needs the filtered export plus the manifest, so a site that has neither stops
+at the snapshot check or the manifest check and the unit's `OnFailure`
+alerts: that stop is the correct state, not a bypass.
 
 The wrapper then:
 
@@ -585,15 +591,14 @@ The wrapper then:
   stated rather than fixed. The scan knows the four hook names at any depth
   plus every top-level script, so a helper under another name in another
   subdirectory passes this check; the new wrapper still stops calling it, and
-  that limit stays stated. And `filter-export.py`'s three rules have no
-  tracked equivalent yet: the importer has no flag for them, and no
-  self-bridge blocks them, so its migration path is unproven. Prune runs no
-  filter either: the snapshot it consumes must already be the filter's
-  output, so a site with only a raw dump has no producer for the next
-  snapshot, and the run stops at the snapshot check by design. Because prune
-  never invokes the filter, no filter artifact exists to print a value; the
-  snapshot path's own no-echo tests cover what this wrapper does run. The
-  released wrapper executes no container step;
+  that limit stays stated. The filter's three rules do have a tracked
+  equivalent — `export-filter.toml`, applied by `llmux2-deploy export-filter`
+  — but this wrapper does not call it: the snapshot it consumes must already
+  be the filter's output plus a manifest, so a site with only a raw dump still
+  stops at the snapshot check by design. Because prune never invokes the
+  filter, no filter artifact exists to print a value; the filter's own
+  no-echo tests cover what it does run. The released wrapper executes no
+  container step;
 - requires `<snapshot>.manifest.json` beside the snapshot it will import and
   checks the statement before the import starts: `schema_version = 1`,
   `observed_at_unix`, `source`, and the models, deployments and credentials
@@ -646,14 +651,21 @@ The wrapper then:
   HTTP header, so an unlisted name can still carry a token. The contract is a
   declaration file, not a general HTTP surface: a deployment that needs
   per-request headers is outside what this check can promise.
-  `schema_version = 1` with no `[[patch]]` entries is a valid no-op, but the
-  file itself is required. The old `site-patch.py` found its insertion point
-  by a sibling deployment id; this contract anchors by model name and
-  `position` (`first` or `last`) instead, so the box's blocks need a
-  translation whose exact content is site data. A block that had to follow a
-  specific sibling leg cannot be expressed more narrowly than the head or
-  tail of its model, and only a run against the box's own candidate can
-  confirm the translated position. No translation is shipped here;
+  `schema_version = 2` is the regeneration rule set the box's `site-patch.py`
+  really applied: the tracked `site-patch.toml` declares every model,
+  provider, id and URL, and `llmux2-deploy site-patch` runs the rules in the
+  order the helper ran them — model shells, the per-model drops and
+  corrections, the document-level inserts, the deny and catch-all rules, then
+  lane expiries and the vibe restore plus its second lane. A declaration's
+  anchor model must exist; the helper skipped a missing anchor with `exit 0`,
+  and this stage is a hard error instead. `schema_version = 1` with no
+  `[[patch]]` entries is still a valid no-op, but the file itself is required.
+  Parity with the helper is compared on parsed TOML, not bytes: the helper
+  edited text, this stage re-emits the parsed document, so comments and
+  layout change while every field does not. The differences are named in
+  `REPORT.md`; the one worth knowing here is the helper's vibe-clone regex,
+  which lacked a multiline flag and so never matched its `priority` line: the
+  clone keeps the primary's priority instead of rewriting it;
 - passes the deployed slot's own `--listen` address read back from
   `active.json` (deploy rejects a regenerated config on a different port);
 - removes only the stale candidate config — the shared `~/llmux2/secrets/`
@@ -694,26 +706,25 @@ producer, or the filter. That gate is deliberately left to a human: this
 wrapper never supplies an acknowledgement, so a regenerated catalog whose
 billing classes drift from the served slot stops here for a person to
 acknowledge, and a weekly unit that finds 127 drifts keeps failing until
-someone does. This repository ships no producer: if the snapshot or its
-manifest is absent or stale, the run fails closed, and a site without a
-tracked producer stays stopped.
+someone does. This repository ships the producer's post-dump rules, not the
+dump step itself: if the snapshot or its manifest is absent or stale, the
+run fails closed, and a site whose producer writes neither stays stopped.
 
 **Deployment prerequisite.** The wrapper's hash, the manifest contract and
 `site-patch.toml` are all mandatory, so the weekly prune fails closed until
 (a) a release has installed `llmux2-prune.sh` and its `.sha256` sidecar via
-autodeploy, and (b) the operator has moved the untracked hooks into tracked
-data: `site-patch.py` blocks into `site-patch.toml`, `filter-export.py` rules
-into whatever tracked equivalent exists — its three rules have none yet, so
-that file has to stay until one is added — the disabled credentials from
-`apply-runtime-state.sh` into `site.toml` as `disabled = true`, and
-`sync-ci2-models.sh` removed after its unit is stopped. One rule in
-`site-patch.py` has no equivalent either: its (v) and (v2) blocks keep the
-`vibe/*` models free, and the 13 `upstream-mistral-vibe` legs are free today
-only because of them. `site-patch.toml` inserts a new deployment; it may not
-rewrite an existing leg's class (a rewrite is refused, and
-`an_existing_leg_may_not_be_rewritten` pins that), so a site that migrates
-`site-patch.py` without translating that rule loses 13 free legs to the
-billing gate. Losing those steps changes nothing today, in this order:
+autodeploy, and (b) the operator has removed the four untracked hooks and
+declared what replaces them: `site-patch.py`'s blocks are the shipped
+`site-patch.toml` (`schema_version = 2`, including its `(v)`/`(v2)` rule that
+keeps the `vibe/*` models free — the 13 `upstream-mistral-vibe` legs stay free
+because `[[vibe]]` and `[vibe.lane2]` carry that rule, not because of the old
+script), `filter-export.py`'s three rules are the shipped
+`export-filter.toml` applied by `llmux2-deploy export-filter`, the disabled
+credentials from `apply-runtime-state.sh` are `disabled = true` entries in
+`site.toml`, and `sync-ci2-models.sh` is removed after its unit is stopped.
+The old helper is refused by name whatever its content, so it must actually
+go. Removing it, and stopping the keysync unit, changes nothing today, in
+this order:
 
 - `apply-runtime-state.sh` re-applied `disabled` on
   `upstream-2dde6243-21b6-42a1-8d53-459cb5025603` and

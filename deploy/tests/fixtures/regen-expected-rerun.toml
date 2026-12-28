@@ -1,0 +1,1962 @@
+[server]
+listen = "127.0.0.1:8090"
+deny = [
+    "some-other-model",
+    "mistral-nemo",
+]
+
+[[credentials]]
+id = "apinex-key"
+key = "file:/secrets/apinex.key"
+kind = "api_key"
+provider = "openai_compat"
+allowed_upstream_models = ["free/deepseek-v4-flash-0731", "free/deepseek-v4-pro-0813", "free/deepseek-v4.1-flash", "free/gpt-6-luna", "free/glm-5.3-flash", "free/glm-5.3", "free/gemini-3.8-flash", "free/mimo-v2.6-pro", "free/mimo-v2.6-flash", "free/gemini-3.1-pro", "free/claude-sonnet-4.6", "free/claude-opus-4.6", "free/gemini-4-hydrogen", "free/hy4", "free/hy4-flash", "free/minimax-m3.1-flash", "free/kimi-k3", "free/kimi-k2.8", "free/minimax-m3", "free/qwen-3.8-max", "free/muse-spark-1.3", "free/glm-5.3-flashx", "free/drex-v2.0"]
+
+[[credentials]]
+id = "numes-free"
+key = "file:/secrets/numes.key"
+kind = "api_key"
+provider = "openai_compat"
+allowed_upstream_models = ["deepseek/deepseek-v4.1-flash:free", "moonshotai/kimi-k3.1-pro:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "z-ai/glm-5.3-flash:free", "z-ai/glm-5.3:free"]
+
+[[credentials]]
+id = "opendesign-key"
+key = "file:/secrets/opendesign.key"
+kind = "api_key"
+provider = "openai_compat"
+allowed_upstream_models = ["glm-5.4", "hy4-flash", "deepseek-v4.1-flash", "claude-sonnet-5.5", "claude-haiku-5.5", "glm-5.3-flash", "minimax-m3.1-flash", "deepseek-v4-flash", "deepseek-v4-flash-0731"]
+
+[[credentials]]
+id = "openrouter-key"
+disabled = true
+key = "file:/secrets/openrouter.key"
+kind = "api_key"
+provider = "openai_compat"
+
+[[credentials]]
+id = "upstream-keep"
+key = "file:/secrets/keep.key"
+kind = "api_key"
+provider = "openai_compat"
+
+[[credentials]]
+id = "freellmapi"
+key = "file:/secrets/freellmapi.key"
+kind = "api_key"
+provider = "openai_compat"
+
+[[server.key_policies]]
+key = "ci-2"
+free_only = true
+[[server.key_policies]]
+key = "probe"
+free_only = true
+[[credentials]]
+id = "freemodel"
+key = "file:/home/opc/llmux2/secrets/freemodel.key"
+kind = "api_key"
+provider = "openai_compat"
+disabled = true
+
+[[credentials]]
+id = "deepai-code-free"
+key = "file:/home/opc/llmux2/secrets/deepai-code.key"
+kind = "api_key"
+provider = "deepai_code"
+
+[[credentials]]
+id = "tokenrouter"
+key = "file:/home/opc/llmux2/secrets/tokenrouter.key"
+kind = "api_key"
+provider = "openai_compat"
+allowed_upstream_models = ["deepseek/deepseek-v4.1-flash-1017-free"]
+
+[[credit_pools]]
+name = "opendesign-coding"
+budget_micros = 45000000000
+reserve_micros_per_request = 500000
+reset_at = 2026-12-16T17:31:55Z
+valid_until = 2026-12-16T17:31:00Z
+
+[[shared_quotas]]
+name = "freemodel-free"
+rpm = 60
+tpm = 100000
+
+[[shared_quotas]]
+name = "apinex-free"
+rpm = 15
+
+[[shared_quotas]]
+name = "numes-free"
+rpm = 15
+
+[[models]]
+name = "*"
+exclude = [
+    "factory/*",
+    "some-other-model",
+    "mistral-nemo",
+]
+
+[[models.deployments]]
+id = "fallback-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+upstream_model = "vendor/fallback"
+billing = "free"
+
+[[models.deployments]]
+id = "omniroute-fallback-deepseek-v4-flash"
+priority = 2
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models]]
+name = "numes-bare"
+
+[[models.deployments]]
+id = "numes-bare-0"
+base_url = "https://api.numes.ai/v1"
+credential = "openai-compatible-chat-0b6c1a52-4f5e-4a44-9d1a-000000000001"
+billing = "free"
+upstream_model = "deepseek/deepseek-v4.1-flash"
+
+[[models.deployments]]
+id = "numes-bare-sibling-0"
+base_url = "https://api.numes.ai/v1"
+credential = "openai-compatible-chat-0b6c1a52-4f5e-4a44-9d1a-000000000001"
+billing = "free"
+upstream_model = "vendor-one/tool-x"
+
+[[models]]
+name = "openai-compatible-chat-0b6c1a52-4f5e-4a44-9d1a-000000000001/vendor-one/tool-x"
+
+[[models.deployments]]
+id = "numes-sibling-0"
+provider = "openai_compat"
+base_url = "https://example.invalid/v1"
+billing = "free"
+upstream_model = "vendor-one/tool-x"
+
+[[models]]
+name = "claude-opus-5.5"
+aliases = [
+    "keep-me",
+    "factory/claude-opus-5-5",
+    "factory/claude-opus-5-5-fast",
+    "factory/claude-opus-5-5-fast-high",
+    "factory/claude-opus-5-5-fast-low",
+    "factory/claude-opus-5-5-fast-medium",
+    "factory/claude-opus-5-5-fast-xhigh",
+    "factory/claude-opus-5-5-high",
+    "factory/claude-opus-5-5-low",
+    "factory/claude-opus-5-5-medium",
+    "factory/claude-opus-5-5-xhigh",
+]
+
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-opus-5-5"
+priority = 7
+shared_quota = "freemodel-free"
+upstream_model = "claude-opus-5-5"
+[[models.deployments]]
+id = "identity-same-0"
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-keep"
+billing = "billed"
+upstream_model = "claude-opus-5-5"
+
+[[models]]
+name = "expired-keep"
+
+[[models.deployments]]
+id = "expired-keep-ok"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/fine"
+
+[[models.deployments]]
+id = "expired-keep-ok"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/fine"
+
+[[models]]
+name = "antigravity/claude-opus-4-6-thinking"
+
+[[models]]
+name = "antigravity/claude-sonnet-4-6"
+
+[[models]]
+name = "claude-fable-5"
+aliases = [
+    "keep-me",
+    "factory/claude-fable-5",
+    "factory/claude-fable-5-high",
+    "factory/claude-fable-5-low",
+    "factory/claude-fable-5-medium",
+    "factory/claude-fable-5-xhigh",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-fable-5"
+priority = 7
+shared_quota = "freemodel-free"
+upstream_model = "claude-fable-5"
+[[models]]
+name = "claude-fable-5.1"
+aliases = [
+    "keep-me",
+    "factory/claude-fable-5.1",
+    "factory/claude-fable-5-1",
+    "factory/claude-fable-5.1-high",
+    "factory/claude-fable-5.1-low",
+    "factory/claude-fable-5.1-medium",
+    "factory/claude-fable-5.1-xhigh",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-fable-5-1"
+priority = 7
+shared_quota = "freemodel-free"
+upstream_model = "claude-fable-5-1"
+[[models.deployments]]
+base_url = "https://api.cantrustai.xyz/v1"
+billing = "free"
+credential = "cantrustai"
+id = "cantrust-anthropic-claude-fable-5-1"
+priority = 0
+timeout_ms = 120000
+upstream_model = "anthropic/claude-fable-5.1"
+[[models]]
+name = "claude-fable-5.2"
+aliases = [
+    "keep-me",
+    "factory/claude-fable-5.2",
+    "factory/claude-fable-5-2",
+    "factory/claude-fable-5.2-high",
+    "factory/claude-fable-5.2-low",
+    "factory/claude-fable-5.2-medium",
+    "factory/claude-fable-5.2-xhigh",
+]
+
+[[models]]
+name = "claude-haiku-4.5"
+aliases = [
+    "keep-me",
+    "factory/claude-haiku-4-5",
+    "factory/claude-haiku-4-5-20251001",
+    "factory/factory/claude-haiku-4-5-20251001",
+    "factory/no-think/factory/claude-haiku-4-5-20251001",
+    "factory/claude-haiku-4-5-20251001-high",
+    "factory/claude-haiku-4-5-20251001-low",
+    "factory/claude-haiku-4-5-20251001-medium",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://api.cantrustai.xyz/v1"
+billing = "free"
+credential = "cantrustai"
+id = "cantrust-anthropic-claude-haiku-4-5"
+priority = 0
+timeout_ms = 120000
+upstream_model = "anthropic/claude-haiku-4.5"
+[[models]]
+name = "claude-haiku-5.5"
+aliases = [
+    "keep-me",
+    "factory/claude-haiku-5-5",
+    "factory/claude-haiku-5-5-high",
+    "factory/claude-haiku-5-5-low",
+    "factory/claude-haiku-5-5-medium",
+    "factory/claude-haiku-5-5-xhigh",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://amr-link.open-design.ai/v1"
+billing = "billed"
+credential = "opendesign-key"
+id = "opendesign-claude-haiku-5-5"
+priority = 1
+shared_quota = "opendesign-coding"
+upstream_model = "claude-haiku-5.5"
+[[models.deployments]]
+base_url = "https://api.deepai.org/deepai_code"
+billing = "free"
+credential = "deepai-code-free"
+id = "deepai-code-claude-haiku-5-5"
+max_context = 95000
+priority = 0
+timeout_ms = 120000
+upstream_model = "claude-haiku-5-5"
+# DeepAI on hold per user decision 2026-12-05; remove this line to re-enable
+expires_at = 2000-01-01T00:00:00Z
+
+[models.deployments.quota]
+rpm = 10
+
+[models.deployments.headers]
+x-deepai-code-theos = "7"
+[[models]]
+name = "claude-opus-4-7-factory"
+aliases = [
+    "keep-me",
+    "factory/claude-opus-4-7",
+]
+
+[[models]]
+name = "claude-opus-4.5"
+aliases = [
+    "keep-me",
+    "factory/claude-opus-4-5-20251101",
+    "factory/claude-opus-4-5-20251101-high",
+    "factory/claude-opus-4-5-20251101-low",
+    "factory/claude-opus-4-5-20251101-medium",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-opus-4-5"
+priority = 3
+shared_quota = "freemodel-free"
+upstream_model = "claude-opus-4-5"
+[[models]]
+name = "claude-opus-4.6"
+aliases = [
+    "keep-me",
+    "factory/claude-opus-4-6",
+    "factory/claude-opus-4-6-high",
+    "factory/claude-opus-4-6-low",
+    "factory/claude-opus-4-6-medium",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-claude-opus-4-6"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/claude-opus-4.6"
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-opus-4-6"
+priority = 3
+shared_quota = "freemodel-free"
+upstream_model = "claude-opus-4.6"
+[[models]]
+name = "claude-opus-4.7"
+aliases = [
+    "keep-me",
+    "factory/claude-opus-4-7-high",
+    "factory/claude-opus-4-7-low",
+    "factory/claude-opus-4-7-medium",
+    "factory/claude-opus-4-7-xhigh",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-opus-4-7"
+priority = 3
+shared_quota = "freemodel-free"
+upstream_model = "claude-opus-4.7"
+[[models]]
+name = "claude-opus-4.8"
+aliases = [
+    "keep-me",
+    "factory/claude-opus-4-8",
+    "factory/factory/claude-opus-4-8",
+    "factory/claude-opus-4-8-fast",
+    "factory/claude-opus-4-8-fast-high",
+    "factory/claude-opus-4-8-fast-low",
+    "factory/claude-opus-4-8-fast-medium",
+    "factory/claude-opus-4-8-fast-xhigh",
+    "factory/claude-opus-4-8-high",
+    "factory/claude-opus-4-8-low",
+    "factory/claude-opus-4-8-medium",
+    "factory/claude-opus-4-8-xhigh",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-opus-4-8"
+priority = 3
+shared_quota = "freemodel-free"
+upstream_model = "claude-opus-4.8"
+[[models]]
+name = "claude-opus-5"
+aliases = [
+    "keep-me",
+    "factory/claude-opus-5",
+    "factory/claude-opus-5-fast",
+    "factory/claude-opus-5-fast-high",
+    "factory/claude-opus-5-fast-low",
+    "factory/claude-opus-5-fast-medium",
+    "factory/claude-opus-5-fast-xhigh",
+    "factory/claude-opus-5-high",
+    "factory/claude-opus-5-low",
+    "factory/claude-opus-5-medium",
+    "factory/claude-opus-5-xhigh",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-opus-5"
+priority = 7
+shared_quota = "freemodel-free"
+upstream_model = "claude-opus-5"
+[[models]]
+name = "claude-sonnet-4.5"
+aliases = [
+    "keep-me",
+    "factory/claude-sonnet-4-5",
+    "factory/claude-sonnet-4-5-20250929",
+    "factory/claude-sonnet-4-5-20250929-high",
+    "factory/claude-sonnet-4-5-20250929-low",
+    "factory/claude-sonnet-4-5-20250929-medium",
+]
+
+[[models]]
+name = "claude-sonnet-4.6"
+aliases = [
+    "keep-me",
+    "factory/claude-sonnet-4-6",
+    "factory/claude-sonnet-4-6-high",
+    "factory/claude-sonnet-4-6-low",
+    "factory/claude-sonnet-4-6-medium",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-claude-sonnet-4-6"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/claude-sonnet-4.6"
+[[models]]
+name = "claude-sonnet-5"
+aliases = [
+    "keep-me",
+    "factory/claude-sonnet-5",
+    "factory/claude-sonnet-5-high",
+    "factory/claude-sonnet-5-low",
+    "factory/claude-sonnet-5-medium",
+    "factory/claude-sonnet-5-xhigh",
+]
+
+[[models]]
+name = "claude-sonnet-5.5"
+aliases = [
+    "keep-me",
+    "factory/claude-sonnet-5-5",
+    "factory/claude-sonnet-5-5-high",
+    "factory/claude-sonnet-5-5-low",
+    "factory/claude-sonnet-5-5-medium",
+    "factory/claude-sonnet-5-5-xhigh",
+]
+
+
+
+[[models.deployments]]
+base_url = "https://freemodel.in/v1"
+billing = "free"
+credential = "freemodel"
+id = "freemodel-claude-sonnet-5-5"
+priority = 7
+shared_quota = "freemodel-free"
+upstream_model = "claude-sonnet-5-5"
+[[models]]
+name = "qwen3.8-27b"
+aliases = [
+    "keep-me",
+    "groq/qwen3.8-27b",
+    "groq/qwen/qwen3.8-27b",
+]
+
+[[models.deployments]]
+base_url = "https://api.groq.com/openai/v1"
+billing = "free"
+credential = "groq-key"
+id = "groq-qwen3-8-27b"
+priority = 0
+upstream_model = "qwen/qwen3.8-27b"
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-qwen3-8-27b"
+priority = 0
+upstream_model = "qwen3.8-27b"
+[[models.deployments]]
+id = "qwen3.8-27b-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "glm-5.3-flash"
+aliases = [
+    "keep-me",
+    "factory/glm-5.3-flash",
+]
+
+[[models.deployments]]
+base_url = "https://amr-link.open-design.ai/v1"
+billing = "billed"
+credential = "opendesign-key"
+id = "opendesign-glm-5-3-flash"
+priority = 5
+shared_quota = "opendesign-coding"
+upstream_model = "glm-5.3-flash"
+[[models.deployments]]
+base_url = "https://api.numes.ai/api/v1"
+billing = "free"
+credential = "numes-free"
+id = "numes-free-glm-5-3-flash"
+priority = 3
+shared_quota = "numes-free"
+timeout_ms = 120000
+upstream_model = "z-ai/glm-5.3-flash:free"
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-glm-5-3-flash"
+priority = 2
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/glm-5.3-flash"
+[[models.deployments]]
+base_url = "https://integrate.api.nvidia.com/v1"
+billing = "free"
+credential = "nvidia-key"
+id = "nvidia-nim-z-ai-glm-5-3-flash"
+priority = 0
+upstream_model = "z-ai/glm-5.3-flash"
+[[models.deployments]]
+id = "glm-5.3-flash-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "gemma-4-26b-a4b-it"
+
+
+
+[[models.deployments]]
+base_url = "https://openrouter.ai/api/v1"
+billing = "free"
+credential = "openrouter-key"
+id = "openrouter-google-gemma-4-26b-a4b-it-free"
+priority = 0
+upstream_model = "google/gemma-4-26b-a4b-it:free"
+[[models]]
+name = "nemotron-3.5-super-vl"
+
+
+
+[[models.deployments]]
+base_url = "https://openrouter.ai/api/v1"
+billing = "free"
+credential = "openrouter-key"
+id = "openrouter-nvidia-nemotron-3-5-super-vl-free"
+priority = 0
+upstream_model = "nvidia/nemotron-3.5-super-vl:free"
+[[models]]
+name = "deepseek-v4.1-flash-1017"
+aliases = [
+    "keep-me",
+    "factory/deepseek-v4.1-flash-1017",
+]
+
+[[models.deployments]]
+id = "packet-deepseek-v4-1-flash-1017"
+expires_at = 1970-01-01T00:00:00Z
+priority = 0
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "tokenrouter-deepseek-v4-1-flash-1017-free"
+expires_at = 1970-01-01T00:00:00Z
+nonstream_max_output_tokens = 65536
+priority = 1
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "runcrate-deepseek-v4-1-flash-1017-free"
+priority = 2
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "alibaba-e521-deepseek-v4-flash-1017"
+priority = 3
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "deepseek-v4.1-flash-1017"
+
+[[models.deployments]]
+id = "alibaba-vibe-deepseek-v4-flash-1017"
+expires_at = 2000-01-01T00:00:00Z
+priority = 3
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "deepseek-v4.1-flash-1017"
+
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1017-1"
+priority = 3
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "omniroute-fallback-deepseek-v4.1-flash-1017"
+priority = 4
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1017-0"
+priority = 5
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1017-1"
+priority = 3
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/anchor"
+
+[[models]]
+name = "deepseek-v4.1-flash-1017-fast"
+
+
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "base1017-fast-alibaba-e521-deepseek-v4-flash-1017"
+priority = 6
+upstream_model = "deepseek-v4.1-flash-1017"
+[[models.deployments]]
+base_url = "https://api.runcrate.ai/v1"
+billing = "free"
+credential = "upstream-3c177a07-d98c-479b-abc0-723189c8bd34"
+id = "base1017-fast-runcrate-deepseek-v4-1-flash-1017-free"
+priority = 5
+strip_request_fields = ["seed", "user", "safety_identifier", "reasoning.effort"]
+timeout_ms = 120000
+upstream_model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+[[models.deployments]]
+base_url = "https://api.tokenrouter.com/v1"
+billing = "free"
+credential = "tokenrouter"
+id = "base1017-fast-tokenrouter-deepseek-v4-1-flash-1017-free"
+expires_at = 1970-01-01T00:00:00Z
+nonstream_max_output_tokens = 65536
+priority = 4
+strip_request_fields = ["seed", "user", "safety_identifier", "reasoning.effort"]
+timeout_ms = 120000
+upstream_model = "deepseek/deepseek-v4.1-flash-1017-free"
+[[models.deployments]]
+base_url = "https://api.packet.ai/v1"
+billing = "free"
+credential = "packet-key"
+id = "base1017-fast-packet-deepseek-v4-1-flash-1017"
+expires_at = 1970-01-01T00:00:00Z
+priority = 3
+strip_request_fields = ["seed", "user", "safety_identifier", "reasoning.effort"]
+timeout_ms = 120000
+upstream_model = "deepseek-ai-deepseek-v4-1-flash-1017"
+[[models]]
+name = "deepseek-v4.1-flash-1017-ultrafast"
+
+
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "base1017-ultrafast-alibaba-e521-deepseek-v4-flash-1017"
+priority = 6
+upstream_model = "deepseek-v4.1-flash-1017"
+[[models.deployments]]
+base_url = "https://api.runcrate.ai/v1"
+billing = "free"
+credential = "upstream-3c177a07-d98c-479b-abc0-723189c8bd34"
+id = "base1017-ultrafast-runcrate-deepseek-v4-1-flash-1017-free"
+priority = 5
+strip_request_fields = ["seed", "user", "safety_identifier", "reasoning.effort"]
+timeout_ms = 120000
+upstream_model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+[[models.deployments]]
+base_url = "https://api.tokenrouter.com/v1"
+billing = "free"
+credential = "tokenrouter"
+id = "base1017-ultrafast-tokenrouter-deepseek-v4-1-flash-1017-free"
+expires_at = 1970-01-01T00:00:00Z
+nonstream_max_output_tokens = 65536
+priority = 4
+strip_request_fields = ["seed", "user", "safety_identifier", "reasoning.effort"]
+timeout_ms = 120000
+upstream_model = "deepseek/deepseek-v4.1-flash-1017-free"
+[[models.deployments]]
+base_url = "https://api.packet.ai/v1"
+billing = "free"
+credential = "packet-key"
+id = "base1017-ultrafast-packet-deepseek-v4-1-flash-1017"
+expires_at = 1970-01-01T00:00:00Z
+priority = 3
+strip_request_fields = ["seed", "user", "safety_identifier", "reasoning.effort"]
+timeout_ms = 120000
+upstream_model = "deepseek-ai-deepseek-v4-1-flash-1017"
+[[models]]
+name = "deepseek-v4.1-flash"
+aliases = [
+    "keep-me",
+    "factory/deepseek-v4.1-flash",
+]
+
+[[models.deployments]]
+base_url = "https://api.numes.ai/api/v1"
+billing = "free"
+credential = "numes-free"
+id = "numes-free-deepseek-v4-1-flash"
+priority = 3
+shared_quota = "numes-free"
+timeout_ms = 120000
+upstream_model = "deepseek/deepseek-v4.1-flash:free"
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-deepseek-v4-1-flash"
+priority = 2
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/deepseek-v4.1-flash"
+
+# WO-OPENDESIGN-MAX-20261203: unlimited 3, active until 2026-12-11T14:59:59Z;
+# the date now lives in lane-expiries.toml (past => stamped 1970), rollback is
+# `disabled` plus a past expiry.
+# expires_at is a bare TOML datetime. Legs carry no provider (the credential has it).
+[[models.deployments]]
+id = "opendesign-deepseek-v4-1-flash"
+expires_at = 1970-01-01T00:00:00Z
+credential = "opendesign-key"
+base_url = "https://amr-link.open-design.ai/v1"
+upstream_model = "deepseek-v4.1-flash"
+billing = "free"
+priority = 0
+[[models.deployments]]
+id = "deepseek-v4.1-flash-1"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "morph-dsv41flash"
+
+[[models]]
+name = "deepseek-v4-flash-0731"
+aliases = [
+    "keep-me",
+    "factory/deepseek-v4-flash-0731",
+]
+
+[[models.deployments]]
+base_url = "https://amr-link.open-design.ai/v1"
+billing = "billed"
+credential = "opendesign-key"
+id = "opendesign-deepseek-v4-flash-0731"
+priority = 3
+shared_quota = "opendesign-coding"
+upstream_model = "deepseek-v4-flash-0731"
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-deepseek-v4-flash-0731"
+priority = 2
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/deepseek-v4-flash-0731"
+[[models.deployments]]
+id = "deepseek-v4-flash-0731-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "gpt-6-luna"
+aliases = [
+    "keep-me",
+    "factory/gpt-6-luna",
+    "factory/gpt-6-luna-fast",
+]
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-gpt-6-luna"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/gpt-6-luna"
+[[models.deployments]]
+id = "gpt-6-luna-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "minimax-m3.1-flash"
+aliases = [
+    "keep-me",
+    "factory/minimax-m3.1-flash",
+]
+
+[[models.deployments]]
+base_url = "https://amr-link.open-design.ai/v1"
+billing = "billed"
+credential = "opendesign-key"
+id = "opendesign-minimax-m3-1-flash"
+priority = 2
+shared_quota = "opendesign-coding"
+upstream_model = "minimax-m3.1-flash"
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-minimax-m3-1-flash"
+priority = 1
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/minimax-m3.1-flash"
+[[models.deployments]]
+base_url = "https://api.packet.ai/v1"
+billing = "free"
+credential = "packet-key"
+id = "packet-minimax-m3-1-flash"
+expires_at = 1970-01-01T00:00:00Z
+priority = 0
+strip_request_fields = ["seed", "user", "safety_identifier", "reasoning.effort"]
+timeout_ms = 120000
+upstream_model = "minimaxai-minimax-m3-1-flash"
+[[models.deployments]]
+id = "minimax-m3.1-flash-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "deepseek-v4-pro-0813"
+aliases = [
+    "keep-me",
+    "cfp/deepseek-ai/deepseek-v4-pro-0813",
+    "cfpd/deepseek-ai/deepseek-v4-pro-0813",
+]
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-deepseek-v4-pro-0813"
+priority = 2
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/deepseek-v4-pro-0813"
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-deepseek-v4-pro-0813"
+priority = 0
+upstream_model = "deepseek-v4-pro-0813"
+[[models.deployments]]
+id = "deepseek-v4-pro-0813-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "kimi-k2.7-code"
+aliases = [
+    "keep-me",
+    "factory/kimi-k2.7-code",
+]
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-kimi-k2-7-code"
+priority = 0
+upstream_model = "kimi-k2.7-code"
+[[models.deployments]]
+id = "kimi-k2.7-code-0"
+priority = 1
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models]]
+name = "glm-5.3"
+
+
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-glm-5-3"
+priority = 0
+upstream_model = "glm-5.3"
+[[models]]
+name = "vibe/zai-glm-5-3"
+aliases = [
+    "glm-5.3",
+]
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-glm-5-3"
+priority = 3
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/glm-5.3"
+[[models.deployments]]
+base_url = "https://api.runcrate.ai/v1"
+billing = "free"
+credential = "upstream-3c177a07-d98c-479b-abc0-723189c8bd34"
+id = "runcrate-glm-5-3-free"
+priority = 1
+strip_request_fields = ["seed", "user", "safety_identifier", "reasoning.effort"]
+timeout_ms = 120000
+upstream_model = "zai-org/GLM-5.3"
+[[models.deployments]]
+base_url = "https://api.numes.ai/api/v1"
+billing = "free"
+credential = "numes-free"
+id = "numes-free-glm-5-3"
+priority = 2
+shared_quota = "numes-free"
+timeout_ms = 120000
+upstream_model = "z-ai/glm-5.3:free"
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-vibe-zai-glm-5-3"
+priority = 0
+upstream_model = "glm-5.3"
+[[models.deployments]]
+id = "vibe/zai-glm-5-3-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias-any"
+
+[[models.deployments]]
+id = "vibe-zai-glm-5-3-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-zai-glm-5-3"
+
+[[models.deployments]]
+id = "vibe-zai-glm-5-3-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-zai-glm-5-3"
+
+[[models]]
+name = "vibe/zai-glm-latest"
+
+
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-vibe-zai-glm-latest"
+priority = 0
+upstream_model = "glm-5.3"
+[[models]]
+name = "vibe/zai-glm-5-2"
+
+
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-vibe-zai-glm-5-2"
+priority = 0
+upstream_model = "glm-5.2"
+[[models]]
+name = "vibe/zai-glm-5.3-flash"
+
+[[models.deployments]]
+base_url = "https://integrate.api.nvidia.com/v1"
+billing = "free"
+credential = "nvidia-key"
+id = "nvidia-vibe-zai-glm-5-3-flash"
+priority = 0
+upstream_model = "z-ai/glm-5.3-flash"
+[[models.deployments]]
+id = "vibe-zai-glm-5.3-flash-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-zai-glm-5.3-flash"
+
+[[models.deployments]]
+id = "vibe-zai-glm-5.3-flash-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-zai-glm-5.3-flash"
+
+[[models]]
+name = "vibe/deepseek-v4-flash-1017"
+
+
+
+[[models]]
+name = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/deepseek-v4-flash-1017"
+
+
+
+[[models]]
+name = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/glm-5-2"
+aliases = [
+    "keep-me",
+    "glm-5.2",
+    "cfp/zai-org/glm-5.2",
+    "cfpd/zai-org/glm-5.2",
+]
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-e521-glm-5-2"
+priority = 0
+upstream_model = "glm-5.2"
+[[models.deployments]]
+id = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/glm-5-2-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "openai-compatible-chat-e5216e74-76cb-4c1c-b0d2-f63cf7d3c1c6/zai-glm-5-2"
+
+
+
+[[models.deployments]]
+base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+billing = "free"
+credential = "alibaba-key"
+id = "alibaba-e521-zai-glm-5-2"
+priority = 0
+upstream_model = "glm-5.2"
+[[models]]
+name = "openai-compatible-chat-2e133c3b-cc87-43c0-82c4-fec1381c4e1c/inclusionai/ling-3.2-flash:free"
+
+
+
+[[models.deployments]]
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+billing = "free"
+credential = "kilo-key"
+id = "kilo-inclusionai-ling-3-2-flash-free"
+priority = 0
+upstream_model = "inclusionai/ling-3.2-flash:free"
+[[models]]
+name = "north-mini-code"
+
+
+
+[[models.deployments]]
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+billing = "free"
+credential = "kilo-key"
+id = "kilo-cohere-north-mini-code-free"
+priority = 0
+upstream_model = "cohere/north-mini-code:free"
+[[models]]
+name = "kilo/cohere/north-mini-code:free"
+
+
+
+[[models.deployments]]
+base_url = "https://ai-gateway.kilo.ai/api/v1"
+billing = "free"
+credential = "kilo-key"
+id = "kilo-cohere-north-mini-code-free-2"
+priority = 0
+upstream_model = "cohere/north-mini-code:free"
+[[models]]
+name = "nemotron-3-ultra-550b-a55b"
+
+[[models.deployments]]
+id = "omniroute-fallback-nemotron-3-ultra-550b-a55b"
+priority = 2
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "numes-free-nemotron-3-ultra-550b-a55b"
+priority = 0
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/require"
+
+[[models]]
+name = "gemini-4-hydrogen"
+aliases = [
+    "keep-me",
+    "factory/gemini-4-hydrogen",
+]
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-gemini-4-hydrogen"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/gemini-4-hydrogen"
+[[models.deployments]]
+id = "gemini-4-hydrogen-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "hy4"
+
+
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-hy4"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/hy4"
+[[models]]
+name = "hy4-flash:free"
+
+
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-hy4-flash"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/hy4-flash"
+[[models]]
+name = "gemini-3.8-flash"
+
+
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-gemini-3-8-flash"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/gemini-3.8-flash"
+[[models]]
+name = "mimo-v2.6-pro"
+
+
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-mimo-v2-6-pro"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/mimo-v2.6-pro"
+[[models]]
+name = "mimo-v2.6-flash"
+
+
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-mimo-v2-6-flash"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/mimo-v2.6-flash"
+[[models]]
+name = "gemini-3.1-pro-preview"
+
+
+
+[[models.deployments]]
+base_url = "https://api.apinex.bond/v1"
+billing = "free"
+credential = "apinex-key"
+id = "apinex-free-gemini-3-1-pro"
+priority = 0
+shared_quota = "apinex-free"
+timeout_ms = 120000
+upstream_model = "free/gemini-3.1-pro"
+[[models]]
+name = "deepseek-v4-flash"
+
+
+[[models.deployments]]
+base_url = "https://amr-link.open-design.ai/v1"
+billing = "billed"
+credential = "opendesign-key"
+id = "opendesign-deepseek-v4-flash"
+priority = 1
+shared_quota = "opendesign-coding"
+upstream_model = "deepseek-v4-flash"
+[[models]]
+name = "mistral-large-4"
+aliases = [
+    "keep-me",
+    "factory/mistral-large-4",
+]
+
+[[models.deployments]]
+id = "nvidia-mistral-large-4-free"
+priority = 0
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "mistral-large-4-0"
+priority = 1
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models.deployments]]
+id = "omniroute-fallback-mistral-large-4"
+priority = 2
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/field"
+
+[[models]]
+name = "morph-tiers"
+
+[[models.deployments]]
+id = "morph-leg-0"
+priority = 1
+provider = "openai_compat"
+base_url = "https://api.morphllm.example/v1"
+billing = "free"
+upstream_model = "vendor/morph"
+
+[[models.deployments]]
+id = "plain-leg-0"
+priority = 0
+provider = "openai_compat"
+base_url = "https://plain.example/v1"
+billing = "free"
+upstream_model = "vendor/plain"
+
+[[models]]
+name = "codestral-2508"
+aliases = [
+    "keep-me",
+    "factory/codestral-2508",
+]
+
+[[models.deployments]]
+id = "codestral-2508-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "gemini-3-flash"
+aliases = [
+    "keep-me",
+    "factory/gemini-3-flash-preview",
+]
+
+[[models.deployments]]
+id = "gemini-3-flash-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "gemini-3.7-flash"
+aliases = [
+    "keep-me",
+    "factory/gemini-3.7-flash",
+]
+
+[[models.deployments]]
+id = "gemini-3.7-flash-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "gemini-4-carbon"
+aliases = [
+    "keep-me",
+    "factory/gemini-4-carbon",
+]
+
+[[models.deployments]]
+id = "gemini-4-carbon-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "kimi-k3.1-pro"
+aliases = [
+    "keep-me",
+    "factory/kimi-k3.1-pro",
+    "factory/moonshotai/kimi-k3.1-pro",
+]
+
+[[models.deployments]]
+id = "kimi-k3.1-pro-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "magistral-medium-latest"
+aliases = [
+    "keep-me",
+    "factory/magistral-medium-latest",
+]
+
+[[models.deployments]]
+id = "magistral-medium-latest-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "minimax-m2.7"
+aliases = [
+    "keep-me",
+    "factory/minimax-m2.7",
+]
+
+[[models.deployments]]
+id = "minimax-m2.7-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "ministral-8b-2512"
+aliases = [
+    "keep-me",
+    "factory/ministral-8b-2512",
+]
+
+[[models.deployments]]
+id = "ministral-8b-2512-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "mistral-large"
+aliases = [
+    "keep-me",
+    "factory/mistral-large",
+]
+
+[[models.deployments]]
+id = "mistral-large-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "mistral-medium-3.5"
+aliases = [
+    "keep-me",
+    "factory/mistral-medium-3.5",
+]
+
+[[models.deployments]]
+id = "mistral-medium-3.5-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "vibe/zai-glm-5.3"
+aliases = [
+    "keep-me",
+    "factory/glm-5.3",
+]
+
+[[models.deployments]]
+id = "vibe/zai-glm-5.3-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias"
+
+[[models]]
+name = "cfp/zai-org/glm-4.7-flash"
+aliases = [
+    "cfpd/zai-org/glm-4.7-flash",
+]
+
+[[models.deployments]]
+id = "cfp/zai-org/glm-4.7-flash-leg-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/alias-any"
+
+[[models]]
+name = "dahl-legs"
+
+[[models.deployments]]
+id = "deepseek-v4-flash-0"
+priority = 2
+base_url = "https://inference.dahl.global/v1"
+credential = "upstream-b81dac90-8af2-4bfd-8fc9-94c15b6cd3c6"
+billing = "free"
+upstream_model = "vendor/dahl-0"
+
+[[models.deployments]]
+id = "deepseek-v4-flash-0731-0"
+priority = 2
+base_url = "https://inference.dahl.global/v1"
+credential = "upstream-b81dac90-8af2-4bfd-8fc9-94c15b6cd3c6"
+billing = "free"
+upstream_model = "vendor/dahl-1"
+
+[[models.deployments]]
+id = "minimax-m2.7-0"
+priority = 2
+base_url = "https://inference.dahl.global/v1"
+credential = "upstream-b81dac90-8af2-4bfd-8fc9-94c15b6cd3c6"
+billing = "free"
+upstream_model = "vendor/dahl-2"
+
+[[models]]
+name = "antigravity-direct"
+
+[[models.deployments]]
+id = "antigravity-direct-0"
+expires_at = 2026-11-29T13:13:39Z
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-3b90a107-4f12-4c3c-a196-6303d3020256"
+billing = "free"
+upstream_model = "vendor/antigravity-0"
+
+[[models.deployments]]
+id = "antigravity-direct-1"
+expires_at = 2026-11-29T13:13:39Z
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-4e160b7b-d0fe-4de8-a3cf-8dc58dfb4043"
+billing = "free"
+upstream_model = "vendor/antigravity-1"
+
+[[models.deployments]]
+id = "antigravity-direct-2"
+expires_at = 2026-11-29T13:13:39Z
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-8db5759e-07b0-41ea-bb70-65d663c2593d"
+billing = "free"
+upstream_model = "vendor/antigravity-2"
+
+[[models.deployments]]
+id = "antigravity-direct-3"
+expires_at = 2026-11-29T13:13:39Z
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-f4846cb6-3610-426e-83a1-a1c4654a7057"
+billing = "free"
+upstream_model = "vendor/antigravity-3"
+
+[[models]]
+name = "antigravity-fallback"
+
+[[models.deployments]]
+id = "antigravity-fallback-0"
+expires_at = 2026-11-29T13:13:39Z
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-openrouter"
+billing = "free"
+upstream_model = "antigravity/gemini"
+
+[[models]]
+name = "freemodel-legs"
+
+[[models.deployments]]
+id = "freemodel-legs-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/free"
+
+shared_quota = "freemodel-free"
+[[models]]
+name = "gemini-2.5-flash"
+
+[[models]]
+name = "gemini-2.5-pro"
+
+[[models]]
+name = "lane-model"
+
+[[models.deployments]]
+id = "base1017-fast-packet-deepseek-v4-1-flash-1017"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-0"
+expires_at = 1970-01-01T00:00:00Z
+
+[[models.deployments]]
+id = "base1017-fast-tokenrouter-deepseek-v4-1-flash-1017-free"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-1"
+expires_at = 1970-01-01T00:00:00Z
+
+[[models.deployments]]
+id = "base1017-ultrafast-packet-deepseek-v4-1-flash-1017"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-2"
+
+[[models.deployments]]
+id = "base1017-ultrafast-tokenrouter-deepseek-v4-1-flash-1017-free"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-3"
+
+[[models.deployments]]
+id = "opendesign-deepseek-v4-1-flash"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-4"
+
+[[models.deployments]]
+id = "packet-deepseek-v4-1-flash-1017"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-5"
+
+[[models.deployments]]
+id = "packet-minimax-m3-1-flash"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-6"
+
+[[models.deployments]]
+id = "packet-qwen2-5-1-5b-instruct"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-7"
+
+[[models.deployments]]
+id = "tokenrouter-deepseek-v4-1-flash-1017-free"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/lane-8"
+
+[[models.deployments]]
+id = "tokenrouter-deepseek-v4-1-flash-1017-free"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/parked"
+
+[[models.deployments]]
+id = "base1017-fast-tokenrouter-deepseek-v4-1-flash-1017-free"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/parked"
+
+[[models.deployments]]
+id = "base1017-ultrafast-tokenrouter-deepseek-v4-1-flash-1017-free"
+expires_at = 1970-01-01T00:00:00Z
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/parked"
+
+[[models.deployments]]
+id = "lane-unlisted-0"
+provider = "openai_compat"
+base_url = "https://upstream.invalid/v1"
+billing = "free"
+upstream_model = "vendor/unlisted"
+expires_at = 1970-01-01T00:00:00Z
+
+[[models]]
+name = "vibe/codestral-latest"
+
+[[models.deployments]]
+id = "vibe-codestral-latest-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-codestral-latest"
+
+[[models.deployments]]
+id = "vibe-codestral-latest-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-codestral-latest"
+
+[[models]]
+name = "vibe/deepseek-v4-1-flash-1017"
+
+[[models.deployments]]
+id = "vibe-deepseek-v4-1-flash-1017-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-deepseek-v4-1-flash-1017"
+
+[[models.deployments]]
+id = "vibe-deepseek-v4-1-flash-1017-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-deepseek-v4-1-flash-1017"
+
+[[models]]
+name = "vibe/ministral-14b-latest"
+
+[[models.deployments]]
+id = "vibe-ministral-14b-latest-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-ministral-14b-latest"
+
+[[models.deployments]]
+id = "vibe-ministral-14b-latest-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-ministral-14b-latest"
+
+[[models]]
+name = "vibe/ministral-8b-latest"
+
+[[models.deployments]]
+id = "vibe-ministral-8b-latest-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-ministral-8b-latest"
+
+[[models.deployments]]
+id = "vibe-ministral-8b-latest-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-ministral-8b-latest"
+
+[[models]]
+name = "vibe/mistral-large-4-0"
+
+[[models.deployments]]
+id = "vibe-mistral-large-4-0-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-large-4-0"
+
+[[models.deployments]]
+id = "vibe-mistral-large-4-0-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-large-4-0"
+
+[[models]]
+name = "vibe/mistral-medium"
+
+[[models.deployments]]
+id = "vibe-mistral-medium-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-medium"
+
+[[models.deployments]]
+id = "vibe-mistral-medium-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-medium"
+
+[[models]]
+name = "vibe/mistral-medium-3"
+
+[[models.deployments]]
+id = "vibe-mistral-medium-3-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-medium-3"
+
+[[models.deployments]]
+id = "vibe-mistral-medium-3-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-medium-3"
+
+[[models]]
+name = "vibe/mistral-small-2603"
+
+[[models.deployments]]
+id = "vibe-mistral-small-2603-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-small-2603"
+
+[[models.deployments]]
+id = "vibe-mistral-small-2603-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-small-2603"
+
+[[models]]
+name = "vibe/mistral-vibe-cli-fast"
+
+[[models.deployments]]
+id = "vibe-mistral-vibe-cli-fast-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-vibe-cli-fast"
+
+[[models.deployments]]
+id = "vibe-mistral-vibe-cli-fast-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-vibe-cli-fast"
+
+[[models]]
+name = "vibe/mistral-vibe-cli-with-tools"
+
+[[models.deployments]]
+id = "vibe-mistral-vibe-cli-with-tools-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-vibe-cli-with-tools"
+
+[[models.deployments]]
+id = "vibe-mistral-vibe-cli-with-tools-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-mistral-vibe-cli-with-tools"
+
+[[models]]
+name = "vibe/zai-glm-5.2"
+
+[[models.deployments]]
+id = "vibe-zai-glm-5.2-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "free"
+upstream_model = "vendor/vibe-zai-glm-5.2"
+
+[[models.deployments]]
+id = "vibe-zai-glm-5.2-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-zai-glm-5.2"
+
+[[models]]
+name = "vibe/site-only"
+
+[[models.deployments]]
+id = "vibe-site-only-0"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-mistral-vibe"
+billing = "billed"
+upstream_model = "vendor/vibe-site-only"
+[[models.deployments]]
+id = "vibe-site-only-1"
+priority = 1
+base_url = "https://upstream.invalid/v1"
+credential = "upstream-eb94287c-e3cd-4eb7-8905-850c2b2c42a2"
+billing = "free"
+upstream_model = "vendor/vibe-site-only"
+

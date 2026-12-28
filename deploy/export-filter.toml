@@ -1,0 +1,48 @@
+schema_version = 1
+
+# `llmux2-deploy export-filter` applies these rules to the OmniRoute dump before
+# `llmux-import` reads it. Every id, column and path below is the box's, taken
+# from the untracked `filter-export.py` it replaces; nothing here is model or
+# provider logic that lives in code. A rename, a new combo id, or a moved key
+# column is an edit to this file, not a code change.
+
+# The OmniRoute->llmux2 bridge node describes the gateway calling itself;
+# importing it produces a self-referential upstream URL that config validation
+# rejects. The node is dropped by its own id and the connection by the
+# provider column the dump writes that id into.
+[[drop]]
+table = "provider_nodes"
+key = "id"
+ids = ["openai-compatible-chat-0957cf29-2802-44a7-a9b4-94cd5a2071c8"]
+
+[[drop]]
+table = "provider_connections"
+key = "provider"
+ids = ["openai-compatible-chat-0957cf29-2802-44a7-a9b4-94cd5a2071c8"]
+
+# The user-approved Dahl static key lives in the site's secret file, not in
+# OmniRoute storage. A fresh dump still carries the old key, so copy the local
+# secret over it before `llmux-import` compares the two. Only the fields the
+# dump actually carries are replaced (it writes `api_key`, some rows `apiKey`);
+# a matching row with neither is a failure, not a skip. An absent or empty
+# secret file is a failure too. The value is never printed.
+[[secret_override]]
+table = "provider_connections"
+key = "id"
+id = "b81dac90-8af2-4bfd-8fc9-94c15b6cd3c6"
+secret_file = "/home/opc/llmux2/secrets/upstream-b81dac90-8af2-4bfd-8fc9-94c15b6cd3c6"
+fields = ["api_key", "apiKey"]
+
+# The ling-3 combo (kilo/inclusionai/ling-3.2-flash:free) names a model in a
+# version and shape the serving catalog does not carry, so the importer rejects
+# it. Drop the combo and its prefix mappings; the model itself stays available
+# through its exact `ling-3.2-flash:free` combos.
+[[drop]]
+table = "combos"
+key = "id"
+ids = ["efd692f9-ed36-42cf-a9f3-7096ed51edb8"]
+
+[[drop]]
+table = "model_combo_mappings"
+key = "combo_id"
+ids = ["efd692f9-ed36-42cf-a9f3-7096ed51edb8"]

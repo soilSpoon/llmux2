@@ -1,6 +1,7 @@
 use crate::{
     alert::{self, Thresholds},
-    drift, file_sha256, reload, site_patch, snapshot, Deployment, Host, ProbeModels, Result,
+    drift, export_filter, file_sha256, reload, site_patch, snapshot, snapshot_record, Deployment,
+    Host, ProbeModels, Result,
 };
 use std::{
     env,
@@ -41,6 +42,18 @@ enum Action {
     SitePatch {
         config: PathBuf,
         patch: PathBuf,
+        now: Option<u64>,
+    },
+    ExportFilter {
+        input: PathBuf,
+        output: PathBuf,
+        rules: Option<PathBuf>,
+    },
+    SnapshotRecord {
+        export: PathBuf,
+        active: PathBuf,
+        source: String,
+        observed_at: Option<u64>,
     },
     Deploy {
         binary: Option<PathBuf>,
@@ -56,7 +69,10 @@ enum Action {
 }
 const HOLD_DRIFT_OPTIONS: &str = "[-h] --config CONFIG --observed-at SECONDS [--import-env PATH] --snapshot PATH --site PATH --dead-models PATH --importer PATH";
 const FRESHNESS_OPTIONS: &str = "[-h] --snapshot PATH --config PATH --now UNIX --max-age SECONDS";
-const SITE_PATCH_OPTIONS: &str = "[-h] --config PATH --patch PATH";
+const SITE_PATCH_OPTIONS: &str = "[-h] --config PATH --patch PATH [--now UNIX]";
+const EXPORT_FILTER_OPTIONS: &str = "[-h] --input PATH --output PATH [--rules PATH]";
+const SNAPSHOT_RECORD_OPTIONS: &str =
+    "[-h] --export PATH --active PATH --source NAME [--observed-at UNIX]";
 const DEPLOY_OPTIONS: &str = "[-h] [--binary BINARY] [--config CONFIG] [--canary SECONDS] [--ack-billing-change LEG:FROM:TO]... [--probe-free-model MODEL ... | --probe-billed-model MODEL] [--expected-active-slot SLOT --expected-active-binary-sha256 HEX --expected-active-config-sha256 HEX [--expected-active-alt-slot SLOT --expected-active-alt-binary-sha256 HEX --expected-active-alt-config-sha256 HEX]] [--allow-free-model-drop]";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +87,7 @@ fn usage(tool: Tool) -> &'static str {
     match tool {
         Tool::Guard => "usage: llmux2-guard [-h]",
         Tool::Deploy => {
-            "usage: llmux2-deploy [-h] {deploy,status,hold-drift,freshness,site-patch} ..."
+            "usage: llmux2-deploy [-h] {deploy,status,hold-drift,freshness,site-patch,export-filter,snapshot-record} ..."
         }
         Tool::Alert => "usage: llmux2-alert [-h] [--config CONFIG]",
         Tool::Reload => "usage: llmux2-reload [-h] --listen HOST:PORT --key-file PATH",
@@ -190,9 +206,11 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
         && command != "hold-drift"
         && command != "freshness"
         && command != "site-patch"
+        && command != "export-filter"
+        && command != "snapshot-record"
     {
         return Err(format!(
-            "argument command: invalid choice: '{}' (choose from 'deploy', 'status', 'hold-drift', 'freshness', 'site-patch')",
+            "argument command: invalid choice: '{}' (choose from 'deploy', 'status', 'hold-drift', 'freshness', 'site-patch', 'export-filter', 'snapshot-record')",
             command.to_string_lossy()
         ));
     }
@@ -205,6 +223,8 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
                 "hold-drift" => HOLD_DRIFT_OPTIONS,
                 "freshness" => FRESHNESS_OPTIONS,
                 "site-patch" => SITE_PATCH_OPTIONS,
+                "export-filter" => EXPORT_FILTER_OPTIONS,
+                "snapshot-record" => SNAPSHOT_RECORD_OPTIONS,
                 _ => "[-h]",
             }
         )));
@@ -227,6 +247,12 @@ fn parse(args: &[OsString], tool: Tool) -> std::result::Result<Action, String> {
     }
     if command == "site-patch" {
         return parse_site_patch(&args[1..]);
+    }
+    if command == "export-filter" {
+        return parse_export_filter(&args[1..]);
+    }
+    if command == "snapshot-record" {
+        return parse_snapshot_record(&args[1..]);
     }
     let mut binary = None;
     let mut config = None;
@@ -583,6 +609,7 @@ fn parse_freshness(args: &[OsString]) -> std::result::Result<Action, String> {
 fn parse_site_patch(args: &[OsString]) -> std::result::Result<Action, String> {
     let mut config = None;
     let mut patch = None;
+    let mut now = None;
     let mut index = 0;
     while index < args.len() {
         if args[index] == "-h" || args[index] == "--help" {
@@ -591,6 +618,25 @@ fn parse_site_patch(args: &[OsString]) -> std::result::Result<Action, String> {
             )));
         }
         let (flag, inline) = flag_value(args[index].as_bytes(), &args[index]);
+        if flag == OsStr::new("--now") {
+            let value = flag_value_only(args, &mut index, flag, inline)?;
+            if now.is_some() {
+                return Err("duplicate argument".into());
+            }
+            now = Some(
+                value
+                    .to_str()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "argument --now: invalid value: '{}'",
+                            value.to_string_lossy()
+                        )
+                    })?,
+            );
+            index += 1;
+            continue;
+        }
         let path = match flag.to_str() {
             Some("--config") => &mut config,
             Some("--patch") => &mut patch,
@@ -611,6 +657,104 @@ fn parse_site_patch(args: &[OsString]) -> std::result::Result<Action, String> {
     Ok(Action::SitePatch {
         config: config.ok_or("required: --config, --patch")?,
         patch: patch.ok_or("required: --config, --patch")?,
+        now,
+    })
+}
+
+fn parse_export_filter(args: &[OsString]) -> std::result::Result<Action, String> {
+    let mut input = None;
+    let mut output = None;
+    let mut rules = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-h" || args[index] == "--help" {
+            return Ok(Action::Help(format!(
+                "usage: llmux2-deploy export-filter {EXPORT_FILTER_OPTIONS}\n"
+            )));
+        }
+        let (flag, inline) = flag_value(args[index].as_bytes(), &args[index]);
+        let slot = match flag.to_str() {
+            Some("--input") => &mut input,
+            Some("--output") => &mut output,
+            Some("--rules") => &mut rules,
+            _ => {
+                return Err(format!(
+                    "unrecognized arguments: {}",
+                    display_args(&args[index..])
+                ))
+            }
+        };
+        if slot.is_some() {
+            return Err("duplicate argument".into());
+        }
+        let value = flag_value_only(args, &mut index, flag, inline)?;
+        *slot = Some(PathBuf::from(value));
+        index += 1;
+    }
+    Ok(Action::ExportFilter {
+        input: input.ok_or("required: --input, --output")?,
+        output: output.ok_or("required: --input, --output")?,
+        rules,
+    })
+}
+
+fn parse_snapshot_record(args: &[OsString]) -> std::result::Result<Action, String> {
+    let mut export = None;
+    let mut active = None;
+    let mut source = None;
+    let mut observed_at = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-h" || args[index] == "--help" {
+            return Ok(Action::Help(format!(
+                "usage: llmux2-deploy snapshot-record {SNAPSHOT_RECORD_OPTIONS}\n"
+            )));
+        }
+        let (flag, inline) = flag_value(args[index].as_bytes(), &args[index]);
+        if flag == OsStr::new("--observed-at") {
+            let value = flag_value_only(args, &mut index, flag, inline)?;
+            if observed_at.is_some() {
+                return Err("duplicate argument".into());
+            }
+            observed_at = Some(
+                value
+                    .to_str()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "argument --observed-at: invalid value: '{}'",
+                            value.to_string_lossy()
+                        )
+                    })?,
+            );
+            index += 1;
+            continue;
+        }
+        let slot = match flag.to_str() {
+            Some("--export") => &mut export,
+            Some("--active") => &mut active,
+            Some("--source") => &mut source,
+            _ => {
+                return Err(format!(
+                    "unrecognized arguments: {}",
+                    display_args(&args[index..])
+                ))
+            }
+        };
+        if slot.is_some() {
+            return Err("duplicate argument".into());
+        }
+        let value = flag_value_only(args, &mut index, flag, inline)?;
+        *slot = Some(PathBuf::from(value));
+        index += 1;
+    }
+    Ok(Action::SnapshotRecord {
+        export: export.ok_or("required: --export, --active, --source")?,
+        active: active.ok_or("required: --export, --active, --source")?,
+        source: source
+            .and_then(|value| value.into_os_string().into_string().ok())
+            .ok_or("required: --export, --active, --source")?,
+        observed_at,
     })
 }
 
@@ -656,6 +800,15 @@ fn root() -> Result<PathBuf> {
     }
     Ok(home()?.join("llmux2"))
 }
+
+/// Regeneration compares a declared lane expiry against the wall clock, so the
+/// site patch takes "now" from here rather than from a fixed constant.
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 fn execute(action: Action) -> Result<()> {
     let root = root()?;
     fs::DirBuilder::new()
@@ -682,8 +835,36 @@ fn execute(action: Action) -> Result<()> {
         println!("{}", snapshot::check(&snapshot, &active, now, max_age)?);
         return Ok(());
     }
-    if let Action::SitePatch { config, patch } = action {
-        println!("{}", site_patch::apply(&config, &patch)?);
+    if let Action::SitePatch { config, patch, now } = action {
+        println!(
+            "{}",
+            site_patch::apply(&config, &patch, now.unwrap_or_else(now_epoch))?
+        );
+        return Ok(());
+    }
+    // The filter and the manifest writer touch only the files they are given
+    // and never the deploy state, so they need no deploy lock either.
+    if let Action::ExportFilter {
+        input,
+        output,
+        rules,
+    } = action
+    {
+        let rules = rules.unwrap_or_else(|| root.join("bin/export-filter.toml"));
+        println!("{}", export_filter::apply(&input, &output, &rules)?);
+        return Ok(());
+    }
+    if let Action::SnapshotRecord {
+        export,
+        active,
+        source,
+        observed_at,
+    } = action
+    {
+        println!(
+            "{}",
+            snapshot_record::record(&export, &active, &source, observed_at)?
+        );
         return Ok(());
     }
     let lock = OpenOptions::new()
@@ -728,6 +909,8 @@ fn execute(action: Action) -> Result<()> {
         | Action::Reload { .. }
         | Action::Freshness { .. }
         | Action::SitePatch { .. }
+        | Action::ExportFilter { .. }
+        | Action::SnapshotRecord { .. }
         | Action::Help(_) => unreachable!(),
     }
     drop(lock);

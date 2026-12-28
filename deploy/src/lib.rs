@@ -3,12 +3,15 @@ pub mod autodeploy;
 mod billing;
 mod cli;
 mod drift;
+mod export_filter;
 mod handoff;
 mod host;
 mod inventory;
+mod regen;
 pub mod reload;
 mod site_patch;
 mod snapshot;
+mod snapshot_record;
 
 pub use cli::{main_entry, Tool};
 pub use host::{health, http_get, systemctl_args, unit_active, Host};

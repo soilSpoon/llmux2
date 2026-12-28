@@ -1,0 +1,40 @@
+{
+  "schema_version": 3,
+  "provider_nodes": [
+    {
+      "id": "keep-node",
+      "name": "kept",
+      "base_url": "https://keep.invalid"
+    },
+    {
+      "id": "other-node",
+      "name": "other",
+      "base_url": "https://other.invalid"
+    }
+  ],
+  "provider_connections": [
+    {
+      "id": "keep-conn",
+      "provider": "keep-node",
+      "api_key": "keep"
+    },
+    {
+      "id": "b81dac90-8af2-4bfd-8fc9-94c15b6cd3c6",
+      "provider": "dahl",
+      "api_key": "approved-dahl-key-from-the-site-secret-file\n",
+      "apiKey": "approved-dahl-key-from-the-site-secret-file\n"
+    }
+  ],
+  "combos": [
+    {
+      "id": "keep-combo",
+      "name": "kept"
+    }
+  ],
+  "model_combo_mappings": [
+    {
+      "combo_id": "keep-combo",
+      "model": "kept:free"
+    }
+  ]
+}

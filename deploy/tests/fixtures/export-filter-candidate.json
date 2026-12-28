@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "provider_nodes": [
+    {
+      "id": "openai-compatible-chat-0957cf29-2802-44a7-a9b4-94cd5a2071c8",
+      "name": "self-bridge",
+      "base_url": "http://127.0.0.1"
+    },
+    {
+      "id": "keep-node",
+      "name": "kept",
+      "base_url": "https://keep.invalid"
+    },
+    {
+      "id": "other-node",
+      "name": "other",
+      "base_url": "https://other.invalid"
+    }
+  ],
+  "provider_connections": [
+    {
+      "id": "keep-conn",
+      "provider": "keep-node",
+      "api_key": "keep"
+    },
+    {
+      "id": "self-conn",
+      "provider": "openai-compatible-chat-0957cf29-2802-44a7-a9b4-94cd5a2071c8",
+      "api_key": "self"
+    },
+    {
+      "id": "b81dac90-8af2-4bfd-8fc9-94c15b6cd3c6",
+      "provider": "dahl",
+      "api_key": "stale-dahl",
+      "apiKey": "stale-dahl"
+    }
+  ],
+  "combos": [
+    {
+      "id": "efd692f9-ed36-42cf-a9f3-7096ed51edb8",
+      "name": "ling-3"
+    },
+    {
+      "id": "keep-combo",
+      "name": "kept"
+    }
+  ],
+  "model_combo_mappings": [
+    {
+      "combo_id": "efd692f9-ed36-42cf-a9f3-7096ed51edb8",
+      "model": "ling-3.2-flash"
+    },
+    {
+      "combo_id": "keep-combo",
+      "model": "kept:free"
+    }
+  ]
+}
