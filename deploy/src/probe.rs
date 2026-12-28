@@ -52,7 +52,7 @@ fn display_args(args: &[OsString]) -> String {
 fn parse(args: &[OsString]) -> std::result::Result<Option<Options>, String> {
     if args.first().is_some_and(|a| a == "-h" || a == "--help") {
         println!(
-            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names as a JSON list for llmux-import --exclude-models.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\n--dead-min-gap-hours N (default 0, no gap) requires N hours between the\nfirst and last qualifying 404 before a lane counts as dead, and no buyer\nattempt on that lane inside the same window; the scheduled sweep passes it\nso two 404s seconds apart cannot condemn a lane. A 404 counts only when the\ngateway passed it through from the provider: the gateway's own \"Unknown\nmodel\" 404 says the name is no longer declared, which is not death\nevidence.\n--targets-file (default probe-targets.json next to --state-file) keeps the\nfree lanes a sweep has seen, so a lane a park or a quarantine hid from the\ncatalog is still probed. --sweep-max N (default 25, 0 disables) bounds the\ninference calls one sweep run makes.\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
+            "{}\n\nSynthetic probes for the running llmux2 gateway.\n\nProbes /healthz and /v1/models on every run, then exercises\n--per-run canonical models (default 1) through /v1/chat/completions,\nrotating through the sorted model list across runs. The rotation\ncursor lives in --state-file, which also accumulates each model's\nconsecutive failure streak; a model whose last --dead-after probes\nfailed with 404 (default 2) is reported as dead, and --dead-file\nwrites those names with the run's run_id and observed_at_unix as\n{\"schema_version\":1,\"models\":[...]} for llmux-import --exclude-models and\nthe deploy guard.\n--sweep probes every listed model whose gateway billing marker is `free`\nonce in the same run without moving the rotation cursor (a missing or\nunrecognized marker counts as billed and is skipped); it cannot be\ncombined with --models.\n\nProbe budget (free quota is scarce; probes are the last resort):\na lane whose model has a routed request in --request-log (default\n~/llmux2/logs/requests.jsonl) within --recent-success-minutes (default\n60, 0 disables) is skipped as `recent_success` and its 404 streak is\ncleared; the probe's own past requests are not evidence. A lane the\ngateway answered with 429 + Retry-After is skipped as `parked` until\nthat reset. Budgets live in --budget-file (default probe-budget.json next\nto --state-file), keyed by the catalog's canonical `root`, so aliases and\nevery unit sharing the ledger draw on one allowance. --daily-cap N (default 4, 0 disables) allows at most N\nprobes per lane in any 24 hours, spaced 24h/N apart (`daily_cap`).\n--dead-min-gap-hours N (default 0, no gap) requires N hours between the\nfirst and last qualifying 404 before a lane counts as dead, and no buyer\nattempt on that lane inside the same window; the scheduled sweep passes it\nso two 404s seconds apart cannot condemn a lane. A 404 counts only when the\ngateway passed it through from the provider: the gateway's own \"Unknown\nmodel\" 404 says the name is no longer declared, which is not death\nevidence.\n--targets-file (default probe-targets.json next to --state-file) keeps the\nfree lanes a sweep has seen, so a lane a park or a quarantine hid from the\ncatalog is still probed. --sweep-max N (default 25, 0 disables) bounds the\ninference calls one sweep run makes.\nPrints a JSON report; exit 0 when every probe passes, 1 on any failure.",
             usage()
         );
         return Ok(None);
@@ -1510,9 +1510,20 @@ fn run(options: &Options) -> Result<bool> {
         }
     }
     if let Some(dead_file) = &options.dead_file {
+        // The evidence names the run and when it observed the lanes: the
+        // deploy guard refuses a nonempty list without them, so a copied or
+        // hand-edited file cannot explain a removal. The `models` list is what
+        // `llmux-import --exclude-models` reads.
+        let observed_at_unix = now_ms() / 1000;
+        let evidence = json!({
+            "schema_version": 1,
+            "run_id": format!("probe-{}-{}", now_ms(), std::process::id()),
+            "observed_at_unix": observed_at_unix,
+            "models": dead.clone(),
+        });
         if let Err(error) = atomic_write(
             dead_file,
-            |file| file.write_all(json!(dead).to_string().as_bytes()),
+            |file| file.write_all(evidence.to_string().as_bytes()),
             0o600,
         ) {
             checks.push(record(

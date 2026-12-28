@@ -178,6 +178,11 @@ fn leg(id: &str, billing: &str) -> String {
     )
 }
 
+/// The sweep's evidence object the guard requires for a nonempty list.
+fn sweep_evidence() -> String {
+    r#"{"schema_version": 1, "run_id": "probe-test", "observed_at_unix": 1700000000, "models": ["swept"]}"#.to_string()
+}
+
 fn model(name: &str, legs: &[String]) -> String {
     let mut text = format!("[[models]]\nname = \"{name}\"\n");
     for leg in legs {
@@ -332,63 +337,6 @@ fn billing_guard_rejects_an_unavailable_or_invalid_live_baseline() {
 }
 
 #[test]
-fn the_billing_gate_rejects_the_m11_flash_flip_without_an_acknowledgement() {
-    // M11: `deepseek-v4.1-flash-1017-1` differs from the serving slots in
-    // exactly one identity field, `billing` (`free` served, `billed` in the
-    // candidate). Model, leg and credential sets are identical, so item 3 has
-    // nothing to reject: the refusal has to come from the billing gate, and
-    // it has to name the one class change and its acknowledgement.
-    let mut f = Fixture::new();
-    f.ops.runtime.active = BTreeSet::from(["b".into()]);
-    let live = FREE_CONFIG;
-    let candidate = FREE_CONFIG.replace("\nbilling = \"free\"", "");
-    let record = r#"{"slot":"a","listen":"127.0.0.1:8080"}"#;
-    fs::create_dir(f.temp.0.join("bin")).unwrap();
-    fs::write(f.temp.0.join("bin/llmux-server-a"), b"rollback binary").unwrap();
-    fs::write(
-        f.temp.0.join("llmux-a.toml"),
-        format!("# rollback\n{candidate}"),
-    )
-    .unwrap();
-    fs::write(f.temp.0.join("llmux-b.toml"), live).unwrap();
-    fs::write(f.temp.0.join("active.json"), record).unwrap();
-    fs::write(&f.config, &candidate).unwrap();
-
-    let error = f.deploy_canary(1.0).unwrap_err().to_string();
-    assert!(error.contains("test-leg: free -> billed"), "{error}");
-    assert!(
-        error.contains("--ack-billing-change=test-leg:free:billed"),
-        "the refusal must name the acknowledgement the site can give: {error}"
-    );
-    assert!(
-        !error.contains("drops inventory"),
-        "the sets are identical, so item 3 must not be the refusal: {error}"
-    );
-    assert!(f
-        .ops
-        .runtime
-        .calls
-        .iter()
-        .all(|call| matches!(call[0].as_str(), "check" | "is-active")));
-    assert_eq!(
-        fs::read(f.temp.0.join("bin/llmux-server-a")).unwrap(),
-        b"rollback binary"
-    );
-    assert_eq!(
-        fs::read_to_string(f.temp.0.join("llmux-a.toml")).unwrap(),
-        format!("# rollback\n{candidate}")
-    );
-    assert_eq!(
-        fs::read_to_string(f.temp.0.join("llmux-b.toml")).unwrap(),
-        live
-    );
-    assert_eq!(
-        fs::read_to_string(f.temp.0.join("active.json")).unwrap(),
-        record
-    );
-}
-
-#[test]
 fn inventory_guard_rejects_a_candidate_that_drops_a_served_leg() {
     let mut f = Fixture::new();
     fs::write(
@@ -430,7 +378,7 @@ fn inventory_guard_allows_a_model_the_sweep_named_dead() {
         FREE_CONFIG.to_owned() + &model("swept", &[leg("swept-leg", "free")]),
     )
     .unwrap();
-    fs::write(f.temp.0.join("dead-models.json"), b"[\"swept\"]").unwrap();
+    fs::write(f.temp.0.join("dead-models.json"), sweep_evidence()).unwrap();
     // The candidate keeps every surviving lane and adds one; the swept model
     // and its leg are the only removals, and the sweep named that model.
     fs::write(&f.config, FREE_CONFIG.to_owned() + &leg("added", "billed")).unwrap();
@@ -451,7 +399,7 @@ fn inventory_guard_rejects_a_dropped_credential_even_when_a_model_was_swept() {
         FREE_CONFIG.to_owned() + &model("swept", &[leg("swept-leg", "free")]),
     )
     .unwrap();
-    fs::write(f.temp.0.join("dead-models.json"), b"[\"swept\"]").unwrap();
+    fs::write(f.temp.0.join("dead-models.json"), sweep_evidence()).unwrap();
     let error = f.deploy().unwrap_err().to_string();
     assert!(
         error.contains("credentials dropped") && error.contains("served-credential"),

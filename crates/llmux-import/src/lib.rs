@@ -1686,21 +1686,39 @@ pub fn import_with_options(
         .collect();
     let mut explicit_dead: HashSet<String> = HashSet::new();
     if let Some(path) = options.exclude_models {
-        let listed = serde_json::from_str::<Vec<String>>(
-            &fs::read_to_string(path)
-                .map_err(|e| format!("could not read --exclude-models {}: {e}", path.display()))?,
-        )
-        .ok()
-        .filter(|list| {
-            list.iter()
-                .all(|name| !name.is_empty() && !name.contains('*'))
-        })
-        .ok_or_else(|| {
+        // The sweep writes `{"schema_version":1,"run_id":…,"observed_at_unix":…,
+        // "models":[…]}` so the deploy guard can tell its evidence from a
+        // hand-edited list; the importer reads the same file, and a bare
+        // array (the pre-evidence format) stays accepted here.
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("could not read --exclude-models {}: {e}", path.display()))?;
+        let value: Value = serde_json::from_str(&text).map_err(|e| {
             format!(
-                "--exclude-models {} must be a JSON array of nonempty model names",
+                "--exclude-models {} must be a JSON array of nonempty model names or the sweep's evidence object with `models`: {e}",
                 path.display()
             )
         })?;
+        let listed = match &value {
+            Value::Object(map) => map.get("models").cloned().ok_or_else(|| {
+                format!(
+                    "--exclude-models {} is an object without a `models` list",
+                    path.display()
+                )
+            })?,
+            other => other.clone(),
+        };
+        let listed: Vec<String> = serde_json::from_value(listed)
+            .ok()
+            .filter(|list| {
+                list.iter()
+                    .all(|name| !name.is_empty() && !name.contains('*'))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "--exclude-models {} must be a JSON array of nonempty model names",
+                    path.display()
+                )
+            })?;
         explicit_dead.extend(listed.iter().cloned());
         dead.extend(listed);
     }

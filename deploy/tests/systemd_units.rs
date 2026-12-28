@@ -751,3 +751,20 @@ esac
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_failed_prune_starts_the_alert_evaluator() {
+    // The weekly prune runs unattended: a failed regenerate or deploy must not
+    // end as a lone journal line nobody reads. The shipped unit starts the
+    // alert evaluator, which evaluates the shipped thresholds against the
+    // failure and writes its verdict to the alert journal; a site that wants
+    // an outbound notification wires its notifier to this trigger.
+    let text = unit("llmux2-prune.service");
+    let unit_section = section(&text, "[Unit]");
+    assert!(
+        unit_section
+            .lines()
+            .any(|line| line.trim() == "OnFailure=llmux2-alert.service"),
+        "a failed prune must start the alert evaluator: {unit_section}"
+    );
+}

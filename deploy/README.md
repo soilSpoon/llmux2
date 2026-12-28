@@ -438,9 +438,13 @@ each probe publishes its latest observation to the shared budget ledger so a
 unit whose budget skips a lane still follows recoveries and 404s the other
 unit saw. A lane whose last `--dead-after` probes (default 2) all returned
 404 — a deterministic "the upstream cannot serve this" — is listed by its
-canonical name under `dead` in the report, and `--dead-file PATH` writes those names as a JSON
-list that `llmux-import --exclude-models` consumes so the next import drops
-them instead of advertising them. Transient failures (429 cooldowns, 502
+canonical name under `dead` in the report, and `--dead-file PATH` writes
+`{"schema_version": 1, "run_id": …, "observed_at_unix": …, "models": […]}`,
+which `llmux-import --exclude-models` consumes and the deploy guard reads as
+evidence, so the next import drops them instead of advertising them. The guard
+refuses a nonempty list without its run id and a past observation time: a
+copied or hand-edited list is not evidence that a lane was probed dead. An
+empty list explains no removal and needs no evidence. Transient failures (429 cooldowns, 502
 upstream errors) never count toward dead.
 
 `--listen` defaults to the gateway's default `127.0.0.1:8080`; the shipped
@@ -451,7 +455,7 @@ A separate low-rate sweep covers the whole catalog: `llmux2-sweep.timer`
 fires a sweep immediately) runs `llmux2-probe --sweep`, which probes every
 listed model once in a single run without moving the rotation cursor,
 using its own state file (`probe-sweep-state.json`) and writing the dead
-list to `dead-models.json`. The sweep only probes models `/v1/models`
+list, with the run that observed it, to `dead-models.json`. The sweep only probes models `/v1/models`
 marks `billing = "free"` — models with any paid or quota-capped leg
 (Morph, xAI, Anthropic, Workers AI, and other billed providers) are
 skipped, derived from each emitted deployment's `billing` marker rather
@@ -507,7 +511,10 @@ dead routes stop being advertised without manual pruning. The service runs
 `~/llmux2/bin/llmux2-prune.sh.sha256`, the hash of those installed bytes.
 The wrapper's first step compares its own bytes with that hash and refuses to
 run on a mismatch, so a box cannot keep an older contract or a local fork of
-the script after a release install. The wrapper then:
+the script after a release install. That hash proves the installed bytes and
+nothing about where they came from: a release that ships a bad wrapper hashes
+it consistently, so review of the release, not this check, is the provenance
+gate. The wrapper then:
 
 - proves the producer's declared prerequisites from `~/llmux2/producer.env`
   (`PRODUCER_CONTAINER`, `PRODUCER_IMAGE`, `PRODUCER_DB`, `PRODUCER_KEY`)
@@ -552,7 +559,13 @@ the script after a release install. The wrapper then:
   or an authorization header is refused without echoing the value, because a
   deployment names a credential id and the key stays in `~/llmux2/secrets/`.
   `schema_version = 1` with no `[[patch]]` entries is a valid no-op, but the
-  file itself is required;
+  file itself is required. The old `site-patch.py` found its insertion point
+  by a sibling deployment id; this contract anchors by model name and
+  `position` (`first` or `last`) instead, so the box's blocks need a
+  translation whose exact content is site data. A block that had to follow a
+  specific sibling leg cannot be expressed more narrowly than the head or
+  tail of its model, and only a run against the box's own candidate can
+  confirm the translated position. No translation is shipped here;
 - passes the deployed slot's own `--listen` address read back from
   `active.json` (deploy rejects a regenerated config on a different port);
 - removes only the stale candidate config — the shared `~/llmux2/secrets/`
@@ -566,8 +579,10 @@ the script after a release install. The wrapper then:
 - deploys only after the inventory guard compares the candidate with the
   serving slot using the gateway's own parser. A candidate that drops a served
   model, deployment or credential fails the deploy; a model named in
-  `dead-models.json` is the only explainable removal, credentials are never
-  explainable, and additions are always allowed;
+  `dead-models.json` is the only explainable removal, and only when that file
+  carries the sweep's `run_id` and `observed_at_unix`; credentials are never
+  explainable, additions are always allowed, and a changed billing class is
+  the billing gate's call, not this guard's;
 - deploys the installed release binary with `--canary 300` so a bad
   regenerated config never takes the port alone;
 - reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
@@ -585,12 +600,31 @@ the script after a release install. The wrapper then:
 (a) a release has installed `llmux2-prune.sh` and its `.sha256` sidecar via
 autodeploy, and (b) the operator has moved the untracked hooks into tracked
 data: `site-patch.py` blocks into `site-patch.toml`, `filter-export.py` rules
-into `import.env`, the two disabled credentials from `apply-runtime-state.sh`
-into `site.toml` as `disabled = true`, and `sync-ci2-models.sh` removed
-entirely because its `omniroute` container is retired and its database must
-not be read by this path. That is deliberate: the previous box ran a local
+into `import.env`, the disabled credentials from `apply-runtime-state.sh`
+into `site.toml` as `disabled = true`, and `sync-ci2-models.sh` retired. Losing
+those steps changes nothing today, in this order:
+
+- `apply-runtime-state.sh` re-applied `disabled` on
+  `upstream-2dde6243-21b6-42a1-8d53-459cb5025603` and
+  `upstream-19ae7740-1f1b-4828-81ed-7f5053941f8e`. Those ids appear in neither
+  serving config (44 credentials each), nor the admin API listing, nor the
+  three import sources, so the step is already a no-op and losing it re-applies
+  nothing;
+- `sync-ci2-models.sh` is also the `ExecStart` of
+  `~/.config/systemd/user/omniroute-keysync.service` (timer active), so the
+  unit must be stopped and disabled **before** the script is removed or every
+  keysync run fails. That unit is site-local: no code here owns it, and
+  stopping it is an operational change for the site owner. Its
+  `allowed_models` derivation must not survive either: the `omniroute`
+  container is retired and its database must not be read by this path. That is deliberate: the previous box ran a local
 fork of the wrapper with untracked postprocessors, and both failures are
 exactly what the contract refuses.
+
+`llmux2-prune.service` carries `OnFailure=llmux2-alert.service`: a failed
+weekly run starts the alert evaluator, so the failure is evaluated against the
+shipped thresholds and lands in the alert journal, and a site that pushes
+notifications wires its own notifier to that trigger. The unit stores no
+notification credential.
 
 Before retiring OmniRoute, save a final export using the same site filters
 as before (such as removing self-references). Keep the snapshot outside
@@ -600,7 +634,9 @@ transient exports; prune rejects a snapshot at that path or a link to
 the same file without deleting it. Remove the site-specific
 `llmux2-prune.service` drop-in that dumps from the container and any
 site-local `sync-ci2-models.sh` call
-in the installed prune wrapper when installing the updated wrapper. For a
+in the installed prune wrapper when installing the updated wrapper. Stop
+`omniroute-keysync.service` and its timer before deleting the
+`sync-ci2-models.sh` they run, or every keysync run fails. For a
 manual regeneration, pass the snapshot as `--input` or set
 `LLMUX_IMPORT_SNAPSHOT` when invoking `llmux-import`.
 

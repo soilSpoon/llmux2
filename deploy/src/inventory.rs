@@ -14,10 +14,15 @@
 //! `dead-models.json`: that file is the evidence a lane was probed dead, and
 //! the importer reads the same list as `--exclude-models`. Every other
 //! removal, including any credential, fails. Additions are always allowed.
+//!
+//! This guard compares identity only. It never compares a billing class: a
+//! candidate that keeps every id and flips `free` to `billed` passes here and
+//! is refused by the billing gate, which owns that class of change.
 
 use crate::Result;
 use llmux_config::ConfigInventory;
-use std::{collections::BTreeSet, fs, path::Path};
+use serde_json::Value;
+use std::{collections::BTreeSet, fs, path::Path, time::SystemTime};
 
 /// Load a configuration the way the gateway loads it. Both files sit in the
 /// same root, so the discovered free lanes folded in from the catalog cache
@@ -60,6 +65,13 @@ fn credential_ids(inventory: &ConfigInventory) -> BTreeSet<String> {
 /// The model names the sweep recorded as dead, the only removals the
 /// importer's own drop rule explains. A missing file is an empty list: a
 /// first run has no sweep evidence and therefore may not remove anything.
+///
+/// The sweep writes `{"schema_version": 1, "run_id": …, "observed_at_unix": …,
+/// "models": […]}`. A nonempty list without those fields is refused rather
+/// than trusted: a hand-edited list is not evidence that a lane was probed
+/// dead, and a bare JSON array cannot carry the run it came from. An empty
+/// list explains no removal, so it needs no evidence and the legacy empty
+/// `[]` keeps working.
 fn dead_models(root: &Path) -> Result<BTreeSet<String>> {
     let path = root.join("dead-models.json");
     let text = match fs::read_to_string(&path) {
@@ -69,16 +81,88 @@ fn dead_models(root: &Path) -> Result<BTreeSet<String>> {
             return Err(format!("cannot read {}: {error}", path.display()).into());
         }
     };
-    let listed: Vec<String> = serde_json::from_str(&text).map_err(|error| {
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
         format!(
-            "{} must be a JSON array of model names from the sweep: {error}",
+            "{} is not the sweep's dead-model evidence (a JSON object with `models`, `run_id` and `observed_at_unix`): {error}",
             path.display()
         )
     })?;
-    if listed.iter().any(|name| name.is_empty()) {
-        return Err(format!("{} lists an empty model name", path.display()).into());
+    let listed = match &value {
+        Value::Array(entries) if entries.is_empty() => return Ok(BTreeSet::new()),
+        Value::Object(map) => map.get("models").cloned().ok_or_else(|| {
+            format!(
+                "{} carries no `models` list, so it cannot explain a removal",
+                path.display()
+            )
+        })?,
+        Value::Array(_) => {
+            return Err(format!(
+                "{} is a bare model list, not the sweep's evidence: it carries no run_id or observed_at_unix, so it cannot explain a removal",
+                path.display()
+            )
+            .into());
+        }
+        _ => {
+            return Err(format!(
+                "{} is neither the sweep's evidence object nor an empty list",
+                path.display()
+            )
+            .into());
+        }
+    };
+    let names: Vec<String> = serde_json::from_value(listed).map_err(|error| {
+        format!(
+            "{} must carry `models` as a JSON array of model names from the sweep: {error}",
+            path.display()
+        )
+    })?;
+    if names
+        .iter()
+        .any(|name| name.is_empty() || name.contains('*'))
+    {
+        return Err(format!("{} lists an empty or wildcard model name", path.display()).into());
     }
-    Ok(listed.into_iter().collect())
+    if names.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let schema = value.get("schema_version").and_then(Value::as_u64);
+    if schema != Some(1) {
+        return Err(format!(
+            "{} lists a removal but declares no supported schema_version (expected 1)",
+            path.display()
+        )
+        .into());
+    }
+    let run_id = value
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if run_id.trim().is_empty() {
+        return Err(format!(
+            "{} lists a removal but names no sweep run_id, so the list is not evidence a lane was probed dead",
+            path.display()
+        )
+        .into());
+    }
+    let observed = value.get("observed_at_unix").and_then(Value::as_u64);
+    let Some(observed_at_unix) = observed else {
+        return Err(format!(
+            "{} lists a removal but records no observed_at_unix",
+            path.display()
+        )
+        .into());
+    };
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |span| span.as_secs());
+    if observed_at_unix > now {
+        return Err(format!(
+            "{} was observed in the future ({observed_at_unix} > {now}); it cannot be sweep evidence yet",
+            path.display()
+        )
+        .into());
+    }
+    Ok(names.into_iter().collect())
 }
 
 fn sample(names: &BTreeSet<String>) -> String {
@@ -147,4 +231,109 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
         parts.join("\n  ")
     )
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "llmux2-inventory-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SERVED: &str =
+        "[server]\nlisten = \"127.0.0.1:8090\"\n\n[[models]]\nname = \"test-model\"\n\
+        [[models.deployments]]\nid = \"test-leg\"\nprovider = \"openai_responses\"\n\
+        upstream_model = \"gpt-5-mini\"\nbilling = \"free\"\n";
+
+    /// The M11 shape: same model, leg and credential ids, one billing class
+    /// flipped. Item 3 compares identity only, so the guard must pass and
+    /// leave the class change to the billing gate.
+    #[test]
+    fn the_guard_compares_identity_and_not_a_billing_class() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            SERVED.replace("billing = \"free\"", "billing = \"billed\""),
+        )
+        .unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("a billing flip keeps every id and is not an inventory drop");
+    }
+
+    #[test]
+    fn a_nonempty_dead_list_without_sweep_evidence_cannot_explain_a_removal() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        fs::write(
+            dir.0.join("dead-models.json"),
+            r#"{"schema_version": 1, "models": ["test-model"]}"#,
+        )
+        .unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, "[server]\nlisten = \"127.0.0.1:8090\"\n").unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(error.contains("run_id"), "{error}");
+    }
+
+    #[test]
+    fn a_bare_model_list_cannot_explain_a_removal() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        fs::write(dir.0.join("dead-models.json"), "[\"test-model\"]").unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, "[server]\nlisten = \"127.0.0.1:8090\"\n").unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(error.contains("bare model list"), "{error}");
+    }
+
+    #[test]
+    fn a_swept_model_with_run_evidence_may_be_removed() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        let observed = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |span| span.as_secs());
+        fs::write(
+            dir.0.join("dead-models.json"),
+            format!(
+                r#"{{"schema_version": 1, "run_id": "probe-1", "observed_at_unix": {observed}, "models": ["test-model"]}}"#
+            ),
+        )
+        .unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, "[server]\nlisten = \"127.0.0.1:8090\"\n").unwrap();
+        check(&dir.0, "a", &candidate).expect("the sweep's own evidence explains the removal");
+    }
+
+    #[test]
+    fn an_empty_list_needs_no_evidence() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), SERVED).unwrap();
+        fs::write(dir.0.join("dead-models.json"), "[]").unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, SERVED).unwrap();
+        check(&dir.0, "a", &candidate).expect("nothing removed, nothing to explain");
+    }
 }

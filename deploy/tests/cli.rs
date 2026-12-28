@@ -231,11 +231,16 @@ fn handoff_probe_fixture_with_log(
     if !live_extra.is_empty() {
         // A model only the live slot carries is exactly what the sweep leaves
         // in dead-models.json. The inventory guard reads that file as the
-        // evidence for the removal, so the probe still runs and this fixture
-        // keeps testing how the removed sibling's usage counts.
+        // evidence for the removal, so it carries the run the sweep recorded.
         fs::write(
             root.join("dead-models.json"),
-            serde_json::to_vec(&live_only_model_names(live_extra)).unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "run_id": "probe-test",
+                "observed_at_unix": 1_700_000_000u64,
+                "models": live_only_model_names(live_extra),
+            }))
+            .unwrap(),
         )
         .unwrap();
     }

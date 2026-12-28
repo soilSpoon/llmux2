@@ -1065,7 +1065,7 @@ fn sweep_accumulates_streaks_toward_the_dead_list() {
 }
 
 #[test]
-fn dead_file_writes_the_dead_model_list() {
+fn dead_file_writes_the_dead_model_list_with_its_run_evidence() {
     let home = Home::new();
     let dead_file = home.0.join("dead.json");
     let (gateway, stop) = Gateway::start(vec![
@@ -1088,7 +1088,20 @@ fn dead_file_writes_the_dead_model_list() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(summary(&output)["dead"], json!(["alpha"]));
     let written: Value = serde_json::from_str(&fs::read_to_string(dead_file).unwrap()).unwrap();
-    assert_eq!(written, json!(["alpha"]));
+    assert_eq!(written["models"], json!(["alpha"]));
+    assert_eq!(written["schema_version"], json!(1));
+    assert!(
+        written["run_id"]
+            .as_str()
+            .is_some_and(|run| !run.is_empty()),
+        "the evidence must name the run that observed the lanes: {written}"
+    );
+    assert!(
+        written["observed_at_unix"]
+            .as_u64()
+            .is_some_and(|at| at > 0),
+        "the evidence must be dated: {written}"
+    );
     stop.send(()).unwrap();
 }
 
@@ -1563,7 +1576,7 @@ fn a_dead_alias_marks_its_canonical_route_dead() {
     // so the dead list names the canonical route.
     assert_eq!(summary(&output)["dead"], json!(["zeta"]));
     let written: Value = serde_json::from_str(&fs::read_to_string(&dead_file).unwrap()).unwrap();
-    assert_eq!(written, json!(["zeta"]));
+    assert_eq!(written["models"], json!(["zeta"]));
     stop.send(()).unwrap();
 }
 
@@ -1607,7 +1620,7 @@ fn hourly_404s_reach_the_sweep_dead_file_even_when_the_sweep_skips_the_lane() {
     assert_eq!(check(&report, "chat:alpha")["skipped"], "daily_cap");
     assert_eq!(gateway.chat_models(), ["alpha", "alpha", "beta", "gamma"]);
     let written: Value = serde_json::from_str(&fs::read_to_string(&dead_file).unwrap()).unwrap();
-    assert_eq!(written, json!(["alpha"]));
+    assert_eq!(written["models"], json!(["alpha"]));
     stop.send(()).unwrap();
 }
 
@@ -1672,8 +1685,13 @@ fn sweep_with(home: &Home, gateway: &Gateway, state: &str, extra: &[&str]) -> Ou
         .output()
         .unwrap()
 }
+/// The model list of the sweep's evidence object (`dead-models.json` also
+/// carries the run_id and observed_at_unix the deploy guard requires).
 fn dead_file(home: &Home) -> Value {
-    serde_json::from_str(&fs::read_to_string(home.0.join("dead-models.json")).unwrap()).unwrap()
+    let written: Value =
+        serde_json::from_str(&fs::read_to_string(home.0.join("dead-models.json")).unwrap())
+            .unwrap();
+    written["models"].clone()
 }
 
 #[test]
