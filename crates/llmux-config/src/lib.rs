@@ -2651,6 +2651,18 @@ impl RawConfig {
                         }
                     }
                 }
+                // FreeCode2API is excluded from free routing (docs/free-providers.md,
+                // 2026-12-27): its terms forbid rotating devices or accounts to
+                // multiply free allowances. The adapter stays for an owner's own
+                // opt-in route, so no billing class the free-only gate could route
+                // is configurable: only `billed` passes. This asks the gate's own
+                // class question with the owned-subscription opt-in a free-only key
+                // may grant, so a class added to the gate is refused here too.
+                if provider.0.as_ref() == provider::FREECODE && dep.billing.eligible(true, true) {
+                    return Err(invalid(&format!(
+                        "deployment {id} uses the freecode provider, which docs/free-providers.md excludes from free routing; register it with billing = \"billed\" or drop the deployment"
+                    )));
+                }
                 let base_url = dep
                     .base_url
                     .as_deref()
@@ -4265,6 +4277,15 @@ billing = "billed"
             }),
             "the shipped example must not route free traffic to OpenCode through another adapter"
         );
+        // FreeCode2API is excluded from free routing (docs/free-providers.md,
+        // 2026-12-27), so the free sample must not carry its lanes back in.
+        assert!(
+            parsed
+                .deployments
+                .iter()
+                .all(|dep| dep.provider.0.as_ref() != provider::FREECODE),
+            "the free sample must not carry the FreeCode2API lanes"
+        );
         assert!(
             parsed.deployments.iter().all(|dep| {
                 dep.billing != Billing::Free
@@ -4358,6 +4379,69 @@ billing = "billed"
         let cf = &parsed.shared_quotas["cloudflare-free"];
         assert_eq!(cf.fixed[0].max, 30_000);
         assert_eq!(cf.fixed[0].span_secs, 86_400);
+    }
+
+    #[test]
+    fn a_freecode_deployment_is_rejected_for_every_free_gated_billing_class() {
+        std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret");
+        let text = |billing: &str| {
+            format!(
+                r#"
+[server]
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[credentials]]
+id = "freecode-key"
+kind = "api_key"
+provider = "freecode"
+key = "env:LLMUX_CONFIG_OAUTH_TEST_SECRET"
+
+[[models]]
+name = "freecode-deepseek"
+[[models.deployments]]
+id = "freecode-leg"
+credential = "freecode-key"
+base_url = "http://127.0.0.1:10088/v1"
+upstream_model = "free"
+billing = "{billing}"
+"#
+            )
+        };
+        for billing in [
+            Billing::Billed,
+            Billing::Free,
+            Billing::Included,
+            Billing::OwnedSubscription,
+        ] {
+            let name = match billing {
+                Billing::Billed => "billed",
+                Billing::Free => "free",
+                Billing::Included => "included",
+                Billing::OwnedSubscription => "owned_subscription",
+            };
+            // The guard must name the same classes the free-only gate can
+            // route: this assertion breaks when a class is added to the gate.
+            let gate_accepts = llmux_types::free_only_eligible(billing, false, true);
+            assert_eq!(gate_accepts, billing.eligible(true, true), "{name}");
+            let loaded = RuntimeConfig::parse(&text(name));
+            if gate_accepts {
+                let error = loaded.err().unwrap_or_else(|| {
+                    panic!("a freecode deployment with billing = \"{name}\" must be rejected as free supply")
+                });
+                assert!(
+                    error
+                        .to_string()
+                        .contains("docs/free-providers.md excludes from free routing"),
+                    "{error}"
+                );
+            } else {
+                loaded.expect("a billed freecode deployment must load");
+            }
+        }
+        // The guard is scoped to freecode: another provider keeps these classes.
+        let control =
+            text("included").replace(r#"provider = "freecode""#, r#"provider = "openai_compat""#);
+        RuntimeConfig::parse(&control).expect("the guard applies to freecode only");
     }
 
     #[test]
