@@ -334,31 +334,78 @@ fn announce_shell(opening: &PairOpening, warnings: &mut Vec<String>) {
 /// zero-leg shell the loader allows beside the pair. A name a declaration
 /// removed is never added, and a request spelling another model already answers
 /// as an alias adds no row: the alias would then be a duplicate spelling.
+///
+/// The row is not `{"name": ...}` alone. The loader's defaults are not the
+/// served copy's settings: a synthesized row would start supporting streaming,
+/// and the pair validation would then refuse a supply that never supported it
+/// even though the slot served that pair. So the row is the served copy's row
+/// when the trusted configuration states one, its legs aside, and otherwise the
+/// supply models' settings the pair validation reads.
 fn materialize_pair_opened_shells(
     config: &mut Value,
+    trusted: Option<&regen_guard::TrustedConfig>,
     declared: &HashSet<String>,
     dead: &mut HashSet<String>,
     added: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) {
     let openings = pair_openings(config);
-    for opening in openings {
+    for opening in &openings {
         if declared.contains(&opening.request) {
             continue;
         }
         let present = array(config, "models")
             .iter()
             .any(|model| string(model, "name") == opening.request);
-        let an_alias = array(config, "models").iter().any(|model| {
-            array(model, "aliases")
-                .iter()
-                .any(|alias| alias.as_str() == Some(opening.request.as_str()))
-        });
-        if present || an_alias {
+        if present {
             continue;
         }
+        // The loader refuses a pair whose request is an alias ("must name
+        // existing canonical models, not aliases"), and the site's declared pair
+        // is this name's only statement. So the pair's canonical spelling wins
+        // and the alias the restore brought back yields: the served owner keeps
+        // its row and its route, but not the spelling the pair declares.
+        let mut yielded: Vec<String> = Vec::new();
         if let Some(models) = config["models"].as_array_mut() {
-            models.push(json!({"name": opening.request}));
+            for model in models.iter_mut() {
+                let name = string(model, "name").to_owned();
+                let mut emptied = false;
+                if let Some(aliases) = model.get_mut("aliases").and_then(Value::as_array_mut) {
+                    let before = aliases.len();
+                    aliases.retain(|alias| alias.as_str() != Some(opening.request.as_str()));
+                    emptied = aliases.is_empty();
+                    if aliases.len() != before && !yielded.contains(&name) {
+                        yielded.push(name);
+                    }
+                }
+                if emptied {
+                    if let Some(object) = model.as_object_mut() {
+                        object.remove("aliases");
+                    }
+                }
+            }
+        }
+        if !yielded.is_empty() {
+            warnings.push(format!(
+                "model {}: the spelling a declared upgrade pair opens as its request; \
+                 dropped from {} where the restore had stated it as an alias",
+                opening.request,
+                yielded.join(", ")
+            ));
+        }
+        let mut row = match trusted
+            .and_then(|trusted| regen_guard::model_row(trusted, opening.request.as_str()))
+        {
+            Some(served) => served.clone(),
+            None => derived_shell_row(config, &opening.request, &openings),
+        };
+        if let Some(object) = row.as_object_mut() {
+            // The shell states no leg: the pair's supply legs are the routes.
+            object.remove("deployments");
+        }
+        row["name"] = json!(opening.request);
+        if let Some(models) = config["models"].as_array_mut() {
+            models.push(row);
         }
         dead.remove(&opening.request);
         if !added.contains(&opening.request) {
@@ -373,6 +420,56 @@ fn materialize_pair_opened_shells(
             opening.legs.join(", ")
         ));
     }
+}
+
+/// The settings a pair's validation reads, taken from the supply models that
+/// open `request`: a nonstreaming supply forces a nonstreaming request, and
+/// a restricted supply forces a request restricted to the keys all its pairs
+/// allow. Everything else stays at the loader's defaults, which the shell states
+/// by leaving the key out.
+fn derived_shell_row(config: &Value, request: &str, openings: &[PairOpening]) -> Value {
+    let supplies: Vec<&Value> = openings
+        .iter()
+        .filter(|opening| opening.request == request)
+        .filter_map(|opening| {
+            array(config, "models")
+                .iter()
+                .find(|model| string(model, "name") == opening.supply)
+        })
+        .collect();
+    let mut row = json!({"name": request});
+    let streams = supplies
+        .iter()
+        .all(|supply| supply["capabilities"]["stream"].as_bool().unwrap_or(true));
+    if !streams {
+        row["capabilities"] = json!({"stream": false});
+    }
+    let mut allowed: Option<Vec<String>> = None;
+    let mut every_states = !supplies.is_empty();
+    for supply in &supplies {
+        let Some(keys) = supply["allowed_keys"].as_array() else {
+            every_states = false;
+            continue;
+        };
+        let names: Vec<String> = keys
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        allowed = Some(match allowed {
+            None => names,
+            Some(previous) => previous
+                .into_iter()
+                .filter(|name| names.contains(name))
+                .collect(),
+        });
+    }
+    if every_states {
+        if let Some(allowed) = allowed.filter(|keys| !keys.is_empty()) {
+            row["allowed_keys"] = json!(allowed);
+        }
+    }
+    row
 }
 
 /// Decides every legless row once, after every stage that can take a leg: a row
@@ -3375,18 +3472,14 @@ pub fn import_with_options(
         dead.insert(name.clone());
     }
     // A pair the site declared with no request row anywhere is the name's
-    // only statement, so its row joins the result before the restore can fill
-    // it and before the pair pruning judges the pair by the row it opens. The
-    // settle below decides finally whether the row stays: a pair the later
-    // stages left unserving explains no name, and the added row leaves with it.
+    // only statement, so its row joins the result -- but only after the
+    // trusted restore has had its say: `merge_routes` aborts on a row it finds
+    // without a deployments array, and it is the stage that states the served
+    // copy's row (aliases and capabilities included) when it has a route to
+    // restore. The settle below decides finally whether the row stays: a pair
+    // the later stages left unserving explains no name, and the added row
+    // leaves with it.
     let mut added_shells: Vec<String> = Vec::new();
-    materialize_pair_opened_shells(
-        &mut config,
-        &declared,
-        &mut dead,
-        &mut added_shells,
-        &mut warnings,
-    );
     if let Some(trusted) = &trusted {
         // The restore is told only the declared removals: parking empties a
         // row, it does not retire the name. A parked route is left out by the
@@ -3408,6 +3501,7 @@ pub fn import_with_options(
     // supply leg came back: ask the opening question again on the result.
     materialize_pair_opened_shells(
         &mut config,
+        trusted.as_ref(),
         &declared,
         &mut dead,
         &mut added_shells,

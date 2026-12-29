@@ -1393,12 +1393,16 @@ row in place as the zero-leg model shell the loader allows beside an explicit
 pair, with its aliases, whenever the pair's supply model and the supply legs it
 names survive in the candidate, and SHALL keep the pair that opens it. When the
 export and the site overlay both carry no row for that name, the import SHALL
-add the shell instead of leaving the name out. That decision SHALL be taken
-once, after every stage that can drop a leg, because a pair the identity cleanup
-emptied cannot answer the shell's name either. A request row that still carries
-legs SHALL NOT be rewritten by this rule. When the supply model, or a leg the
-pair names, does not survive, the import SHALL drop the pair and the name
-together and report both.
+add the shell instead of leaving the name out. The shell SHALL be added after the
+trusted free-route restore and after every stage that can drop a leg:
+`merge_routes` refuses a row it finds without a deployments array, and a pair the
+identity cleanup emptied cannot answer the shell's name either. The added row
+SHALL state the settings the pair validation reads, not the loader's defaults:
+the served copy's aliases and capabilities when the trusted configuration states
+that row, and otherwise the streaming support and key restrictions of the supply
+models the pair opens. A request row that still carries legs SHALL NOT be
+rewritten by this rule. When the supply model, or a leg the pair names, does not
+survive, the import SHALL drop the pair and the name together and report both.
 
 The deploy inventory guard SHALL read the active slot's `model_upgrades` and
 SHALL refuse a candidate that loses a request name such a pair opens. It SHALL
@@ -1436,6 +1440,31 @@ WHEN neither the export nor the site overlay carries a row for the request name
 a declared pair opens, and the pair's supply model and the leg it names survive
 THEN the import adds the request row as a zero-leg model shell, keeps the pair,
 and warns with the name and the leg the pair opens.
+
+#### Scenario: A served row's settings survive into the added shell
+
+WHEN the served copy states the pair-opened request row's aliases and a
+nonstreaming capability, and neither the export nor the site overlay carries the
+row
+THEN the import keeps the aliases and the nonstreaming capability on the added
+shell, so the nonstreaming supply the pair opens still validates, and a free
+route the served copy had for the name is restored into the row instead of the
+import refusing the row.
+
+#### Scenario: An added shell takes the capability its supply allows
+
+WHEN no served copy states the pair-opened request row and the supply model the
+pair opens does not stream
+THEN the added shell does not stream either, and the pair validates.
+
+#### Scenario: A restored alias yields a spelling a declared pair opens
+
+WHEN the trusted configuration states the pair-opened request name as another
+model's alias and the pair declares it as the request
+THEN the import drops that alias from the owner, keeps the owner's row and its
+free routes, adds the request row as the legless shell the pair opens, and keeps
+the pair, because the loader refuses a pair whose request is an alias and the
+site's declared pair is the name's only statement.
 
 #### Scenario: A pair-opened request name that disappears is refused
 

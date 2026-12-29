@@ -508,3 +508,245 @@ fn a_parked_pair_opened_name_keeps_its_unparked_trusted_free_route() {
     )
     .expect("the patched candidate keeps the trusted free route");
 }
+
+/// The streaming flag the result states for `name`: a row that says nothing
+/// takes the loader's default, which is streaming.
+fn streams(text: &str, name: &str) -> bool {
+    let document = toml::from_str::<toml::Value>(text).expect("the result is TOML");
+    document["models"]
+        .as_array()
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|model| model["name"].as_str() == Some(name))
+        })
+        .and_then(|model| model["capabilities"]["stream"].as_bool())
+        .unwrap_or(true)
+}
+
+/// The supply-only overlay with a supply model that does not stream: the pair
+/// the slot served, carried by an export that no longer streams it.
+fn nonstreaming_supply_only_overlay(supply_deployments: &str) -> String {
+    supply_only_overlay(supply_deployments).replace(
+        &format!("name = \"{SUPPLY}\"\n"),
+        &format!("name = \"{SUPPLY}\"\ncapabilities = {{ stream = false }}\n"),
+    )
+}
+
+/// The served copy's request row when the slot never streamed it, on a billed
+/// leg the free-route restore does not take: the capability has to survive into
+/// the shell because the row itself is synthesized.
+fn nonstreaming_trusted_copy() -> String {
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "{TRUSTED_CREDENTIAL}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREE_KEY"
+
+[[models]]
+name = "{REQUEST}"
+capabilities = {{ stream = false }}
+
+[[models.deployments]]
+id = "{TRUSTED_LEG}"
+credential = "{TRUSTED_CREDENTIAL}"
+upstream_model = "{REQUEST}"
+base_url = "https://paid.example/v1"
+billing = "billed"
+"#
+    )
+}
+
+/// Devin finding 5: the pair-opened name is missing from both import inputs and
+/// the served copy still has an unparked free route for it. `merge_routes`
+/// aborts on a row it finds without a deployments array, so inserting the shell
+/// before the restore stopped regeneration instead of writing the route. The
+/// restore must state the row first; the shell is only for a name it leaves
+/// unstated.
+#[test]
+fn a_trusted_free_route_still_fills_the_name_a_pair_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        supply_only_overlay(&format!("supply_deployments = [\"{SUPPLY_LEG}\"]")),
+    )
+    .unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, trusted_copy()).unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            trusted_config: Some(&trusted_path),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("the served copy states the row the pair opens");
+
+    let text = fs::read_to_string(&output).unwrap();
+    let inventory = ConfigInventory::parse(&text).expect("the result loads");
+    let request = model(&inventory, REQUEST).expect("the served copy's row is kept");
+    assert!(
+        request
+            .deployments
+            .iter()
+            .any(|leg| leg.id.as_ref() == TRUSTED_LEG),
+        "the served free route fills the name the pair opens: {text}"
+    );
+    assert!(
+        pair_kept(&inventory),
+        "the pair that opens the name stays: {text}"
+    );
+}
+
+/// Devin finding 6: the served copy never streamed the request. A shell built
+/// from the name alone takes the loader's streaming default, and the pair
+/// validation then refuses the nonstreaming supply the slot served.
+#[test]
+fn the_shell_keeps_the_nonstreaming_capability_of_the_served_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        nonstreaming_supply_only_overlay(&format!("supply_deployments = [\"{SUPPLY_LEG}\"]")),
+    )
+    .unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, nonstreaming_trusted_copy()).unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            trusted_config: Some(&trusted_path),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("a nonstreaming pair that served the slot regenerates");
+
+    let text = fs::read_to_string(&output).unwrap();
+    assert!(
+        !streams(&text, REQUEST),
+        "the shell keeps the served copy's capability, not the loader default: {text}"
+    );
+    let inventory = ConfigInventory::parse(&text).expect("the result loads");
+    assert!(
+        pair_kept(&inventory),
+        "the pair that opens the name stays: {text}"
+    );
+}
+
+/// Devin finding 6, without a served copy: nothing states the request's
+/// capabilities, so the shell takes them from the supply the pair opens. A
+/// nonstreaming supply cannot carry a streaming request.
+#[test]
+fn a_shell_without_a_served_row_derives_streaming_from_its_supply() {
+    let site =
+        nonstreaming_supply_only_overlay(&format!("supply_deployments = [\"{SUPPLY_LEG}\"]"));
+    let (text, _warnings, _runtime) = run(&site).expect("the nonstreaming pair regenerates");
+
+    assert!(
+        !streams(&text, REQUEST),
+        "the shell derives the capability from the supply it opens: {text}"
+    );
+    let inventory = ConfigInventory::parse(&text).expect("the result loads");
+    assert!(
+        model(&inventory, REQUEST).is_some(),
+        "the pair-opened name is kept: {text}"
+    );
+}
+
+/// The served copy's other model answers to the pair-opened spelling as an
+/// alias, on a free route the restore brings back. Devin finding 1's example:
+/// the exported model is gone, the overlay declares only the pair, and the
+/// trusted copy still owns the spelling.
+fn alias_owner_copy() -> String {
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "{TRUSTED_CREDENTIAL}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREE_KEY"
+
+[[models]]
+name = "muse-spark-1.1"
+aliases = ["{REQUEST}"]
+
+[[models.deployments]]
+id = "{TRUSTED_LEG}"
+credential = "{TRUSTED_CREDENTIAL}"
+upstream_model = "muse-spark-1.1"
+base_url = "https://free.example/v1"
+billing = "free"
+"#
+    )
+}
+
+/// Devin finding 1: restored alias ownership of the pair-opened spelling. The
+/// loader refuses a pair whose request is an alias, and the site's declared pair
+/// is the name's only statement, so the canonical spelling wins and the restored
+/// alias yields: the served owner keeps its row and its free route, and the pair
+/// keeps a legless canonical row instead of the two competing spellings.
+#[test]
+fn a_restored_alias_yields_the_spelling_a_declared_pair_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        supply_only_overlay(&format!("supply_deployments = [\"{SUPPLY_LEG}\"]")),
+    )
+    .unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, alias_owner_copy()).unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            trusted_config: Some(&trusted_path),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("the restored alias yields instead of colliding with the pair");
+
+    let text = fs::read_to_string(&output).unwrap();
+    let inventory = ConfigInventory::parse(&text).expect("the result loads");
+    let request = model(&inventory, REQUEST).expect("the pair keeps a canonical row");
+    assert!(
+        request.deployments.is_empty(),
+        "the canonical row is the legless shell, not a second route: {text}"
+    );
+    let owner = model(&inventory, "muse-spark-1.1").expect("the restored owner keeps its row");
+    assert!(
+        owner
+            .deployments
+            .iter()
+            .any(|leg| leg.id.as_ref() == TRUSTED_LEG),
+        "the restored owner keeps the free route the restore brought back: {text}"
+    );
+    assert!(
+        !owner.aliases.iter().any(|alias| alias.as_ref() == REQUEST),
+        "the owner yields the spelling the declared pair opens: {text}"
+    );
+    assert!(
+        pair_kept(&inventory),
+        "the pair still opens the name: {text}"
+    );
+}
