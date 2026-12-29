@@ -351,6 +351,17 @@ fn expired(deployment: &DeploymentInventory, now: SystemTime) -> bool {
     deployment.effective_expiry().is_some_and(|end| now >= end)
 }
 
+/// Whether the live slot starts this leg's credential disabled: routing skips
+/// every deployment on it, so its legs are not supply the slot serves. The
+/// importer's `credential_stopped` (`crates/llmux-import/src/regen_guard.rs`)
+/// makes the same judgment when it regenerates.
+fn stopped_leg(deployment: &DeploymentInventory, stopped: &BTreeSet<&str>) -> bool {
+    deployment
+        .credential
+        .as_deref()
+        .is_some_and(|credential| stopped.contains(credential))
+}
+
 /// Fail when the candidate drops a model, deployment or credential the active
 /// slot serves, except a model the sweep named dead (its legs go with it).
 pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
@@ -400,6 +411,30 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
 
     let mut lost_models = BTreeSet::new();
     let mut lost_deployments = deployment_ids(&live);
+    // A credential the slot starts disabled serves no leg: routing has already
+    // stopped every one of them, so a candidate that leaves them out removes
+    // nothing the slot was serving. Its row stays in `served_credentials` above
+    // and below, because deleting the row is still a removal no entry retired.
+    let stopped: BTreeSet<&str> = live
+        .credentials
+        .iter()
+        .filter(|(_, credential)| credential.disabled)
+        .map(|(id, _)| id.as_ref())
+        .collect();
+    let stopped_ids: BTreeSet<String> = live
+        .models
+        .iter()
+        .flat_map(|model| model.deployments.iter())
+        .filter(|deployment| stopped_leg(deployment, &stopped))
+        .map(|deployment| deployment.id.to_string())
+        .collect();
+    if !stopped_ids.is_empty() {
+        eprintln!(
+            "llmux2-deploy: inventory guard left {} served leg(s) on a disabled credential out of the removal check: {}",
+            stopped_ids.len(),
+            sample(&stopped_ids)
+        );
+    }
     // The legs that draw on a retired credential leave by the declaration, not
     // by silence: the id is removed here instead of later, so a model rule can
     // count them as explained.
@@ -413,6 +448,7 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
     lost_deployments.retain(|id| {
         !candidate_deployments.contains(id)
             && !expired_ids.contains(id)
+            && !stopped_ids.contains(id)
             && !retired_leg_ids.contains(id)
     });
     // A leg the candidate files under a new id or model name is the same supply
@@ -481,6 +517,7 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
                 .all(|(deployment, parked)| {
                     *parked
                         || expired(deployment, now)
+                        || stopped_leg(deployment, &stopped)
                         || retired_leg(deployment, &retired)
                         || supply_survives(&candidate_supplies, deployment)
                 });
@@ -708,6 +745,55 @@ mod tests {
         )
     }
 
+    /// The same two credential rows with the parked credential started
+    /// disabled: routing skips every leg on it, so the live slot serves none
+    /// of them.
+    fn head_with_disabled_credential() -> String {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:8090\"\n\n\
+             [[credentials]]\nkind = \"api_key\"\n\
+             id = \"{PARKED_CREDENTIAL}\"\nprovider = \"openai\"\nkey = \"test\"\n\
+             disabled = true\n\n\
+             [[credentials]]\nkind = \"api_key\"\n\
+             id = \"{OTHER_CREDENTIAL}\"\nprovider = \"openai\"\nkey = \"test\"\n\n"
+        )
+    }
+
+    /// A candidate that keeps both credential rows and serves one leg on the
+    /// other credential: the model that drew only on the first credential left.
+    fn without_test_model() -> String {
+        two_credentials_head()
+            + &model_with_legs(
+                "keep-model",
+                &[leg_of(
+                    "keep-leg",
+                    "gpt-5-mini",
+                    OTHER_CREDENTIAL,
+                    "free",
+                    "aicode-consumers",
+                )],
+            )
+    }
+
+    /// A candidate that kept the other credential row and one leg on it: a
+    /// configuration the gateway loads, with the parked credential gone.
+    fn other_credential_only() -> String {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:8090\"\n\n\
+             [[credentials]]\nkind = \"api_key\"\n\
+             id = \"{OTHER_CREDENTIAL}\"\nprovider = \"openai\"\nkey = \"test\"\n\n"
+        ) + &model_with_legs(
+            "keep-model",
+            &[leg_of(
+                "keep-leg",
+                "gpt-5-mini",
+                OTHER_CREDENTIAL,
+                "free",
+                "aicode-consumers",
+            )],
+        )
+    }
+
     /// One model carrying the legs a candidate may renumber.
     fn model_with_legs(name: &str, legs: &[String]) -> String {
         let mut text = format!("[[models]]\nname = \"{name}\"\n");
@@ -893,6 +979,69 @@ mod tests {
                 "free",
                 "aicode-consumers",
             ),
+        );
+    }
+
+    /// S2: a credential the live slot starts disabled serves no leg through
+    /// routing, so a candidate that leaves its leg out loses no supply. The
+    /// judgment is the importer's own `credential_stopped`
+    /// (`crates/llmux-import/src/regen_guard.rs`), reused rather than restated.
+    #[test]
+    fn a_disabled_credential_no_longer_serves_its_leg() {
+        let dir = Dir::new();
+        let live = head_with_disabled_credential()
+            + &model_with_legs("test-model", &[supply_leg("test-leg-1")]);
+        fs::write(dir.0.join("llmux-a.toml"), live).unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, without_test_model()).unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("a leg on a disabled credential is not supply the slot serves");
+    }
+
+    /// The baseline the S2 rule needs: the same removal on a credential the
+    /// slot serves is still a loss, so the rule cannot be passing everything.
+    #[test]
+    fn an_active_credential_losing_its_leg_is_still_a_loss() {
+        let dir = Dir::new();
+        let live =
+            two_credentials_head() + &model_with_legs("test-model", &[supply_leg("test-leg-1")]);
+        fs::write(dir.0.join("llmux-a.toml"), live).unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, without_test_model()).unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains("test-leg-1"),
+            "the lost leg must be named: {error}"
+        );
+        assert!(
+            error.contains("deployments dropped"),
+            "the refusal must be a leg loss: {error}"
+        );
+        assert!(
+            error.contains("test-model"),
+            "the model left with no leg was dropped too: {error}"
+        );
+    }
+
+    /// S2 excuses only the leg. Routing may start a credential disabled, but
+    /// deleting its row is a removal no entry retired, so the guard still
+    /// refuses it.
+    #[test]
+    fn a_disabled_credential_row_still_may_not_disappear() {
+        let dir = Dir::new();
+        let live = head_with_disabled_credential()
+            + &model_with_legs("test-model", &[supply_leg("test-leg-1")]);
+        fs::write(dir.0.join("llmux-a.toml"), live).unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, other_credential_only()).unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains("credentials dropped"),
+            "the row removal must be refused: {error}"
+        );
+        assert!(
+            error.contains(PARKED_CREDENTIAL),
+            "the dropped row must be named: {error}"
         );
     }
 
