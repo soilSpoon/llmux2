@@ -277,6 +277,15 @@ fn unexpired(stamp: Option<&str>, now: SystemTime) -> bool {
     expires.unix_timestamp() > now
 }
 
+/// A leg stops serving at the earlier of `expires_at` and `free_until`,
+/// as the runtime and the deploy inventory guard read it
+/// (`DeploymentInventory::effective_expiry`).
+fn route_expired(deployment: &Value, now: SystemTime) -> bool {
+    ["expires_at", "free_until"]
+        .iter()
+        .any(|field| !unexpired(deployment[*field].as_str(), now))
+}
+
 fn raw_free_eligible(
     deployment: &Value,
     credentials: &HashMap<&str, &Value>,
@@ -284,7 +293,7 @@ fn raw_free_eligible(
 ) -> bool {
     if deployment["billing"].as_str() != Some("free")
         || deployment["fallback"].as_bool() == Some(true)
-        || !unexpired(deployment["expires_at"].as_str(), now)
+        || route_expired(deployment, now)
     {
         return false;
     }
@@ -338,7 +347,7 @@ fn deployment_expired_in_final(config: &Value, route: &Value, now: SystemTime) -
         .flatten()
         .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
         .filter(|deployment| deployment["id"].as_str() == Some(id))
-        .any(|deployment| !unexpired(deployment["expires_at"].as_str(), now))
+        .any(|deployment| route_expired(deployment, now))
 }
 
 fn final_provider<'a>(config: &'a Value, deployment: &'a Value) -> Option<&'a str> {
@@ -687,11 +696,22 @@ fn state_missing_allowed_keys_on_model(config: &mut Value, raw_model: &Value, na
     state_missing_allowed_keys(model, raw_model);
 }
 
-fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result<(), String> {
+fn restore_priority_order(
+    deployments: &mut [Value],
+    routes: &[Value],
+    deferred: &HashSet<String>,
+) -> Result<(), String> {
     let restored: HashSet<&str> = routes
         .iter()
         .filter_map(|route| route["id"].as_str())
+        .filter(|id| !deferred.contains(*id))
         .collect();
+    // A model whose every route was left to the patch has nothing to place:
+    // the rows stay exactly as regeneration wrote them, so a declared rule
+    // matches the class and priority the candidate states.
+    if restored.is_empty() {
+        return Ok(());
+    }
     let Some(min_billed) = deployments
         .iter()
         .filter(|deployment| {
@@ -705,6 +725,7 @@ fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result
     };
     let mut groups: Vec<i64> = routes
         .iter()
+        .filter(|route| route["id"].as_str().is_some_and(|id| restored.contains(id)))
         .filter_map(|route| route["priority"].as_i64())
         .collect();
     groups.sort_unstable();
@@ -717,6 +738,9 @@ fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result
         .ok_or_else(|| "could not place trusted free routes ahead of billed routes".to_owned())?;
     for route in routes {
         let id = route["id"].as_str().unwrap_or_default();
+        if !restored.contains(id) {
+            continue;
+        }
         let Some(priority) = route["priority"].as_i64() else {
             continue;
         };
@@ -809,7 +833,7 @@ fn verify_trusted_headers(current: &Value, trusted: &Value, id: &str) -> Result<
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .map(|(_, value)| value)
         });
-        if current.is_some_and(|current| current != value) {
+        if current != Some(value) {
             return Err(format!(
                 "trusted free route {id} header {name} conflicts with regenerated route; refusing to write regressed config"
             ));
@@ -838,6 +862,10 @@ fn merge_routes(
         let deployments = model["deployments"]
             .as_array_mut()
             .ok_or_else(|| format!("model {name} deployments must be an array"))?;
+        // Rows the regenerated copy already carries with another identity are
+        // left to the site patch, so they are not rows this stage restored and
+        // their priority must stay where regeneration put them.
+        let mut deferred: HashSet<String> = HashSet::new();
         for route in routes {
             let id = route["id"].as_str().unwrap_or_default();
             if let Some(index) = deployments
@@ -849,6 +877,7 @@ fn merge_routes(
                     // or address after regeneration. Leave the regenerated row
                     // untouched so the patch sees what the importer wrote, and
                     // let verify_trusted_routes decide on the patched config.
+                    deferred.insert(id.to_owned());
                     warnings.push(format!(
                         "trusted free route {id}: regenerated identity differs from the served copy; judged after the site patch"
                     ));
@@ -859,7 +888,7 @@ fn merge_routes(
                 deployments.push(route.clone());
             }
         }
-        return restore_priority_order(deployments, routes);
+        return restore_priority_order(deployments, routes, &deferred);
     }
     let mut model = raw_model.clone();
     if aliases.is_empty() {
@@ -899,7 +928,7 @@ fn trusted_route_candidates<'a>(
             let raw = raw_deployments?.get(index)?;
             if inventory.billing != Billing::Free
                 || raw["fallback"].as_bool() == Some(true)
-                || inventory.expires_at.is_some_and(|expires| now >= expires)
+                || inventory.effective_expiry().is_some_and(|end| now >= end)
                 || forbidden_resurrection(inventory.provider.0.as_ref(), &inventory.base_url)
                 || inventory.credential.as_ref().is_some_and(|id| {
                     trusted
