@@ -101,6 +101,263 @@ const EXPORT: &str = include_str!("fixtures/db-dump.json");
 /// Pinned so an expiry rule can never make the comparison depend on the clock.
 const NOW: u64 = 1_798_416_000;
 
+/// R1: the served slot carries a free lane whose free window closed long
+/// before this run, plus a paid sibling that keeps the model servable. The
+/// runtime and the deploy inventory stop that lane at `free_until`, so it is
+/// not a route regeneration owes.
+const SERVED_LANE_PAST_ITS_FREE_WINDOW: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 0
+free_until = "2020-01-01T00:00:00Z"
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 1
+"#;
+
+/// What regeneration wrote before any rule runs: both lanes billed, the shape
+/// the export states once the free window has closed.
+const CANDIDATE_LANE_PAST_ITS_FREE_WINDOW: &str = r#"[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "billed"
+priority = 0
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 1
+"#;
+
+/// The site retires the lane whose free window closed and keeps its paid
+/// sibling: a rule the guard must read as a decision, not as a lost route.
+const RULE_THAT_REMOVES_THE_CLOSED_FREE_LANE: &str = r#"schema_version = 2
+
+[[remove_row]]
+model = "dahl-flash"
+id = "dahl-flash-0"
+upstream = "dahl-flash"
+"#;
+
+/// R2: a served free lane demoted into a billed row by the export, as the
+/// Dahl rollout states it before its rule restores the class and priority.
+const SERVED_DEMOTED_LANE: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 2
+"#;
+
+/// The regenerated copy states the same leg billed at priority 0, next to a
+/// paid sibling that shares that priority.
+const CANDIDATE_DEMOTED_LANE: &str = r#"[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "billed"
+priority = 0
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 0
+"#;
+
+/// The Dahl rule: it owns the class of the leg plus its priority, and it
+/// matches the leg at priority 0 exactly as the candidate states it.
+const RULE_THAT_RESTORES_THE_DAHL_CLASS: &str = r#"schema_version = 2
+
+[[class_leg]]
+base_url = "https://dahl.example/v1"
+credential = "dahl-free"
+billing_from = "billed"
+billing_to = "free"
+priority_ids = ["dahl-flash-0"]
+priority_from = "0"
+priority_to = "2"
+"#;
+
+/// R3·R4: the served slot states a reference header on its first free lane and
+/// a second free lane that keeps the model servable while the first is rebuilt.
+const SERVED_ROUTE_WITH_TENANT_HEADER: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 0
+[models.deployments.headers]
+x-tenant = "env:SECONDARY_TENANT"
+
+[[models.deployments]]
+id = "dahl-flash-1"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 1
+"#;
+
+/// The same two legs regenerated as billed rows that state no header; the
+/// importer puts the served reference back on the leg it recognises.
+const CANDIDATE_ROUTE_WITHOUT_HEADER: &str = r#"[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "billed"
+priority = 0
+
+[[models.deployments]]
+id = "dahl-flash-1"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "billed"
+priority = 1
+"#;
+
+/// A rule set that rebuilds the first leg from a declared block: the row keeps
+/// the served identity, class, credential and address, and states no header.
+/// The guard has to judge the rebuilt row, not the bytes the importer wrote.
+const RULE_THAT_REBUILDS_THE_ROW_WITHOUT_ITS_HEADER: &str = r#"schema_version = 2
+
+[[class_leg]]
+base_url = "https://dahl.example/v1"
+credential = "dahl-free"
+billing_from = "billed"
+billing_to = "free"
+
+[[remove_row]]
+model = "dahl-flash"
+id = "dahl-flash-0"
+upstream = "dahl-flash"
+
+[[insert_block]]
+table = "models"
+block = '''
+[[models]]
+name = "dahl-shadow"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 0
+'''
+"#;
+
 struct Fixture {
     root: PathBuf,
     trusted: PathBuf,
@@ -110,6 +367,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(SERVED, CANDIDATE_BEFORE_RULES)
+    }
+
+    /// The same pipeline over a served slot and a candidate the test states,
+    /// so a case can name its own lanes without touching the shared shapes.
+    fn with(served: &str, candidate: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
             "llmux2-ops-guard-{}-{}",
@@ -118,16 +381,16 @@ impl Fixture {
         ));
         let trusted = root.join("llmux-a.toml");
         let secrets = root.join("secrets");
-        let candidate = root.join("llmux-next.toml");
+        let candidate_path = root.join("llmux-next.toml");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&secrets).unwrap();
-        fs::write(&trusted, SERVED).unwrap();
-        fs::write(root.join("site.toml"), CANDIDATE_BEFORE_RULES).unwrap();
+        fs::write(&trusted, served).unwrap();
+        fs::write(root.join("site.toml"), candidate).unwrap();
         Self {
             root,
             trusted,
             secrets,
-            candidate,
+            candidate: candidate_path,
         }
     }
 
@@ -209,6 +472,23 @@ fn leg_billing(document: &toml::Value, id: &str) -> Option<String> {
         .and_then(|deployment| deployment.get("billing"))
         .and_then(toml::Value::as_str)
         .map(str::to_owned)
+}
+
+fn leg_priority(document: &toml::Value, id: &str) -> Option<i64> {
+    document
+        .get("models")?
+        .as_array()?
+        .iter()
+        .flat_map(|model| {
+            model
+                .get("deployments")
+                .and_then(toml::Value::as_array)
+                .map(|deployments| deployments.as_slice())
+                .unwrap_or_default()
+        })
+        .find(|deployment| deployment.get("id").and_then(toml::Value::as_str) == Some(id))
+        .and_then(|deployment| deployment.get("priority"))
+        .and_then(toml::Value::as_integer)
 }
 
 /// The candidate the rules run on is not what ships: the guard must judge the
@@ -297,4 +577,83 @@ fn a_missing_candidate_is_reported() {
     )
     .expect_err("a missing candidate must not read as a pass");
     assert!(error.contains("could not read --verify-trusted"), "{error}");
+}
+
+/// R1: a lane stops serving at the earlier of `expires_at` and `free_until`, so
+/// a lane whose free window closed before this run is not a route regeneration
+/// owes. A rule that retires it is the site's decision, and the guard must read
+/// the patched copy that way instead of reporting a lost route.
+#[test]
+fn a_lane_past_its_free_window_is_not_a_route_the_patch_owes() {
+    let fixture = Fixture::with(
+        SERVED_LANE_PAST_ITS_FREE_WINDOW,
+        CANDIDATE_LANE_PAST_ITS_FREE_WINDOW,
+    );
+    fixture.import();
+    fixture.site_patch(RULE_THAT_REMOVES_THE_CLOSED_FREE_LANE);
+    let patched = fixture.candidate();
+    assert!(
+        !patched.contains("dahl-flash-0"),
+        "the rule must have retired the lane whose free window closed: {patched}"
+    );
+    assert!(
+        patched.contains("dahl-paid-0"),
+        "the paid sibling the rule keeps must still be there: {patched}"
+    );
+    fixture
+        .verify()
+        .expect("a lane whose free window closed is not a route regeneration lost");
+}
+
+/// R2: a demoted served lane reaches the declared rule at the priority the
+/// candidate states. Restoring it as a live free route before the patch would
+/// move it ahead of its billed sibling, and the rule that matches priority 0
+/// would then never apply.
+#[test]
+fn the_patch_still_moves_a_demoted_trusted_lane_to_its_declared_priority() {
+    let fixture = Fixture::with(SERVED_DEMOTED_LANE, CANDIDATE_DEMOTED_LANE);
+    fixture.import();
+    fixture.site_patch(RULE_THAT_RESTORES_THE_DAHL_CLASS);
+    let patched: toml::Value = toml::from_str(&fixture.candidate()).unwrap();
+    assert_eq!(
+        leg_billing(&patched, "dahl-flash-0"),
+        Some("free".to_owned()),
+        "the declared rule owns this leg's class"
+    );
+    assert_eq!(
+        leg_priority(&patched, "dahl-flash-0"),
+        Some(2),
+        "the declared rule matched the priority the candidate stated"
+    );
+    fixture
+        .verify()
+        .expect("the patched leg is the served free route again");
+}
+
+/// R3·R4: a served free route states a reference header. When the patch rebuilds
+/// that row with the served identity, class, credential and address but without
+/// its header, the guard must refuse instead of passing on an absent header.
+/// One test covers both findings: they name the same miss (`current` is `None`).
+#[test]
+fn a_rebuilt_row_that_lost_a_served_header_is_refused() {
+    let fixture = Fixture::with(
+        SERVED_ROUTE_WITH_TENANT_HEADER,
+        CANDIDATE_ROUTE_WITHOUT_HEADER,
+    );
+    fixture.import();
+    let imported = fixture.candidate();
+    assert!(
+        imported.contains("env:SECONDARY_TENANT"),
+        "the importer must put the served reference header back: {imported}"
+    );
+    fixture.site_patch(RULE_THAT_REBUILDS_THE_ROW_WITHOUT_ITS_HEADER);
+    let patched = fixture.candidate();
+    assert!(
+        !patched.contains("SECONDARY_TENANT"),
+        "the rebuilt row carries no header any more: {patched}"
+    );
+    let refusal = fixture
+        .verify()
+        .expect_err("a rebuilt row that lost a served header must be refused");
+    assert!(refusal.contains("header x-tenant"), "{refusal}");
 }
