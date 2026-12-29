@@ -153,7 +153,7 @@ impl Replay {
             &self.candidate,
             Some(&self.secrets),
             &llmux_import::ImportOptions {
-                overlay: Some(&self.box_candidate),
+                overlay: None,
                 trusted_config: Some(&self.served),
                 parked_legs: Some(&self.parked()),
                 listen: Some("127.0.0.1:8090"),
@@ -196,6 +196,18 @@ impl Replay {
             None,
         )
     }
+}
+
+/// Every model name the candidate carries, so a test can say what the export
+/// produced before it judges a route.
+fn model_names(text: &str) -> Vec<String> {
+    let document = toml::from_str::<toml::Value>(text).unwrap();
+    document["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| model["name"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// The free rows the candidate carries for a model, as `id`, `base_url` and
@@ -313,6 +325,14 @@ fn the_box_pair_survives_the_import_the_catalogue_and_the_guard() {
         report.deployments
     );
     let imported = fs::read_to_string(&replay.candidate).unwrap();
+    let names = model_names(&imported);
+    assert!(
+        names.iter().any(|name| name == "gemma-4-31b-it"),
+        "the emitted catalogue must carry the served model the box's own export states; \
+         the import wrote {} models, starting with {:?}",
+        names.len(),
+        names.iter().take(8).collect::<Vec<_>>()
+    );
     let restored = free_rows(&imported, "gemma-4-31b-it");
     assert!(
         !restored.is_empty(),
