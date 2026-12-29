@@ -21,6 +21,14 @@ temporary directory and points every `file:` reference there at a synthetic file
 of public marker bytes, the same substitution the import stage makes for a
 reference that lives on the deploy host. Both documents share one mapping, so a
 reference the served slot and the patched copy both use still compares equal.
+
+`llmux-config` also compares each `server.key_policies[].key` with the configured
+client keys by resolved value rather than by path, and the pair states a policy
+for `secrets/client-1`, whose key material is one of the configured client keys
+under another path. The test gives that path the personal key's marker bytes and
+keeps the two paths distinct, so the config loads without merging any reference
+string the guard compares.
+
 Routing, class, credential and priority bytes reach the rules unchanged; no row
 is dropped and no comparison is skipped.
 

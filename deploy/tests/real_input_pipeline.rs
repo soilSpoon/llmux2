@@ -88,6 +88,13 @@ impl RealPair {
     /// documents share one mapping, so a reference the served slot and the
     /// patched copy both use still compares equal, exactly as the guard expects
     /// on the box.
+    ///
+    /// `llmux-config` compares `server.key_policies[].key` with the configured
+    /// client keys by *resolved value*, and the box's policy names
+    /// `secrets/client-1`, whose key material is one of the configured client
+    /// keys under another path. The two paths stay distinct here and only
+    /// share bytes, so the validity check passes without merging any reference
+    /// string the guard compares.
     fn resolve_references(&self) {
         let served = fs::read_to_string(&self.served).unwrap();
         let patched = fs::read_to_string(&self.candidate).unwrap();
@@ -96,10 +103,20 @@ impl RealPair {
         paths.sort();
         paths.dedup();
         let mut mapping = BTreeMap::new();
+        let mut markers = BTreeMap::new();
         for (index, path) in paths.iter().enumerate() {
             let file = self.secrets.join(format!("reference-{index}.key"));
-            fs::write(&file, format!("public-validation-only-{index}")).unwrap();
             mapping.insert(path.clone(), file.to_string_lossy().into_owned());
+            markers.insert(path.clone(), format!("public-validation-only-{index}"));
+        }
+        if let Some(marker) = markers
+            .get("/home/opc/llmux2/secrets/client-personal.key")
+            .cloned()
+        {
+            markers.insert("/home/opc/llmux2/secrets/client-1".to_owned(), marker);
+        }
+        for (path, file) in &mapping {
+            fs::write(file, markers.get(path).unwrap()).unwrap();
         }
         fs::write(&self.served, rewrite_references(&served, &mapping)).unwrap();
         fs::write(&self.candidate, rewrite_references(&patched, &mapping)).unwrap();
