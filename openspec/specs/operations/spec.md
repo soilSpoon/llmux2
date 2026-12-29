@@ -1199,9 +1199,12 @@ models the identity cleanup leaves plus the models the restore gives an eligible
 free route, not the candidate before that cleanup: a model whose every leg
 conflicts with its own name leaves with its aliases, so a spelling it no longer
 answers to SHALL NOT block a restore, and a model the restore recovers keeps the
-spellings it answers to. A model whose own name another model already answers to
-SHALL NOT count as recovered, because the restore leaves it out and its aliases
-leave with it.
+spellings it answers to. A route SHALL count as recovery only when the merge
+appends it and the identity cleanup keeps it: a route whose id the candidate row
+already carries is not appended, so a conflicting leg that reused that id SHALL
+NOT make its model a survivor. A model whose own name another model already
+answers to SHALL NOT count as recovered, because the restore leaves it out and
+its aliases leave with it.
 
 A spelling the output transfers to another model SHALL keep the served key
 restriction: when the served model states `allowed_keys` and its new owner states
@@ -1217,7 +1220,9 @@ run reads that output as its trusted copy and would no longer recognize the
 route; a route the model name or an alias that stays still matches SHALL be
 restored and keep the free lane across that round trip. A route the candidate or
 the site overlay already supplies on every run SHALL NOT depend on the alias and
-SHALL NOT trigger that refusal.
+SHALL NOT trigger that refusal, but only the same eligible direct free route
+SHALL count as supplied: a fallback row with the same identity is not a candidate
+on the next run and SHALL NOT waive the evidence.
 
 #### Scenario: A colliding spelling stays with the export
 
@@ -1241,6 +1246,13 @@ identity-conflicting legs, and the restore gives that same model an eligible
 served free route
 THEN the model survives the cleanup with its export aliases, no other model is
 written with a spelling it keeps, and the output loads with exactly one owner.
+
+#### Scenario: A recovered model needs a route the merge appends
+
+WHEN a conflicting candidate leg reuses the id of the trusted free route that
+would repair the model
+THEN the route is not appended, the cleanup removes the model, and the spelling
+its discarded alias claimed does not block the restore of the model that owns it.
 
 #### Scenario: Key restriction follows a transferred spelling
 
@@ -1279,6 +1291,13 @@ WHEN the site overlay already supplies the same eligible free route for the
 model on every run
 THEN the import does not refuse it for an alias the export owns, and a second
 regeneration with the same overlay keeps the free lane.
+
+#### Scenario: A fallback does not waive alias evidence
+
+WHEN the overlay supplies a fallback row whose identity tuple matches the
+restored direct free route but whose id differs
+THEN the fallback does not count as the supplied route, and the import refuses to
+write the direct route whose only alias evidence the export owns.
 
 #### Scenario: Lost approved free route survives regeneration
 

@@ -2889,20 +2889,8 @@ fn reused_route_id_export() -> String {
     .to_owned()
 }
 
-/// Which of the follow-up regressions this commit proves red first. The other
-/// returns early so the run reports the focused failure; the fix commit removes
-/// this gate and runs both.
-const RED_FOCUS: &str = "fallback";
-
-fn focused(only: &str) -> bool {
-    RED_FOCUS == "all" || RED_FOCUS == only
-}
-
 #[test]
 fn a_reused_route_id_does_not_keep_a_discarded_owner() {
-    if !focused("reusedid") {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(dir.path(), "trusted.toml", reused_route_id_trusted_config());
     let output_path = dir.path().join("out.toml");
@@ -2960,9 +2948,6 @@ fallback = true
 
 #[test]
 fn a_fallback_row_does_not_waive_alias_evidence() {
-    if !focused("fallback") {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(
         dir.path(),

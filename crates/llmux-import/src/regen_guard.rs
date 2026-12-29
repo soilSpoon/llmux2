@@ -1088,8 +1088,10 @@ fn survives_identity_cleanup(model: &Value) -> bool {
 /// below can give that same model a valid trusted free route, and the export's
 /// aliases stay with it. A model the restore will recover that way keeps its claim
 /// here, or the restore would hand one of its spellings to another model and the
-/// written config would answer to it twice. A model the restore leaves out keeps
-/// nothing: its claim would outlive it and block a spelling that is really free.
+/// written config would answer to it twice. Only a route the merge actually
+/// appends counts: a conflicting leg that reused the route id is not replaced,
+/// so the model gains no leg. A model the restore leaves out keeps nothing: its
+/// claim would outlive it and block a spelling that is really free.
 fn spelling_owners(
     config: &Value,
     trusted: &TrustedConfig,
@@ -1131,13 +1133,41 @@ fn spelling_owners(
                 .map(|alias| alias.to_string())
                 .filter(|alias| !dead.contains(alias)),
         );
-        if restorable_routes(config, trusted, index, name, &names, parked, now)
-            .is_ok_and(|routes| !routes.is_empty())
-        {
+        let Ok(routes) = restorable_routes(config, trusted, index, name, &names, parked, now)
+        else {
+            continue;
+        };
+        if gains_surviving_leg(model, &routes) {
             claim_spellings(&mut owners, model);
         }
     }
     owners
+}
+
+/// Whether the restore leaves this model a leg the identity cleanup keeps. The
+/// merge only appends a route whose id the row does not carry yet; a conflicting
+/// leg that reused the id stays, so the route that would have repaired the
+/// model never arrives and the cleanup removes the model. A model claimed as
+/// recovered by a route that is not appended would block a restore while
+/// leaving no survivor of its own.
+fn gains_surviving_leg(model: &Value, routes: &[Value]) -> bool {
+    let name = model["name"].as_str().unwrap_or_default();
+    let present: Vec<&str> = model["deployments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|deployment| deployment["id"].as_str())
+        .collect();
+    routes
+        .iter()
+        .filter(|route| !present.contains(&route["id"].as_str().unwrap_or_default()))
+        .any(|route| {
+            llmux_config::model_identity_conflict(
+                name,
+                route["upstream_model"].as_str().unwrap_or_default(),
+            )
+            .is_none()
+        })
 }
 
 fn claim_spellings(owners: &mut HashMap<String, String>, model: &Value) {
@@ -1225,23 +1255,30 @@ fn ensure_transfer_keeps_restrictions(
 /// stayed. A route whose only match was a spelling the export owns is invisible
 /// to the next run, which then drops the free lane and only warns, so leaving it
 /// out is a loss no later stage refuses. A route the model name or a kept alias
-/// still matches is restored and survives the round trip.
+/// still matches is restored and survives the round trip, and a route the
+/// candidate or the overlay already supplies as an eligible direct free route
+/// needs no alias evidence because it returns on every run.
 fn ensure_route_evidence_survives(
     config: &Value,
     model: &str,
     aliases: &[String],
     restorable: &[String],
     routes: &[Value],
+    now: SystemTime,
 ) -> Result<(), String> {
     // A route the generated config already carries comes back from the export or
     // the site overlay on every run, so it does not depend on this stage's copy
-    // surviving the next regeneration and needs no alias evidence.
+    // surviving the next regeneration and needs no alias evidence. Only a
+    // matching eligible direct free route counts: a fallback row shares the
+    // identity tuple but is excluded from the next run's candidates, so it would
+    // keep a lane the direct route's lost alias no longer proves.
     let supplied: Vec<_> = config["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|row| row["name"].as_str() == Some(model))
         .flat_map(|row| row["deployments"].as_array().into_iter().flatten())
+        .filter(|deployment| final_free_route_eligible(config, deployment, now))
         .map(crate::deployment_identity)
         .collect();
     let mut surviving = vec![model.to_owned()];
@@ -1289,15 +1326,16 @@ fn ensure_route_evidence_survives(
 /// owns that spelling, and writing both would fail validation instead of
 /// shipping. Both cases warn with the spelling left out, so the log names it.
 /// Ownership reads the models the identity cleanup leaves plus the models this
-/// stage will recover with an eligible free route, so a claim that leaves with a
-/// discarded model does not block the restore and a recovered model keeps its
-/// spellings. A served key restriction is stated on every candidate row before a
-/// transfer is judged, so the verdict does not depend on the served model order.
-/// A spelling that moves to another model is refused when the new owner states no
-/// key restriction or a wider one, and that check also covers the aliases of a
-/// model left out because its name is taken. A restored model is refused when the
-/// alias left out is the only same-version evidence its free route has, unless the
-/// export or the site overlay already supplies that route on every run.
+/// stage will recover by appending an eligible free route the cleanup keeps, so
+/// a claim that leaves with a discarded model does not block the restore and a
+/// recovered model keeps its spellings. A served key restriction is stated on
+/// every candidate row before a transfer is judged, so the verdict does not
+/// depend on the served model order. A spelling that moves to another model is
+/// refused when the new owner states no key restriction or a wider one, and that
+/// check also covers the aliases of a model left out because its name is taken.
+/// A restored model is refused when the alias left out is the only same-version
+/// evidence its free route has, unless the candidate or the site overlay already
+/// supplies that route as an eligible direct free route on every run.
 pub(super) fn restore_free_routes(
     config: &mut Value,
     trusted: &TrustedConfig,
@@ -1396,7 +1434,7 @@ pub(super) fn restore_free_routes(
         // The aliases this stage leaves out are evidence only the next run can
         // miss, so a route that needs one is refused before it is written without
         // it.
-        ensure_route_evidence_survives(config, &name, &aliases, &restorable, &routes)?;
+        ensure_route_evidence_survives(config, &name, &aliases, &restorable, &routes, now)?;
         merge_routes(config, raw_model, &name, &restorable, &routes, warnings)?;
         for alias in &restorable {
             owners.insert(alias.clone(), name.clone());
