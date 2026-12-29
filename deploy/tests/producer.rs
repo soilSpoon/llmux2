@@ -621,8 +621,7 @@ fn the_steps_set_e_is_what_keeps_a_failed_producer_from_publishing() {
     );
     let published = fs::read_to_string(fixture.snapshot()).unwrap();
     assert_ne!(
-        published,
-        EXPECTED,
+        published, EXPECTED,
         "the published snapshot must be the failed producer's leftovers, not a good dump"
     );
 }
