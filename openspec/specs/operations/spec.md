@@ -1190,6 +1190,115 @@ or a parked supply SHALL NOT count as a lost route. Repeated
 regeneration using the previous output as the next trusted config SHALL be
 byte-for-byte idempotent.
 
+Model names and aliases share one global spelling space. A trusted model name or
+alias that another model in the candidate already answers to SHALL NOT be
+written: the export owns that spelling, so the importer SHALL leave the alias
+out, or leave the whole model out when the clash is its name, and warn with the
+model, the spelling and the owning model. Ownership SHALL be judged against the
+models the identity cleanup leaves plus the models the restore gives an eligible
+free route, not the candidate before that cleanup: a model whose every leg
+conflicts with its own name leaves with its aliases, so a spelling it no longer
+answers to SHALL NOT block a restore, and a model the restore recovers keeps the
+spellings it answers to. A route SHALL count as recovery only when the merge
+appends it and the identity cleanup keeps it: a route whose id the candidate row
+already carries is not appended, so a conflicting leg that reused that id SHALL
+NOT make its model a survivor. A model whose own name another model already
+answers to SHALL NOT count as recovered, because the restore leaves it out and
+its aliases leave with it.
+
+A spelling the output transfers to another model SHALL keep the served key
+restriction: when the served model states `allowed_keys` and its new owner states
+none or a set that is not a subset of them, the import SHALL fail and write
+nothing. The served restrictions SHALL be stated on every candidate row that
+answers to a served name before any transfer is judged, so the verdict SHALL NOT
+depend on the order the served models are listed. The check SHALL cover every
+served alias of a model that is left out because its name is taken.
+
+A restored model whose free route is proved same-version only by an alias
+the export owns SHALL be refused rather than written, because the next scheduled
+run reads that output as its trusted copy and would no longer recognize the
+route; a route the model name or an alias that stays still matches SHALL be
+restored and keep the free lane across that round trip. A route the candidate or
+the site overlay already supplies on every run SHALL NOT depend on the alias and
+SHALL NOT trigger that refusal, but only the same eligible direct free route
+SHALL count as supplied: a fallback row with the same identity is not a candidate
+on the next run and SHALL NOT waive the evidence.
+
+#### Scenario: A colliding spelling stays with the export
+
+WHEN an exported model name or alias already answers to a trusted model name or
+alias
+THEN the importer leaves that alias out, or the whole model out when its name
+clashes, warns with the model, spelling and owner, and restores the remaining
+served aliases and free routes.
+
+#### Scenario: A discarded owner does not block the restore
+
+WHEN the model that answered to a trusted spelling loses its only
+identity-conflicting leg, so the cleanup removes it and its alias
+THEN the spelling it no longer answers to does not block restoration, and the
+trusted model, its aliases and its free route come back.
+
+#### Scenario: A recovered model keeps its spelling
+
+WHEN the candidate model that answers to a trusted spelling as an alias has only
+identity-conflicting legs, and the restore gives that same model an eligible
+served free route
+THEN the model survives the cleanup with its export aliases, no other model is
+written with a spelling it keeps, and the output loads with exactly one owner.
+
+#### Scenario: A recovered model needs a route the merge appends
+
+WHEN a conflicting candidate leg reuses the id of the trusted free route that
+would repair the model
+THEN the route is not appended, the cleanup removes the model, and the spelling
+its discarded alias claimed does not block the restore of the model that owns it.
+
+#### Scenario: Key restriction follows a transferred spelling
+
+WHEN a trusted model name or alias moves to a model whose `allowed_keys` are
+absent or wider than the served copy
+THEN the import fails with the spelling and the new owner named and writes no
+serving configuration; an equal or narrower set passes.
+
+#### Scenario: The key restriction verdict does not depend on model order
+
+WHEN two served models state the same `allowed_keys`, one served alias moves to
+the other model, and neither candidate row states the restriction
+THEN both orders of the served model list pass and the new owner keeps the
+served restriction, while a final owner that is unrestricted or wider still
+fails.
+
+#### Scenario: Aliases of a taken model name keep their restriction
+
+WHEN another model already answers to the served model name, so the restore
+leaves the whole model out, and the export transfers one of its served aliases
+to a model with no restriction or a wider one
+THEN the import fails with the alias and the new owner named and writes no
+serving configuration.
+
+#### Scenario: The only same-version evidence is not left behind
+
+WHEN the only same-version match of a restored free route is an alias the export
+owns
+THEN the import fails instead of writing an output whose next regeneration would
+stop recognizing the route, and a route whose match is the model name or an alias
+that stays survives a second regeneration with the same export.
+
+#### Scenario: A supplied route needs no alias evidence
+
+WHEN the site overlay already supplies the same eligible free route for the
+model on every run
+THEN the import does not refuse it for an alias the export owns, and a second
+regeneration with the same overlay keeps the free lane.
+
+#### Scenario: A fallback does not waive alias evidence
+
+WHEN the overlay supplies a fallback row whose identity tuple matches the
+restored direct free route but whose id differs
+THEN the fallback does not count as the supplied route, and the import refuses to
+write the direct route whose only alias evidence the export owns.
+
 #### Scenario: Lost approved free route survives regeneration
 
 WHEN the running config serves `claude-haiku-5.5` through an unexpired free
@@ -2275,3 +2384,68 @@ merged.
 
 WHEN a module no longer serves a requirement
 THEN it is removed or folded into the code that replaces it.
+
+### Requirement: Host-side snapshot producer
+
+`deploy/producer/dump-omniroute.py` SHALL be the host-side replacement for the
+container dump: it SHALL open the live OmniRoute database read-only
+(`SQLITE_OPEN_READONLY`) and SHALL read the eight tables inside a single
+`BEGIN`/`COMMIT` transaction, SHALL decrypt every `enc:v1:` field — top level
+and nested inside a JSON string column — with the container's key schedule
+(`scrypt(pass, b"omniroute-field-encryption-v1", N=16384, r=8, p=1, dklen=32)`),
+and SHALL print one JSON object whose keys are exactly those eight tables.
+It SHALL print no field value, key or passphrase on either stream. A table with
+zero rows SHALL be `[]`, the same object the container dump writes, and the
+column names SHALL come from the schema rather than from a cursor whose
+`SELECT` has already completed.
+
+`deploy/producer/refresh-export-host.conf` SHALL run that producer as the drop-in
+of the prune unit before the tracked `export-filter` and `snapshot-record`
+stages, and SHALL record the manifest with `--source host-sqlite-dump`. It SHALL
+be installed and edited by the deploy account, and SHALL name the producer
+through one fixed root-owned executable path, with no `/usr/bin/env`, no
+`PYTHONPATH` assignment and no deploy-account-writable path, because the step
+runs as root while `/opt/omniroute` is not traversable by `opc`. That executable
+SHALL be owned by `root`, SHALL NOT be writable by `opc`, and SHALL be the only
+argument of the sudoers rule the site installs. The database and key
+permissions SHALL NOT be widened to make the producer run.
+
+#### Scenario: A table is empty
+
+WHEN any of the eight tables holds no row, including the repository's own import
+fixture case (`model_combo_mappings: 0`)
+THEN the producer exits 0 and writes that table as `[]`, and the snapshot, the
+filter and the manifest complete as on a full database, instead of the dump
+stopping prune with an `apsw.ExecutionCompleteError`.
+
+#### Scenario: A field fails to authenticate
+
+WHEN the derived key does not decrypt a field, or a tag does not authenticate
+THEN the producer exits non-zero with **zero bytes** on stdout, after reporting
+the `decrypt_fail` count on stderr, so a caller that redirects stdout publishes
+nothing, rather than a snapshot of ciphertext.
+
+#### Scenario: The producer fails under the drop-in
+
+WHEN the producer step ends non-zero, or another step of the drop-in fails
+THEN the step stops with `set -e` before the `mv`, so `export.snapshot.json` and
+its manifest are neither replaced nor created, and both `umask 077` temporaries
+are removed on exit. A drop-in without `set -e` publishes the failed run's
+leftovers, which the host tests reject.
+
+#### Scenario: Root loads no deploy-account code
+
+WHEN a site installs the producer
+THEN the script, the APSW vendor directory and the wrapper that exports
+`PYTHONPATH` and `OMNIROUTE_DATA_DIR` are owned by `root` and not writable by the
+deploy account, the sudoers rule holds a single fixed path with no arguments,
+and the deploy account's `~/llmux2` contributes only the snapshot, the filter,
+the manifest and the drop-in itself.
+
+#### Scenario: A root-only path is declared for prune
+
+WHEN `producer.env` (read by `prune.sh` as the deploy account) declares a
+`PRODUCER_DB` or `PRODUCER_KEY` the account cannot read
+THEN `check_producer` refuses the run before prune starts, so a site cuts over by
+removing the container's declarations from that file and keeping the root-only
+paths inside the root-owned wrapper, not by widening their permissions.

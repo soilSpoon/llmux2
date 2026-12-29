@@ -1238,6 +1238,40 @@ fn the_retire_declaration_is_proven_and_passed_to_both_readers() {
     );
 }
 
+/// The release installs the host producer, its drop-in and (site data) the
+/// vendored APSW wheel under `bin/`. The untracked-hook scan must let those
+/// bytes through: it refuses the five legacy hook names at any depth and every
+/// top-level `.py`/`.sh`/`.bash`, and none of the shipped names is either.
+#[test]
+fn the_shipped_host_producer_is_not_an_untracked_hook() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    fs::create_dir_all(dir.join("bin/vendor")).unwrap();
+    fs::write(
+        dir.join("bin/dump-omniroute.py"),
+        b"#!/usr/bin/env python3\n",
+    )
+    .unwrap();
+    fs::write(dir.join("bin/refresh-export-host.conf"), b"[Service]\n").unwrap();
+    fs::write(
+        dir.join("bin/vendor/apsw-3.51.0.0-cp39-cp39-manylinux_2_28_aarch64.whl"),
+        b"site data, not released\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "the release's own producer files must not stop the prune: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fixture.candidate_exists(),
+        "the import must run with the host producer installed"
+    );
+}
+
 /// A copy that is not the released file cannot decide what may leave the
 /// catalog, and the run stops before the snapshot is read.
 #[test]
@@ -1277,4 +1311,23 @@ fn an_absent_retire_declaration_is_no_retirement() {
         !args.contains("--retire-credentials"),
         "a missing declaration was passed to the import: {args}"
     );
+}
+
+/// The allowance above must not have widened: a `.py` at the site root is the
+/// same untracked helper the scan refused before, so it still stops the run.
+#[test]
+fn a_top_level_python_helper_is_still_refused_beside_the_host_producer() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    fs::create_dir_all(dir.join("bin/vendor")).unwrap();
+    fs::write(
+        dir.join("bin/dump-omniroute.py"),
+        b"#!/usr/bin/env python3\n",
+    )
+    .unwrap();
+    fs::write(dir.join("post-deploy.py"), b"print('local helper')\n").unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "untracked helper");
 }

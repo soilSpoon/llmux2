@@ -51,6 +51,10 @@ DATA = [
     ("site-patch.toml", "deploy/site-patch.toml"),
     ("dump-omniroute.js", "deploy/producer/dump-omniroute.js"),
     ("refresh-export.conf", "deploy/producer/refresh-export.conf"),
+    # The host-side producer and its drop-in: same contract, no container step.
+    # The APSW wheel itself is site data (see deploy/producer/HOST.md).
+    ("dump-omniroute.py", "deploy/producer/dump-omniroute.py"),
+    ("refresh-export-host.conf", "deploy/producer/refresh-export-host.conf"),
 ]
 
 # The retire declaration is the one optional entry: a release that clears it is

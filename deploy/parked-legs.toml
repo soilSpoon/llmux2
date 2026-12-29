@@ -685,3 +685,24 @@ billing_served = "free"
 billing_candidate = "billed"
 last_success_utc = "2026-12-13T05:29:58Z"
 
+
+# The two freemodel.in lanes whose upstream bills weighted tokens against one
+# shared allowance: Astra counts 4x input / 20x output, Luna 1x input / 4x
+# output, and the other six lanes on this account count 1x. Parking them keeps
+# a weighted lane from draining the account's 30-day allowance that the six
+# 1x lanes draw on, because a 402 on this credential cools all of them.
+[[parked]]
+deployment = "freemodel-gpt-6-2-astra"
+model = "gpt-6.2-astra"
+credential = "freemodel"
+reason = "weighted_token_billing_drains_the_shared_free_allowance"
+evidence_date = "2026-12-29"
+billing_served = "free"
+
+[[parked]]
+deployment = "freemodel-gpt-6-luna"
+model = "gpt-6-luna"
+credential = "freemodel"
+reason = "weighted_token_billing_drains_the_shared_free_allowance"
+evidence_date = "2026-12-29"
+billing_served = "free"
