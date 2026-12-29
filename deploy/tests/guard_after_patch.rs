@@ -893,3 +893,244 @@ fn a_deferred_billed_row_does_not_reorder_the_free_lanes_the_patch_restores() {
         .verify()
         .expect("the patch restored both served free lanes in their served order");
 }
+
+/// R7: the served slot states `fallback = false` on its free lane; the exported
+/// copy omits the field and states the free window the lane closed. `fallback` is
+/// `#[serde(default)]` in `RawDeployment`, so an omitted field runs as `false`:
+/// both rows state the same supply, and the elapsed window is the served lane's
+/// declared expiry. Comparing the raw JSON instead reads one supply as two, so
+/// the exemption never applies and the guard refuses a lane the site retired.
+const SERVED_LANE_WITH_A_STATED_FALLBACK: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 0
+fallback = false
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 1
+"#;
+
+/// What regeneration wrote for R7: the same free leg with its window closed and
+/// `fallback` left to its default, plus the paid sibling that keeps the model
+/// servable once the retired free lane is exempt.
+const CANDIDATE_LANE_WITH_AN_OMITTED_FALLBACK: &str = r#"[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 0
+free_until = 2020-01-01T00:00:00Z
+free_until_source = "expiration_date"
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 1
+"#;
+
+/// R8: the served slot orders two free lanes ahead of a billed sibling: Apinex
+/// at 1 and Dahl at 2, with the paid lane at 5.
+const SERVED_FREE_LANES_WITH_A_PAID_FLOOR: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "apinex-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:APINEX_FREE_KEY"
+
+[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "apinex-flash-0"
+credential = "apinex-free"
+upstream_model = "dahl-flash"
+base_url = "https://apinex.example/v1"
+billing = "free"
+priority = 1
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 2
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 5
+"#;
+
+/// R8: regeneration moved the Apinex free lane back from 1 to 3 and demoted the
+/// Dahl free lane into a billed row at 0. The declared class rule owns that row
+/// and puts it back at the served priority 2 after the import, so only the
+/// Apinex lane is one this stage restores.
+const CANDIDATE_WITH_A_MOVED_BACK_FREE_LANE: &str = r#"[[credentials]]
+id = "apinex-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:APINEX_FREE_KEY"
+
+[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "apinex-flash-0"
+credential = "apinex-free"
+upstream_model = "dahl-flash"
+base_url = "https://apinex.example/v1"
+billing = "free"
+priority = 3
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "billed"
+priority = 0
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 5
+"#;
+
+/// R7: an omitted field and an explicit `false` state the same `fallback`, so a
+/// served lane whose final row carries its declared expiry is exempt from the
+/// restore and refuse paths. Reading the raw JSON refused it as another supply
+/// and stopped the prune on a lane the site already retired.
+#[test]
+fn a_lane_whose_omitted_fallback_states_the_same_supply_keeps_its_declared_expiry() {
+    let fixture = Fixture::with(
+        SERVED_LANE_WITH_A_STATED_FALLBACK,
+        CANDIDATE_LANE_WITH_AN_OMITTED_FALLBACK,
+    );
+    fixture.import();
+    let imported = fixture.candidate();
+    assert_eq!(
+        imported.matches("dahl-flash-0").count(),
+        1,
+        "the importer must not restore a lane whose declared window closed: {imported}"
+    );
+    fixture
+        .verify()
+        .expect("a served lane whose declared free window closed is not a route to refuse");
+}
+
+/// R8: the early return measured the copy against the billed threshold alone,
+/// so a moved back free lane that already sat ahead of it passed. The rule that
+/// restores the demoted sibling then put that sibling ahead of the moved lane,
+/// and the patched free order came out reversed. The patched free lanes must
+/// keep the order the served slot states.
+#[test]
+fn a_restored_free_lane_keeps_the_served_order_of_its_sibling() {
+    let fixture = Fixture::with(
+        SERVED_FREE_LANES_WITH_A_PAID_FLOOR,
+        CANDIDATE_WITH_A_MOVED_BACK_FREE_LANE,
+    );
+    fixture.import();
+    fixture.site_patch(RULE_THAT_RESTORES_THE_DEFERRED_DAHL_LANE);
+    let patched: toml::Value = toml::from_str(&fixture.candidate()).unwrap();
+    assert_eq!(
+        leg_billing(&patched, "dahl-flash-0"),
+        Some("free".to_owned()),
+        "the declared rule owns this leg's class"
+    );
+    let order: Vec<(String, Option<i64>)> = ["apinex-flash-0", "dahl-flash-0"]
+        .iter()
+        .map(|id| ((*id).to_owned(), leg_priority(&patched, id)))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("apinex-flash-0".to_owned(), Some(1)),
+            ("dahl-flash-0".to_owned(), Some(2)),
+        ],
+        "the patched free-route order must match the served order: {}",
+        fixture.candidate()
+    );
+    fixture
+        .verify()
+        .expect("the patch restored both served free lanes in their served order");
+}
