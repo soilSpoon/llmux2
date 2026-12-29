@@ -32,14 +32,16 @@
 //! is refused by the billing gate, which owns that class of change. An absent
 //! leg is explained only by the same supply under another id or model name:
 //! the guard then compares the supply's own address, upstream model,
-//! credential, billing class and headers.
+//! credential, adapter, billing class and headers, and accepts the copy only
+//! while it can serve — not past its effective expiry, and not on a credential
+//! the candidate starts disabled.
 
 use crate::Result;
 use llmux_config::{
     parked_legs::ParkedLegs, retire_credentials::RetireCredentials, ConfigInventory,
     DeploymentInventory,
 };
-use llmux_types::Billing;
+use llmux_types::{Billing, ProviderKind};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -303,12 +305,15 @@ fn describe(label: &str, lost: &BTreeSet<String>) -> Option<String> {
 /// removal. The tuple is the importer's own supply identity
 /// (`deployment_identity` plus the billing class in
 /// `crates/llmux-import/src/regen_guard.rs::deployment_supply_matches`), reused
-/// here so the two sides cannot drift.
+/// here so the two sides cannot drift, plus the adapter: an anonymous leg has
+/// no credential to state which protocol answers, and `openai_compat` posts to
+/// `/chat/completions` where `openai_responses` posts to `/responses`.
 #[derive(PartialEq)]
 struct Supply<'a> {
     base_url: &'a str,
     upstream_model: &'a str,
     credential: Option<&'a str>,
+    provider: &'a ProviderKind,
     billing: Billing,
     /// Compared, never formatted: a value may be a secret.
     headers: &'a BTreeMap<String, String>,
@@ -320,19 +325,28 @@ impl<'a> Supply<'a> {
             base_url: &deployment.base_url,
             upstream_model: &deployment.upstream_model,
             credential: deployment.credential.as_deref(),
+            provider: &deployment.provider,
             billing: deployment.billing,
             headers: &deployment.headers,
         }
     }
 }
 
-/// Every supply the candidate carries, across every model: a renumbered leg
-/// may also be filed under another model name.
-fn supplier(inventory: &ConfigInventory) -> Vec<Supply<'_>> {
+/// Every supply the configuration can serve, across every model: a renumbered
+/// leg may also be filed under another model name. A copy that the
+/// configuration cannot serve — past its effective expiry, or on a credential
+/// it starts disabled — explains nothing: the row exists, but routing skips it
+/// and the slot's leg is still gone.
+fn supplier<'a, 'b>(
+    inventory: &'a ConfigInventory,
+    stopped: &BTreeSet<&'b str>,
+    now: SystemTime,
+) -> Vec<Supply<'a>> {
     inventory
         .models
         .iter()
         .flat_map(|model| model.deployments.iter())
+        .filter(|deployment| !expired(deployment, now) && !stopped_leg(deployment, stopped))
         .map(Supply::of)
         .collect()
 }
@@ -452,10 +466,17 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
             && !retired_leg_ids.contains(id)
     });
     // A leg the candidate files under a new id or model name is the same supply
-    // when its five fields are unchanged. Only then is the missing id a
-    // renumbering; a class, header, upstream or credential that differs is
-    // another supply and stays lost.
-    let candidate_supplies = supplier(&candidate);
+    // when its fields are unchanged and the copy can serve. Only then is the
+    // missing id a renumbering; a class, header, upstream, credential or
+    // adapter that differs, a copy past its expiry, or a copy on a credential
+    // the candidate disables is another supply and stays lost.
+    let candidate_stopped: BTreeSet<&str> = candidate
+        .credentials
+        .iter()
+        .filter(|(_, credential)| credential.disabled)
+        .map(|(id, _)| id.as_ref())
+        .collect();
+    let candidate_supplies = supplier(&candidate, &candidate_stopped, now);
     for model in &live.models {
         for deployment in &model.deployments {
             if supply_survives(&candidate_supplies, deployment) {
@@ -883,6 +904,99 @@ mod tests {
         .unwrap();
         check(&dir.0, "a", &candidate)
             .expect("the model went but every supply it served is still in the candidate");
+    }
+
+    /// S1 explains a missing leg by supply survival, so the surviving copy has
+    /// to be one the candidate can actually serve. A copy past its effective
+    /// expiry is not: routing drops it, so the slot's active leg is gone.
+    #[test]
+    fn an_expired_replacement_does_not_explain_a_removed_leg() {
+        let dir = Dir::new();
+        renumbered_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            two_credentials_head()
+                + &model_with_legs(
+                    "test-model",
+                    &[supply_leg("test-leg-2")
+                        + "free_until = 2000-01-01T00:00:00Z\nfree_until_source = \"expiration_date\"\n"],
+                ),
+        )
+        .unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains("test-leg-1"),
+            "the served leg must be named: {error}"
+        );
+        assert!(
+            error.contains("deployments dropped"),
+            "the refusal must be a leg loss: {error}"
+        );
+    }
+
+    /// The same for a credential the candidate itself starts disabled: the
+    /// copy exists in the file but routing skips every leg on that credential.
+    #[test]
+    fn a_replacement_on_a_credential_the_candidate_disables_does_not_explain_a_removed_leg() {
+        let dir = Dir::new();
+        renumbered_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            head_with_disabled_credential()
+                + &model_with_legs("test-model", &[supply_leg("test-leg-2")]),
+        )
+        .unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains("test-leg-1"),
+            "the served leg must be named: {error}"
+        );
+        assert!(
+            error.contains("deployments dropped"),
+            "the refusal must be a leg loss: {error}"
+        );
+    }
+
+    /// An anonymous leg states no credential, so its adapter is part of who
+    /// answers: `openai_compat` posts to `/chat/completions` and
+    /// `openai_responses` to `/responses`. Two such legs are not one supply.
+    fn anonymous_leg(id: &str, provider: &str) -> String {
+        format!(
+            "[[models.deployments]]\nid = \"{id}\"\n\
+             auth = \"none\"\nprovider = \"{provider}\"\n\
+             base_url = \"https://api.example.com/v1\"\n\
+             upstream_model = \"gpt-5-mini\"\n\
+             billing = \"free\"\n\
+             headers = {{ x-llmux-project = \"aicode-consumers\" }}\n"
+        )
+    }
+
+    #[test]
+    fn an_anonymous_replacement_on_another_adapter_is_still_a_loss() {
+        let dir = Dir::new();
+        let live = head()
+            + &model_with_legs(
+                "test-model",
+                &[anonymous_leg("test-leg-1", "openai_compat")],
+            );
+        fs::write(dir.0.join("llmux-a.toml"), live).unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            head()
+                + &model_with_legs(
+                    "test-model",
+                    &[anonymous_leg("test-leg-2", "openai_responses")],
+                ),
+        )
+        .unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains("test-leg-1"),
+            "the served leg must be named: {error}"
+        );
     }
 
     /// The four controls: a renumbering explains a missing id only while the

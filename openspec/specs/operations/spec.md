@@ -1332,17 +1332,19 @@ a leg the candidate still carries under another deployment id or another model
 name.
 
 A served leg the candidate no longer carries under its own id SHALL count as a
-removal only when no leg anywhere in the candidate states the same supply: the
-same base URL, upstream model, credential, billing class and custom header
-values, compared byte for byte and never printed into a message. A leg whose
-supply survives under a new id or model name SHALL NOT be a lost deployment,
-and SHALL count as explained for the model it left, so a regeneration that
-renumbers ids or refiles a supply under another model name is not a removal. A
-different billing class, header value, upstream model or credential SHALL be a
-different supply, so the missing leg stays refused and the identity the served
-copy stated is never hidden. The guard SHALL NOT compare the billing class of a
-leg whose id the candidate keeps: a class change there is the billing gate's to
-judge.
+removal only when no leg anywhere in the candidate states the same supply the
+candidate can serve: the same base URL, upstream model, credential, adapter,
+billing class and custom header values, compared byte for byte and never
+printed into a message. A copy past its effective expiry or on a credential the
+candidate starts disabled SHALL NOT explain the missing leg, because routing
+skips it. A leg whose supply survives under a new id or model name SHALL NOT be
+a lost deployment, and SHALL count as explained for the model it left, so a
+regeneration that renumbers ids or refiles a supply under another model name is
+not a removal. A different billing class, header value, upstream model,
+credential or adapter SHALL be a different supply, so the missing leg stays
+refused and the identity the served copy stated is never hidden. The guard
+SHALL NOT compare the billing class of a leg whose id the candidate keeps: a
+class change there is the billing gate's to judge.
 
 A leg that draws on a credential the active slot starts disabled SHALL NOT
 count as supply the slot serves, because routing skips every leg of a disabled
@@ -1357,15 +1359,22 @@ as served supply, not what a parked entry may take.
 #### Scenario: A renumbered supply is not a removal
 
 WHEN the candidate drops a served leg's id but carries a leg with the same
-base URL, upstream model, credential, billing class and headers under another
-id, or under another model name
+base URL, upstream model, credential, adapter, billing class and headers under
+another id, or under another model name, and that copy has not expired and is
+not on a credential the candidate disables
 THEN the guard accepts the candidate, counts that leg as explained for its model,
 and reports no lost deployment.
 
 #### Scenario: A changed supply identity is still a removal
 
 WHEN the candidate carries a leg under another id but states a different billing
-class, header value, upstream model or credential
+class, header value, upstream model, credential or adapter
+THEN the guard refuses the candidate and names the missing leg.
+
+#### Scenario: An unusable replacement is still a removal
+
+WHEN the only candidate leg stating the served supply is past its effective
+expiry, or draws on a credential the candidate starts disabled
 THEN the guard refuses the candidate and names the missing leg.
 
 #### Scenario: A disabled credential's legs are not serving
