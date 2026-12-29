@@ -212,32 +212,46 @@ fn model_names(text: &str) -> Vec<String> {
 
 /// Every deployment whose credential the candidate does not define, as
 /// `model`, deployment id and credential id: a config with one is not loadable.
-fn unknown_credentials(text: &str) -> Vec<(String, String, String)> {
+fn unknown_credentials(text: &str) -> (Vec<(String, String, String)>, usize) {
     let document = toml::from_str::<toml::Value>(text).unwrap();
-    let known: Vec<&str> = document["credentials"]
-        .as_array()
+    let known: Vec<&str> = document
+        .get("credentials")
+        .and_then(toml::Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|credential| credential["id"].as_str())
+        .filter_map(|credential| credential.get("id").and_then(toml::Value::as_str))
         .collect();
     let mut out = Vec::new();
-    for model in document["models"].as_array().into_iter().flatten() {
-        let name = model["name"].as_str().unwrap_or_default();
-        for deployment in model["deployments"].as_array().into_iter().flatten() {
-            if let Some(credential) = deployment["credential"].as_str() {
-                if !known.contains(&credential) {
-                    out.push((
-                        name.to_owned(),
-                        deployment["id"].as_str().unwrap_or_default().to_owned(),
-                        credential.to_owned(),
-                    ));
-                }
+    let models = document.get("models").and_then(toml::Value::as_array);
+    for model in models.into_iter().flatten() {
+        let name = model
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
+        let deployments = model.get("deployments").and_then(toml::Value::as_array);
+        for deployment in deployments.into_iter().flatten() {
+            // A public keyless leg names no credential, so it names no unknown
+            // one either.
+            let Some(credential) = deployment.get("credential").and_then(toml::Value::as_str)
+            else {
+                continue;
+            };
+            if !known.contains(&credential) {
+                out.push((
+                    name.to_owned(),
+                    deployment
+                        .get("id")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    credential.to_owned(),
+                ));
             }
         }
     }
     out.sort();
     out.dedup();
-    out
+    (out, known.len())
 }
 
 /// The free rows the candidate carries for a model, as `id`, `base_url` and
@@ -378,12 +392,14 @@ fn the_box_pair_survives_the_import_the_catalogue_and_the_guard() {
     replay.site_patch();
     let patched = fs::read_to_string(&replay.candidate).unwrap();
     toml::from_str::<toml::Value>(&patched).expect("the patch stage writes a parseable candidate");
-    let unknown = unknown_credentials(&patched);
+    let (unknown, defined) = unknown_credentials(&patched);
     assert!(
         unknown.is_empty(),
-        "every deployment must name a credential the candidate defines; {} do not, starting with {:?}",
+        "every deployment must name a credential the candidate defines; \
+         the patched candidate defines {defined} credential(s), and {} deployment(s) \
+         name another, starting with {:?}",
         unknown.len(),
-        unknown.iter().take(6).collect::<Vec<_>>()
+        unknown.iter().take(8).collect::<Vec<_>>()
     );
     let warnings = replay.verify().unwrap_or_else(|error| {
         panic!("the box's own pair must pass the trusted free-route guard: {error}")
