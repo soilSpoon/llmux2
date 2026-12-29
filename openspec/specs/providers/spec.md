@@ -1228,8 +1228,10 @@ A failed attempt on a credential that has not signed in yet SHALL NOT park it,
 so a returned login heals it on the next request; a credential that signed in
 and was later refused SHALL still park. A structural failure — an empty
 `app_id` or `app_key`, an invalid `token_url` or `base_url`, a zero timeout, or
-a missing or unparseable state file — SHALL remain fail-closed at config load
-and SHALL NOT be opened by this isolation.
+a missing or unparseable state file — SHALL remain fail-closed and SHALL NOT be
+opened by this isolation. A credential that signs in at load still fails the
+load; a config-disabled credential reports its structural failure when it is
+first asked to serve, and still sends nothing unauthenticated.
 
 #### Scenario: Logged-out account at restart
 
@@ -1246,7 +1248,7 @@ reload or an admin action.
 
 #### Scenario: Structural failure stays fatal
 
-WHEN a dynamic credential's state file is missing or unparseable
+WHEN an enabled dynamic credential's state file is missing or unparseable
 THEN the config load fails and the gateway does not start.
 
 ### Requirement: Excluded providers and practices

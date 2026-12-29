@@ -127,7 +127,7 @@ impl Inner {
         if self.live().is_some() {
             return Ok(());
         }
-        let source = (self.start)().await?;
+        let source = (self.start.as_ref())().await?;
         *self.live.lock().unwrap_or_else(|err| err.into_inner()) = Some(source);
         Ok(())
     }
