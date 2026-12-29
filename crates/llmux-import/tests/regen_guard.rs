@@ -2557,7 +2557,7 @@ fn recovered_model_export() -> String {
 /// Which of the follow-up regressions this commit proves red first. The others
 /// return early so the run reports the focused failure; the fix commit removes
 /// this gate and runs all of them.
-const RED_FOCUS: &str = "overlay";
+const RED_FOCUS: &str = "security";
 
 fn focused(only: &str) -> bool {
     RED_FOCUS == "all" || RED_FOCUS == only
