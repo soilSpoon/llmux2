@@ -438,6 +438,153 @@ fn trusted_same_version_free_models_aliases_and_additional_paths_survive_regen()
     assert!(!text.contains("TRUSTED_DEEPAI_KEY-value"));
 }
 
+/// The served slot answered to `cfp/zai-org/glm-4.7-flash` as an alias of
+/// `glm-4.7-flash`. The export promoted that spelling to a model name of its
+/// own with a direct free leg, the crossing that stopped the 2026-12-29 prune.
+fn alias_taken_by_candidate_export() -> String {
+    r#"{
+        "provider_connections":[{"id":"keyed","provider":"openai","auth_type":"apikey","api_key":"synthetic-key","is_active":1}],
+        "api_keys":[{"key":"synthetic-client"}],
+        "combos":[
+            {"id":"cfp-id","name":"cfp/zai-org/glm-4.7-flash","data":{"name":"cfp/zai-org/glm-4.7-flash","strategy":"priority","models":["openai/flash"]}}
+        ],
+        "key_value":{"modelAliases":{}},
+        "model_combo_mappings":[]
+    }"#
+    .to_owned()
+}
+
+fn alias_taken_trusted_config() -> &'static str {
+    r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "cfp-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_CFP_KEY"
+
+[[models]]
+name = "glm-4.7-flash"
+aliases = ["cfp/zai-org/glm-4.7-flash", "cfpd/zai-org/glm-4.7-flash"]
+
+[[models.deployments]]
+id = "cfp-glm-4-7-flash"
+credential = "cfp-free"
+upstream_model = "glm-4.7-flash"
+base_url = "https://cfp.example/v1"
+billing = "free"
+priority = 0
+"#
+}
+
+/// llmux keeps model names and aliases in one global table. The export owns the
+/// spelling, so the served alias that now names another model is left out with
+/// a warning instead of restored into a config that cannot load. The other
+/// served alias still comes back.
+const COLLIDING_MODEL: &str = "cfp/zai-org/glm-4.7-flash";
+const COLLIDED_MODEL: &str = "glm-4.7-flash";
+const SERVED_ALIAS_KEPT: &str = "cfpd/zai-org/glm-4.7-flash";
+
+#[test]
+fn a_trusted_alias_that_already_names_a_candidate_model_is_not_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", alias_taken_trusted_config());
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_input(
+        dir.path(),
+        &alias_taken_by_candidate_export(),
+        &trusted,
+        &output_path,
+        &[],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+
+    let candidate = model(&inventory, COLLIDING_MODEL).unwrap();
+    assert!(!candidate.deployments.is_empty());
+
+    let served = model(&inventory, COLLIDED_MODEL).unwrap();
+    let aliases: Vec<String> = served
+        .aliases
+        .iter()
+        .map(|alias| alias.to_string())
+        .collect();
+    assert!(!aliases
+        .iter()
+        .any(|alias| alias.as_str() == COLLIDING_MODEL));
+    assert!(aliases
+        .iter()
+        .any(|alias| alias.as_str() == SERVED_ALIAS_KEPT));
+    assert!(served.deployments.iter().any(|deployment| {
+        deployment.upstream_model.as_ref() == COLLIDED_MODEL && deployment.billing == Billing::Free
+    }));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = "model glm-4.7-flash: trusted alias cfp/zai-org/glm-4.7-flash already names model cfp/zai-org/glm-4.7-flash; not restored";
+    assert!(
+        stderr.contains(expected),
+        "the warning must name the spelling left out: {stderr}"
+    );
+}
+
+/// The reverse crossing: the export answers to the served model's name as an
+/// alias of another model. Dropping one alias cannot settle a model-name clash,
+/// so the whole model stays out with a warning, and the post-patch guard reads
+/// its absence as a warning rather than a regression.
+fn name_taken_by_candidate_export() -> String {
+    r#"{
+        "provider_connections":[{"id":"keyed","provider":"openai","auth_type":"apikey","api_key":"synthetic-key","is_active":1}],
+        "api_keys":[{"key":"synthetic-client"}],
+        "combos":[
+            {"id":"other-id","name":"other","data":{"name":"other","strategy":"priority","models":["openai/other"]}}
+        ],
+        "key_value":{"modelAliases":{}},
+        "model_combo_mappings":[
+            {"pattern":"glm-4.7-flash","combo_id":"other-id","enabled":1,"priority":1}
+        ]
+    }"#
+    .to_owned()
+}
+
+#[test]
+fn a_trusted_model_name_already_answered_by_a_candidate_alias_is_not_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", alias_taken_trusted_config());
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_input(
+        dir.path(),
+        &name_taken_by_candidate_export(),
+        &trusted,
+        &output_path,
+        &[],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+
+    assert!(model(&inventory, COLLIDED_MODEL).is_none());
+    let other = model(&inventory, "other").unwrap();
+    assert!(other
+        .aliases
+        .iter()
+        .any(|alias| alias.as_ref() == COLLIDED_MODEL));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = "model glm-4.7-flash: trusted model name glm-4.7-flash already names model other; not restored";
+    assert!(
+        stderr.contains(expected),
+        "the warning must name the spelling left out: {stderr}"
+    );
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    let verify_stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(
+        verify_stderr.contains("not in the patched config"),
+        "an absent collided model must stay a warning, not a refusal: {verify_stderr}"
+    );
+    assert!(verify.status.success(), "{verify_stderr}");
+}
+
 /// The served slot holds `openai-pin-0` as a free route. Regeneration writes the
 /// same id from the export as a billed leg, and no declared site rule owns that
 /// change: the class was lost in the candidate itself. The import repairs and
