@@ -14,7 +14,10 @@ concurrency:
 
 jobs:
   producer-host-dump:
-    runs-on: ubuntu-latest
+    # The box runs Python 3.9, so the contract test runs on 3.9 too. The
+    # `ubuntu-latest` image (26.04) has no 3.9 in the setup-python manifest,
+    # so the job names the image that does.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
       # The box runs Python 3.9, so the contract test runs on 3.9 too. The
