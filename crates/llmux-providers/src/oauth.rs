@@ -968,6 +968,54 @@ mod tests {
         );
     }
 
+    /// An exchange that rotated the file and was then refused the bearer leaves
+    /// no live source behind: only the config the next build reads. That config
+    /// must still name the login it rotated, or the refused reload hands the
+    /// same account a new daily window once the endpoint recovers.
+    #[tokio::test]
+    async fn a_refused_start_still_names_the_login_it_rotated() {
+        let (_server, endpoint, config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, config.refresh_token.as_str()).unwrap();
+        let before = {
+            let mut config = config.clone();
+            config.refresh_token_path = Some(path.clone());
+            config.account_identity()
+        };
+        // The endpoint rotates the login, then refuses the bearer it issued.
+        endpoint.mode.store(6, Ordering::Relaxed);
+        let mut refused = config.clone();
+        refused.refresh_token_path = Some(path.clone());
+        assert!(matches!(
+            OAuthCredentialSource::start(refused).await,
+            Err(AuthError::RefreshFailed)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "rejected-rotated",
+            "the rotation must have landed in the file before the bearer was read"
+        );
+        // The next build reads the rotated file, as the config loader does.
+        let mut after = config.clone();
+        after.refresh_token = "rejected-rotated".into();
+        after.refresh_token_path = Some(path.clone());
+        assert!(
+            before.same_account(&after.account_identity()),
+            "a refused exchange still names the login it rotated"
+        );
+        // Only recorded rotations carry. A login dropped into the same file
+        // proves no chain back to this one and must start fresh.
+        std::fs::write(&path, "another-login").unwrap();
+        let mut replacement = config.clone();
+        replacement.refresh_token = "another-login".into();
+        replacement.refresh_token_path = Some(path.clone());
+        assert!(
+            !before.same_account(&replacement.account_identity()),
+            "a replacement login at the same file must not claim this account"
+        );
+    }
+
     #[tokio::test]
     async fn oauth_shared_file_rotation_during_rejected_grant_is_retried() {
         let dir = tempfile::tempdir().unwrap();
@@ -1328,6 +1376,9 @@ mod tests {
                 Err(AuthError::RefreshFailed)
             ));
         }
+        // A URL the config cannot use is local, not a remote refusal: it
+        // reports `Unavailable`, so a load stays fail-closed instead of
+        // retrying an answer no attempt can change.
         let config = OAuthConfig::new(
             "http://example.com/token".into(),
             "id".into(),
@@ -1335,7 +1386,7 @@ mod tests {
         );
         assert!(matches!(
             OAuthCredentialSource::start(config).await,
-            Err(AuthError::RefreshFailed)
+            Err(AuthError::Unavailable)
         ));
     }
 
