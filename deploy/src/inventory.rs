@@ -443,7 +443,7 @@ impl<'a> PairView<'a> {
                 .iter()
                 .filter(|id| self.live_serves.contains(id.as_ref()))
                 .filter_map(|id| self.live_legs.get(id.as_ref()))
-                .map(|leg| Supply::of(*leg))
+                .map(|leg| Supply::of(leg))
                 .collect(),
         }
     }
@@ -484,7 +484,7 @@ fn pair_supply_served(pair: &ModelUpgradeInventory, view: &PairView<'_>) -> bool
                 ) {
                     (Some(live), Some(leg)) => {
                         view.candidate_serves.contains(id.as_ref())
-                            && Supply::of(*leg) == Supply::of(*live)
+                            && Supply::of(leg) == Supply::of(live)
                     }
                     _ => false,
                 }
@@ -561,7 +561,7 @@ fn pair_still_opens(pair: &ModelUpgradeInventory, view: &PairView<'_>) -> bool {
                 None => true,
                 Some(leg) => {
                     opened
-                        && Supply::of(*leg) == Supply::of(*live)
+                        && Supply::of(leg) == Supply::of(live)
                         && view.candidate_serves.contains(id.as_ref())
                 }
             }
