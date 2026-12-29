@@ -529,6 +529,72 @@ fn a_trusted_alias_that_already_names_a_candidate_model_is_not_restored() {
     );
 }
 
+/// The rule reads names and aliases, never legs. The same crossing is
+/// reproduced and settled whether the candidate carries the OmniRoute fallback
+/// the serving slot used to hold or none of it: no leg id, credential, provider
+/// or fallback flag is special-cased.
+#[test]
+fn a_collision_is_skipped_the_same_way_with_or_without_an_omniroute_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", alias_taken_trusted_config());
+    let key = write(dir.path(), "omni-key", "synthetic-omniroute");
+    let runs: [(&str, Vec<PathBuf>); 2] = [
+        ("without-omniroute", Vec::new()),
+        (
+            "with-omniroute",
+            vec![
+                PathBuf::from("--omniroute-fallback"),
+                PathBuf::from("http://127.0.0.1:20128/v1"),
+                PathBuf::from("--omniroute-key"),
+                PathBuf::from(format!("file:{}", key.display())),
+            ],
+        ),
+    ];
+    for (label, extra) in runs {
+        let output_path = dir.path().join(format!("out-{label}.toml"));
+        let output = run_import_input(
+            dir.path(),
+            &alias_taken_by_candidate_export(),
+            &trusted,
+            &output_path,
+            &extra,
+        );
+        assert_success(&output);
+        let inventory = ConfigInventory::load(&output_path).unwrap();
+        let served = model(&inventory, COLLIDED_MODEL).unwrap();
+        let aliases: Vec<String> = served
+            .aliases
+            .iter()
+            .map(|alias| alias.to_string())
+            .collect();
+        assert!(
+            !aliases
+                .iter()
+                .any(|alias| alias.as_str() == COLLIDING_MODEL),
+            "{label}: the spelled alias must stay out"
+        );
+        assert!(
+            served.deployments.iter().any(|deployment| {
+                deployment.billing == Billing::Free
+                    && deployment.upstream_model.as_ref() == COLLIDED_MODEL
+            }),
+            "{label}: the free served leg must survive either shape"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = "model glm-4.7-flash: trusted alias cfp/zai-org/glm-4.7-flash already names model cfp/zai-org/glm-4.7-flash; not restored";
+        assert!(
+            stderr.contains(expected),
+            "{label}: the warning must be the same: {stderr}"
+        );
+        let text = fs::read_to_string(&output_path).unwrap();
+        assert_eq!(
+            text.to_ascii_lowercase().contains("omniroute"),
+            label == "with-omniroute",
+            "{label}: only the requested shape may carry the fallback"
+        );
+    }
+}
+
 /// The reverse crossing: the export answers to the served model's name as an
 /// alias of another model. Dropping one alias cannot settle a model-name clash,
 /// so the whole model stays out with a warning, and the post-patch guard reads
