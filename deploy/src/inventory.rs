@@ -39,7 +39,7 @@
 use crate::Result;
 use llmux_config::{
     parked_legs::ParkedLegs, retire_credentials::RetireCredentials, ConfigInventory,
-    DeploymentInventory,
+    DeploymentInventory, ModelUpgradeInventory,
 };
 use llmux_types::{Billing, ProviderKind};
 use serde_json::Value;
@@ -376,6 +376,127 @@ fn stopped_leg(deployment: &DeploymentInventory, stopped: &BTreeSet<&str>) -> bo
         .is_some_and(|credential| stopped.contains(credential))
 }
 
+/// The legs each inventory carries, by deployment id. Ids are unique across a
+/// configuration and an upgrade pair names its supply legs by id, so the id is
+/// what the guard finds on both sides.
+fn legs_by_id(inventory: &ConfigInventory) -> BTreeMap<&str, &DeploymentInventory> {
+    inventory
+        .models
+        .iter()
+        .flat_map(|model| model.deployments.iter())
+        .map(|deployment| (deployment.id.as_ref(), deployment))
+        .collect()
+}
+
+/// Whether the candidate still serves the supply `pair` opens today: one leg it
+/// names, or, when it names none, one the candidate's supply model offers, still
+/// stating the same supply and still routable there. `false` means the pair's
+/// removal removed nothing the slot serves, and the names that leave with it are
+/// explained by the same removals the leg check already weighs.
+fn pair_supply_served(
+    pair: &ModelUpgradeInventory,
+    candidate: &ConfigInventory,
+    live_legs: &BTreeMap<&str, &DeploymentInventory>,
+    candidate_legs: &BTreeMap<&str, &DeploymentInventory>,
+    candidate_serves: &BTreeSet<&str>,
+) -> bool {
+    let Some(line) = pair.supply_deployments.as_deref() else {
+        return candidate
+            .models
+            .iter()
+            .find(|model| model.name.as_ref() == pair.supply.as_str())
+            .is_some_and(|model| {
+                model
+                    .deployments
+                    .iter()
+                    .any(|leg| candidate_serves.contains(leg.id.as_ref()))
+            });
+    };
+    line.iter().all(|id| {
+        let Some(live) = live_legs.get(id.as_ref()) else {
+            // The live pair names a leg the live slot does not carry: it opens
+            // nothing there, and the candidate owes it nothing.
+            return true;
+        };
+        candidate_legs.get(id.as_ref()).is_some_and(|leg| {
+            Supply::of(leg) == Supply::of(live) && candidate_serves.contains(id.as_ref())
+        })
+    })
+}
+
+/// The pair the candidate carries between the same request and supply names,
+/// however it now opens them. A pair the candidate drops is absent here even
+/// when the supply it opened survives.
+fn carried_pair<'a>(
+    pair: &ModelUpgradeInventory,
+    candidate: &'a ConfigInventory,
+) -> Option<&'a ModelUpgradeInventory> {
+    candidate
+        .model_upgrades
+        .iter()
+        .find(|kept| kept.request == pair.request && kept.supply == pair.supply)
+}
+
+/// Whether the candidate keeps `pair` and opens the same supply it opens in
+/// `live`. A request name an upgrade pair serves may carry no leg of its own,
+/// so the pair is the only statement of what answers that name: a candidate
+/// that keeps the name but drops the pair while its supply is still served, or
+/// carries the pair's named leg under the same id with another address,
+/// upstream, credential, adapter, billing class or headers, or cannot route it,
+/// answers the name with something the slot was not serving. A named leg the
+/// candidate does not carry at all is not this judgment: the leg check already
+/// weighs its removal, and no pair can open a leg that is gone.
+fn pair_still_opens(
+    pair: &ModelUpgradeInventory,
+    candidate: &ConfigInventory,
+    live_legs: &BTreeMap<&str, &DeploymentInventory>,
+    candidate_legs: &BTreeMap<&str, &DeploymentInventory>,
+    candidate_serves: &BTreeSet<&str>,
+) -> bool {
+    let Some(kept) = carried_pair(pair, candidate) else {
+        // A pair the candidate drops only explains a name leaving when the
+        // supply it opened left too.
+        return !pair_supply_served(pair, candidate, live_legs, candidate_legs, candidate_serves);
+    };
+    let Some(line) = pair.supply_deployments.as_deref() else {
+        let opens = |leg: &DeploymentInventory| {
+            kept.supply_deployments
+                .as_deref()
+                .is_none_or(|ids| ids.iter().any(|id| id.as_ref() == leg.id.as_ref()))
+        };
+        return candidate
+            .models
+            .iter()
+            .find(|model| model.name.as_ref() == pair.supply.as_str())
+            .is_some_and(|model| {
+                model
+                    .deployments
+                    .iter()
+                    .filter(|leg| opens(leg))
+                    .any(|leg| candidate_serves.contains(leg.id.as_ref()))
+            });
+    };
+    line.iter().all(|id| {
+        let Some(live) = live_legs.get(id.as_ref()) else {
+            return true;
+        };
+        let opened = kept
+            .supply_deployments
+            .as_deref()
+            .is_none_or(|ids| ids.iter().any(|kept_id| kept_id.as_ref() == id.as_ref()));
+        match candidate_legs.get(id.as_ref()) {
+            // Not carried: the leg check owns whether that removal is
+            // explained, and the pair cannot open a leg that is gone.
+            None => true,
+            Some(leg) => {
+                opened
+                    && Supply::of(leg) == Supply::of(live)
+                    && candidate_serves.contains(id.as_ref())
+            }
+        }
+    })
+}
+
 /// Fail when the candidate drops a model, deployment or credential the active
 /// slot serves, except a model the sweep named dead (its legs go with it).
 pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
@@ -424,6 +545,7 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
     }
 
     let mut lost_models = BTreeSet::new();
+    let mut lost_pairs = BTreeSet::new();
     let mut lost_deployments = deployment_ids(&live);
     // A credential the slot starts disabled serves no leg: routing has already
     // stopped every one of them, so a candidate that leaves them out removes
@@ -484,6 +606,21 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
             }
         }
     }
+    // An upgrade pair answers its request name with supply filed under the
+    // supply model, so a name the slot serves only through a pair has no leg of
+    // its own the guard could compare. The pair's named legs are the statement
+    // of that supply, by id.
+    let live_legs = legs_by_id(&live);
+    let candidate_legs = legs_by_id(&candidate);
+    let candidate_serves: BTreeSet<&str> = candidate
+        .models
+        .iter()
+        .flat_map(|model| model.deployments.iter())
+        .filter(|deployment| {
+            !expired(deployment, now) && !stopped_leg(deployment, &candidate_stopped)
+        })
+        .map(|deployment| deployment.id.as_ref())
+        .collect();
     let mut lost_credentials = served_credentials;
     lost_credentials.retain(|id| !candidate_credentials.contains(id) && !retired.contains(id));
 
@@ -523,7 +660,44 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
                 lost_deployments.remove(deployment.id.as_ref());
             }
         }
+        // A name the slot answers only through an upgrade pair carries no leg
+        // of its own: its own legs are retired, expired or on a credential the
+        // slot starts disabled, and the pair is its whole supply. The pair's
+        // named supply legs are then the inventory this name stands on, and a
+        // candidate that loses them answers with a route the slot no longer
+        // serves -- silently, because no leg of this model would show it.
+        let pairs: Vec<&ModelUpgradeInventory> = live
+            .model_upgrades
+            .iter()
+            .filter(|pair| pair.request == model.name.as_ref())
+            .collect();
+        let own_legs_served = model.deployments.iter().any(|deployment| {
+            !expired(deployment, now)
+                && !stopped_leg(deployment, &stopped)
+                && !retired_leg(deployment, &retired)
+        });
+        // The name is a route the slot answers only through a pair, so the
+        // pair is the inventory the candidate must keep serving.
+        let pair_answers_name = !own_legs_served && !pairs.is_empty();
+        let pair_opens = pairs.iter().any(|pair| {
+            pair_still_opens(
+                pair,
+                &candidate,
+                &live_legs,
+                &candidate_legs,
+                &candidate_serves,
+            )
+        });
         if candidate_models.contains(model.name.as_ref()) {
+            // The row alone is not the route: a candidate that keeps the name
+            // but answers it with another supply -- the pair dropped while
+            // that supply is still served, or the named leg's address changed
+            // -- answers with something the slot was not serving.
+            if pair_answers_name && !pair_opens {
+                for pair in &pairs {
+                    lost_pairs.insert(format!("{} -> {}", pair.request, pair.supply));
+                }
+            }
             continue;
         }
         // The sweep named this model dead, every leg it had is parked, expired,
@@ -542,7 +716,27 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
                         || retired_leg(deployment, &retired)
                         || supply_survives(&candidate_supplies, deployment)
                 });
-        if allowed.contains(model.name.as_ref()) || every_leg_explained {
+        // A pair whose supply the candidate still serves is a route this name
+        // stands on, with or without the pair itself: dropping the pair while
+        // the supply answers elsewhere would leave the name unresolved.
+        let pair_route_survives = pair_answers_name
+            && pairs.iter().any(|pair| {
+                carried_pair(pair, &candidate).is_some()
+                    || pair_supply_served(
+                        pair,
+                        &candidate,
+                        &live_legs,
+                        &candidate_legs,
+                        &candidate_serves,
+                    )
+            });
+        if allowed.contains(model.name.as_ref()) {
+            for deployment in &model.deployments {
+                lost_deployments.remove(deployment.id.as_ref());
+            }
+        } else if pair_route_survives {
+            lost_models.insert(model.name.to_string());
+        } else if every_leg_explained {
             for deployment in &model.deployments {
                 lost_deployments.remove(deployment.id.as_ref());
             }
@@ -564,11 +758,17 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
     if let Some(part) = describe("credentials dropped", &lost_credentials) {
         parts.push(part);
     }
+    if let Some(part) = describe(
+        "upgrade pairs that no longer open their request name",
+        &lost_pairs,
+    ) {
+        parts.push(part);
+    }
     if parts.is_empty() {
         return Ok(());
     }
     Err(format!(
-        "candidate drops inventory the active slot serves; a deploy may only remove a model the sweep named in dead-models.json, a leg the site parked in bin/parked-legs.toml, a leg of a credential the site retired in bin/retire-credentials.toml, or a leg the candidate already carries under another id, and may not remove a credential no entry retired:\n  {}",
+        "candidate drops inventory the active slot serves; a deploy may only remove a model the sweep named in dead-models.json, a leg the site parked in bin/parked-legs.toml, a leg of a credential the site retired in bin/retire-credentials.toml, or a leg the candidate already carries under another id, and may not remove a credential no entry retired. An upgrade pair's request name is inventory too: while the candidate still serves the supply the pair opens, the candidate must carry the same pair opening it:\n  {}",
         parts.join("\n  ")
     )
     .into())
@@ -1999,6 +2199,169 @@ mod tests {
         assert!(
             !error.contains("does not serve"),
             "the intended removal must still be refused, not the run stopped: {error}"
+        );
+    }
+
+    /// B1: the request name an upgrade pair answers, the supply model it opens
+    /// and the one supply leg the pair names. The live request row carries
+    /// only an expired leg, so the pair is the name's whole supply and no leg
+    /// of the request model can show a candidate that lost it.
+    const PAIR_REQUEST: &str = "pair-request";
+    const PAIR_SUPPLY: &str = "pair-supply";
+    const PAIR_SUPPLY_LEG: &str = "pair-supply-0";
+
+    /// One `[[model_upgrades]]` pair, naming the supply legs only when asked.
+    fn pair_of(legs: &[&str]) -> String {
+        let named = if legs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "supply_deployments = [{}]\n",
+                legs.iter()
+                    .map(|leg| format!("\"{leg}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        format!(
+            "[[model_upgrades]]\nrequest = \"{PAIR_REQUEST}\"\nsupply = \"{PAIR_SUPPLY}\"\n{named}"
+        )
+    }
+
+    /// A leg past its expiry: the slot files it and routing drops it, so the
+    /// request model has no leg of its own left to compare.
+    fn expired_leg(id: &str) -> String {
+        leg_of(
+            id,
+            "gpt-5-mini",
+            PARKED_CREDENTIAL,
+            "free",
+            "aicode-consumers",
+        ) + "free_until = 2000-01-01T00:00:00Z\nfree_until_source = \"expiration_date\"\n"
+    }
+
+    /// The live slot the B1 tests start from: the request name with an expired
+    /// leg only, the supply model with the leg the pair names.
+    fn pair_slot(dir: &Dir) -> PathBuf {
+        let live = two_credentials_head()
+            + &model_with_legs(PAIR_REQUEST, &[expired_leg("pair-request-0")])
+            + &model_with_legs(PAIR_SUPPLY, &[supply_leg(PAIR_SUPPLY_LEG)])
+            + &pair_of(&[PAIR_SUPPLY_LEG]);
+        fs::write(dir.0.join("llmux-a.toml"), live).unwrap();
+        dir.0.join("llmux-a.toml")
+    }
+
+    /// The candidate the B1 fix is meant to produce: the request row kept as a
+    /// zero-leg shell, the pair kept, the supply leg still the same supply.
+    fn preserved_pair_candidate(supply: String, pair: String) -> String {
+        two_credentials_head()
+            + &model_with_legs(PAIR_REQUEST, &[])
+            + &model_with_legs(PAIR_SUPPLY, &[supply])
+            + &pair
+    }
+
+    /// B1: the recorded candidate's shape. The request name, its expired legs
+    /// and the pair are all gone, while the supply leg the pair opened is
+    /// carried unchanged. No leg of the request model is explained by anything
+    /// but its expiry, so before this rule the guard passed at 0/0/0 and the
+    /// name stopped resolving.
+    #[test]
+    fn an_upgrade_only_request_name_may_not_disappear() {
+        let dir = Dir::new();
+        pair_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            two_credentials_head() + &model_with_legs(PAIR_SUPPLY, &[supply_leg(PAIR_SUPPLY_LEG)]),
+        )
+        .unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains(PAIR_REQUEST),
+            "the lost name must be named: {error}"
+        );
+        assert!(
+            error.contains("models dropped without sweep evidence"),
+            "the name must be reported as the model the candidate dropped: {error}"
+        );
+    }
+
+    /// B1: the fixed candidate keeps the name as the legless shell its pair
+    /// allows, and the pair still opens the same supply, so nothing is lost.
+    #[test]
+    fn a_preserved_pair_opened_request_name_is_not_a_loss() {
+        let dir = Dir::new();
+        pair_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            preserved_pair_candidate(supply_leg(PAIR_SUPPLY_LEG), pair_of(&[PAIR_SUPPLY_LEG])),
+        )
+        .unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("the shell and the pair keep the name and the supply it opens");
+    }
+
+    /// B1 and review §6.1: the pair's selected leg keeps its id but changes
+    /// only its address. The row survives, so no leg check notices: the pair
+    /// now opens another supply, and the name must be refused with the pair
+    /// named.
+    #[test]
+    fn a_supply_leg_that_changed_its_base_url_no_longer_opens_the_request_name() {
+        let dir = Dir::new();
+        pair_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        let moved = supply_leg(PAIR_SUPPLY_LEG)
+            .replace("https://api.openai.com/v1", "https://api.example.com/v1");
+        fs::write(
+            &candidate,
+            preserved_pair_candidate(moved, pair_of(&[PAIR_SUPPLY_LEG])),
+        )
+        .unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{PAIR_REQUEST} -> {PAIR_SUPPLY}")),
+            "the pair that no longer opens the name must be named: {error}"
+        );
+        assert!(
+            error.contains("upgrade pairs that no longer open their request name"),
+            "the refusal must be the pair judgment: {error}"
+        );
+    }
+
+    /// Control: a request row that serves itself with a live leg is judged by
+    /// the leg rules alone. Its pair is not the name's supply, so dropping the
+    /// pair is not this name's loss.
+    #[test]
+    fn a_request_name_with_its_own_served_leg_is_not_judged_by_the_pair() {
+        let dir = Dir::new();
+        let live = two_credentials_head()
+            + &model_with_legs(PAIR_REQUEST, &[supply_leg("pair-request-1")])
+            + &model_with_legs(PAIR_SUPPLY, &[supply_leg(PAIR_SUPPLY_LEG)])
+            + &pair_of(&[PAIR_SUPPLY_LEG]);
+        fs::write(dir.0.join("llmux-a.toml"), live).unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            two_credentials_head()
+                + &model_with_legs(PAIR_REQUEST, &[supply_leg("pair-request-1")])
+                + &model_with_legs(PAIR_SUPPLY, &[supply_leg(PAIR_SUPPLY_LEG)]),
+        )
+        .unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("the name answers with its own served leg, not with the pair");
+    }
+
+    /// B1 and review §6.1 on the renumbering path: the candidate carries each
+    /// leg under a new id, and one of them states another address. The supply
+    /// is the tuple, so the address it no longer states is the leg it lost.
+    #[test]
+    fn a_renumbered_supply_that_changed_its_base_url_is_still_a_loss() {
+        assert_unchanged_renumbering_passes();
+        assert_renumbered_candidate_lost(
+            "base_url",
+            supply_leg("test-leg-2")
+                .replace("https://api.openai.com/v1", "https://api.example.com/v1"),
         );
     }
 }

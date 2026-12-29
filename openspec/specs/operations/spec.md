@@ -1385,6 +1385,51 @@ THEN the guard accepts that absence and reports the legs it left out, and still
 refuses the candidate when that credential's row is gone with no declaration
 naming it.
 
+### Requirement: An upgrade pair's request name is inventory
+
+The candidate SHALL keep a request name the active slot serves only through a
+`[[model_upgrades]]` pair, not leave it out: regeneration SHALL keep that request
+row in place as the zero-leg model shell the loader allows beside an explicit
+pair, with its aliases, whenever the pair's supply model and the supply legs it
+names survive in the candidate, and SHALL keep the pair that opens it. A request
+row that still carries legs SHALL NOT be rewritten by this rule. When the supply
+model, or a leg the pair names, does not survive, the import SHALL drop the pair
+and the name together and report both.
+
+The deploy inventory guard SHALL read the active slot's `model_upgrades` and
+SHALL refuse a candidate that loses a request name such a pair opens. It SHALL
+accept that absence only when the candidate carries the same request and supply
+pair and the pair still opens the name there: a named supply leg keeps its id,
+states the same base URL, upstream model, credential, adapter, billing class and
+header values as the served leg, is not past its effective expiry and is not on
+a credential the candidate starts disabled; a pair that names no leg needs one
+such serving leg on the candidate's supply model. A named supply leg whose only
+change is its base address SHALL NOT open the name, so that loss stays refused.
+This rule explains a name and SHALL NOT explain away the legs or credentials the
+existing supply comparison already judges.
+
+#### Scenario: A request name an upgrade pair opens is kept
+
+WHEN regeneration would leave a request name the active slot serves only
+through an explicit pair without a leg of its own, and the pair's supply model
+and the supply legs it names survive the candidate
+THEN the candidate keeps the request row as a zero-leg model shell with its
+aliases and keeps the pair, and the imported result names the shell and the pair
+that opens it, so the request name still routes to the pair's supply leg.
+
+#### Scenario: A pair-opened request name that disappears is refused
+
+WHEN the candidate drops the request row and the pair that opens it
+THEN the deploy inventory guard refuses the candidate and names the model whose
+only supply was that pair.
+
+#### Scenario: A supply leg that changed its base address no longer opens the request name
+
+WHEN the candidate carries the pair's named supply leg under the same id but
+states a different base URL
+THEN the pair no longer opens the request name and the deploy inventory guard
+refuses the candidate and names it.
+
 ### Requirement: Site-patch alias additions share the model spelling space
 
 The tracked regeneration rules SHALL apply the declared alias additions
