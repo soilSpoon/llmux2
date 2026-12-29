@@ -1322,6 +1322,231 @@ in the dead-route exclusion list, or the regenerated config explicitly
 disables or expires every restored path
 THEN regeneration proceeds without making that model available again.
 
+### Requirement: Deploy inventory guard supply comparison
+
+The deploy inventory guard SHALL refuse a candidate that drops a model,
+deployment or credential the active slot serves, except a model the sweep named
+dead, a leg the site parked, a leg on a credential the site retired, a leg past
+its effective expiry, a leg on a credential the active slot starts disabled, or
+a leg the candidate still carries under another deployment id or another model
+name.
+
+A served leg the candidate no longer carries under its own id SHALL count as a
+removal only when no leg anywhere in the candidate states the same supply the
+candidate can serve: the same base URL, upstream model, credential, adapter,
+billing class and custom header values, compared byte for byte and never
+printed into a message. A copy past its effective expiry or on a credential the
+candidate starts disabled SHALL NOT explain the missing leg, because routing
+skips it. A leg whose supply survives under a new id or model name SHALL NOT be
+a lost deployment, and SHALL count as explained for the model it left, so a
+regeneration that renumbers ids or refiles a supply under another model name is
+not a removal. A different billing class, header value, upstream model,
+credential or adapter SHALL be a different supply, so the missing leg stays
+refused and the identity the served copy stated is never hidden. The guard
+SHALL NOT compare the billing class of a leg whose id the candidate keeps: a
+class change there is the billing gate's to judge.
+
+A leg that draws on a credential the active slot starts disabled SHALL NOT
+count as supply the slot serves, because routing skips every leg of a disabled
+credential; the guard SHALL report how many legs it left out that way, as it
+does for expired legs. A disabled credential's own row SHALL still be refused
+when the candidate drops it unless a retirement declaration explains it. The
+count of legs that still serve a credential under a model, which a parked entry
+without `upstream_model` must narrow, SHALL keep counting expired legs out and
+SHALL keep counting a disabled leg in: this rule changes what the guard treats
+as served supply, not what a parked entry may take.
+
+#### Scenario: A renumbered supply is not a removal
+
+WHEN the candidate drops a served leg's id but carries a leg with the same
+base URL, upstream model, credential, adapter, billing class and headers under
+another id, or under another model name, and that copy has not expired and is
+not on a credential the candidate disables
+THEN the guard accepts the candidate, counts that leg as explained for its model,
+and reports no lost deployment.
+
+#### Scenario: A changed supply identity is still a removal
+
+WHEN the candidate carries a leg under another id but states a different billing
+class, header value, upstream model, credential or adapter
+THEN the guard refuses the candidate and names the missing leg.
+
+#### Scenario: An unusable replacement is still a removal
+
+WHEN the only candidate leg stating the served supply is past its effective
+expiry, or draws on a credential the candidate starts disabled
+THEN the guard refuses the candidate and names the missing leg.
+
+#### Scenario: A disabled credential's legs are not serving
+
+WHEN the active slot starts a credential disabled and the candidate leaves out
+its legs
+THEN the guard accepts that absence and reports the legs it left out, and still
+refuses the candidate when that credential's row is gone with no declaration
+naming it.
+
+### Requirement: An upgrade pair's request name is inventory
+
+The candidate SHALL keep a request name the active slot serves only through a
+`[[model_upgrades]]` pair, not leave it out: regeneration SHALL keep that request
+row in place as the zero-leg model shell the loader allows beside an explicit
+pair, with its aliases, whenever the pair's supply model and the supply legs it
+names survive in the candidate, and SHALL keep the pair that opens it. When the
+export and the site overlay both carry no row for that name, the import SHALL
+add the shell instead of leaving the name out. The shell SHALL be added after the
+trusted free-route restore and after every stage that can drop a leg:
+`merge_routes` refuses a row it finds without a deployments array, and a pair the
+identity cleanup emptied cannot answer the shell's name either. The added row
+SHALL state the settings the pair validation reads, not the loader's defaults:
+the served copy's aliases and capabilities when the trusted configuration states
+that row, and otherwise the streaming support and key restrictions of the supply
+models the pair opens. That row SHALL carry only the alias ownership the result
+allows (never an alias an operator excluded, never its own name, never a spelling
+another row answers to), and SHALL carry the key restriction of the row whose
+spelling the pair takes when that row restricted `allowed_keys`. That
+restriction SHALL be compared by the gateway key each reference resolves to,
+because the loader compares resolved values, and SHALL be the set the copied row
+and the rows that held the spelling both allow. When no key is allowed by both,
+the import SHALL stop instead of stating either set, because stating one grants a
+key the other denied or denies a key the other allowed. The stop SHALL report the
+model and the reason, and SHALL NOT print any stated reference or the key it
+names, because a reference may be the key itself and the message reaches the
+importer's log. When a stated `env:`/`file:` reference cannot be read on the
+importing host and the two sets therefore cannot be compared, the stop SHALL say
+that no shared key could be proven on this host rather than report a confirmed
+mismatch, and two rows naming the same reference name the same key. A request row
+that still carries legs SHALL NOT be
+rewritten by this rule. When the supply model, or a leg the pair names, does not
+survive, the import SHALL drop the pair and the name together and report both.
+
+The deploy inventory guard SHALL read the active slot's `model_upgrades` and
+SHALL refuse a candidate that loses a request name such a pair opens. It SHALL
+accept that absence only when the candidate carries the same request and supply
+pair and the pair still opens the name there, compared against the legs the
+active slot actually serves: a named supply leg keeps its id, states the same
+base URL, upstream model, credential, adapter, billing class and header values
+as the served leg, is not past its effective expiry and is not on a credential
+the candidate starts disabled. A leg the slot no longer serves, because it
+expired, sits on a credential it starts disabled or on a retired credential,
+SHALL NOT be compared: regeneration leaves it out, so it can neither explain nor
+refuse the deploy. When the pair names several such legs, one that survives and
+keeps the served supply SHALL explain the name, and when the slot serves no leg
+through the pair, the pair SHALL NOT be read as that name's supply. A pair that
+names no leg opens its supply model's whole list and needs one candidate leg
+there whose supply is the same base URL, upstream model, credential, adapter,
+billing class and header values as a leg the slot serves through that model; any
+routable leg SHALL NOT be enough. A named supply leg whose only change is its
+base address SHALL NOT open the name, so that loss stays refused. This rule
+explains a name and SHALL NOT explain away the legs or credentials the existing
+supply comparison already judges.
+
+#### Scenario: A request name an upgrade pair opens is kept
+
+WHEN regeneration would leave a request name the active slot serves only
+through an explicit pair without a leg of its own, and the pair's supply model
+and the supply legs it names survive the candidate
+THEN the candidate keeps the request row as a zero-leg model shell with its
+aliases and keeps the pair, and the imported result names the shell and the pair
+that opens it, so the request name still routes to the pair's supply leg.
+
+#### Scenario: The shell's key stop prints no key
+
+WHEN the shell of a pair-opened request name would state no key in common
+because the row it copies and the row that held the spelling allow disjoint sets,
+or because this host cannot read the references either side states,
+THEN the import stops with the model and the reason, states that a shared key
+could not be proven when a reference could not be read, and prints neither a
+stated reference nor the key any reference names.
+
+#### Scenario: A pair-opened request name absent from both inputs is added
+
+WHEN neither the export nor the site overlay carries a row for the request name
+a declared pair opens, and the pair's supply model and the leg it names survive
+THEN the import adds the request row as a zero-leg model shell, keeps the pair,
+and warns with the name and the leg the pair opens.
+
+#### Scenario: A served row's settings survive into the added shell
+
+WHEN the served copy states the pair-opened request row's aliases and a
+nonstreaming capability, and neither the export nor the site overlay carries the
+row
+THEN the import keeps the aliases and the nonstreaming capability on the added
+shell, so the nonstreaming supply the pair opens still validates, and a free
+route the served copy had for the name is restored into the row instead of the
+import refusing the row.
+
+#### Scenario: An added shell takes the capability its supply allows
+
+WHEN no served copy states the pair-opened request row and the supply model the
+pair opens does not stream
+THEN the added shell does not stream either, and the pair validates.
+
+#### Scenario: A restored alias yields a spelling a declared pair opens
+
+WHEN the trusted configuration states the pair-opened request name as another
+model's alias and the pair declares it as the request
+THEN the import drops that alias from the owner, keeps the owner's row and its
+free routes, adds the request row as the legless shell the pair opens, and keeps
+the pair, because the loader refuses a pair whose request is an alias and the
+site's declared pair is the name's only statement.
+
+#### Scenario: An added shell keeps only the alias ownership the result allows
+
+WHEN the shell copies the served row's aliases
+THEN the import drops an alias the operator excluded, the row's own name, and any
+spelling another row already answers to, so a synthesized row cannot reintroduce
+an excluded or duplicate spelling.
+
+#### Scenario: An added shell keeps the key restriction of the spelling it takes
+
+WHEN a pair claims a spelling whose owner row restricts `allowed_keys`, and the
+pair's supply allows a wider key set
+THEN the added row states the intersection of the two sets, so a gateway key the
+spelling was denied stays denied, and the pair is refused rather than served wider
+when the sets do not overlap.
+
+#### Scenario: A pair-opened request name that disappears is refused
+
+WHEN the candidate drops the request row and the pair that opens it
+THEN the deploy inventory guard refuses the candidate and names the model whose
+only supply was that pair.
+
+#### Scenario: A supply leg that changed its base address no longer opens the request name
+
+WHEN the candidate carries the pair's named supply leg under the same id but
+states a different base URL
+THEN the pair no longer opens the request name and the deploy inventory guard
+refuses the candidate and names it.
+
+#### Scenario: A leg the slot stopped serving is not compared
+
+WHEN the pair names several supply legs and one of them is past its effective
+expiry in the active slot
+THEN a candidate identical to the active slot is accepted, and the expiry is
+reported rather than weighed against the pair.
+
+#### Scenario: One surviving served leg still explains the name
+
+WHEN the candidate drops the pair and one of the supply legs it named, and the
+other named leg the slot served survives under the same supply
+THEN the guard refuses the candidate and names the request name the pair opened
+and the removed pair.
+
+#### Scenario: A pair that names no leg needs the supply, not just a leg
+
+WHEN the pair names no supply leg and the candidate keeps the pair while the only
+leg on its supply model states another base URL
+THEN the pair no longer opens the request name and the guard refuses the
+candidate and names it.
+
+#### Scenario: A shell whose pair lost its supply leg leaves with the pair
+
+WHEN parking takes a request name's last leg and the identity cleanup then drops
+the pair's supply leg
+THEN the candidate drops the pair and the request row together, reports the
+skipped pair, and passes validation instead of leaving a row with no leg and no
+pair.
+
 ### Requirement: Site-patch alias additions share the model spelling space
 
 The tracked regeneration rules SHALL apply the declared alias additions

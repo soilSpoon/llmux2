@@ -276,13 +276,17 @@ fn export_of_the_parked_list(legs: &ParkedLegs) -> String {
         if !connections.contains(&connection) {
             connections.push(connection.clone());
         }
+        // An entry that names the upstream it parks must be offered the leg
+        // carrying that upstream, or the export would build a supply the entry
+        // does not cover and the drop count would read one short.
+        let upstream = entry.upstream_model.as_deref().unwrap_or("leg");
         combos.push(json!({
             "name": entry.model,
             "strategy": "priority",
             "models": [{
                 "kind": "model",
                 "providerId": "openai",
-                "model": "leg",
+                "model": upstream,
                 "connectionId": connection
             }]
         }));
@@ -334,7 +338,10 @@ fn overlay_of_the_parked_list(legs: &ParkedLegs, dir: &Path) -> Option<PathBuf> 
         }
         text.push_str(&format!(
             "\n[[models]]\nname = \"{}\"\n\n[[models.deployments]]\nid = \"{}\"\ncredential = \"{}\"\nbase_url = \"https://site.example/v1\"\nbilling = \"free\"\nupstream_model = \"{}\"\n",
-            entry.model, entry.deployment, entry.credential, entry.model
+            entry.model,
+            entry.deployment,
+            entry.credential,
+            entry.upstream_model.as_deref().unwrap_or(&entry.model)
         ));
     }
     if credentials.is_empty() {
@@ -351,8 +358,8 @@ fn overlay_of_the_parked_list(legs: &ParkedLegs, dir: &Path) -> Option<PathBuf> 
     Some(write(dir, "overlay.toml", &text))
 }
 
-/// The reviewed list parks 72 supplies, the import drops all 72 from the
-/// candidate, and deleting every entry carries all 72 back. This is the
+/// The reviewed list parks 74 supplies, the import drops all 74 from the
+/// candidate, and deleting every entry carries all 74 back. This is the
 /// rollback claim on the shipped file rather than a hand-written fixture.
 #[test]
 fn the_shipped_parked_list_leaves_the_candidate_and_comes_back_when_deleted() {
@@ -360,7 +367,10 @@ fn the_shipped_parked_list_leaves_the_candidate_and_comes_back_when_deleted() {
     let legs = ParkedLegs::parse(DEPLOY_PARKED, "deploy/parked-legs.toml")
         .expect("the shipped parked list must be readable");
     let reviewed = legs.len();
-    assert_eq!(reviewed, 72, "the reviewed list parks 72 supplies");
+    // 72 reviewed on 2026-12-28, plus the two free lanes parked on 2026-12-29
+    // (apinex-free-deepseek-v4-pro-0813, orcarouter-free-tencent-hy3). The pin
+    // is here so an edit to the shipped list has to be looked at.
+    assert_eq!(reviewed, 74, "the reviewed list parks 74 supplies");
     let mut models: Vec<&str> = legs
         .entries()
         .map(|(_, entry)| entry.model.as_str())
@@ -373,8 +383,12 @@ fn the_shipped_parked_list_leaves_the_candidate_and_comes_back_when_deleted() {
         "each parked entry must name its own model"
     );
     for (_, entry) in legs.entries() {
+        // The reason names the supply fact that stopped: a billing class, a
+        // success history, or the free lane disappearing with it.
         assert!(
-            entry.reason.contains("billing") || entry.reason.contains("success"),
+            entry.reason.contains("billing")
+                || entry.reason.contains("success")
+                || entry.reason.contains("free"),
             "{} must record why it is parked: {}",
             entry.deployment,
             entry.reason

@@ -17,6 +17,19 @@ pub(super) struct TrustedConfig {
     inventory: ConfigInventory,
 }
 
+/// The trusted copy's row for `name`, for the importer to state the row the
+/// served copy carried when the export and the overlay both leave it out. The
+/// row's legs are not what the caller wants -- regeneration decides those --
+/// but its aliases, capabilities and key restrictions are the settings the
+/// loader and the pair validation read, and a row synthesized from the name
+/// alone would silently take the loader's defaults instead.
+pub(super) fn model_row<'a>(trusted: &'a TrustedConfig, name: &str) -> Option<&'a Value> {
+    trusted.raw["models"]
+        .as_array()?
+        .iter()
+        .find(|model| model["name"].as_str() == Some(name))
+}
+
 pub(super) fn load(
     path: &Path,
     validation_dir: &Path,

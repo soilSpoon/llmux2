@@ -706,3 +706,33 @@ credential = "freemodel"
 reason = "weighted_token_billing_drains_the_shared_free_allowance"
 evidence_date = "2026-12-29"
 billing_served = "free"
+
+# The apinex free lane and the orcarouter free hy3 lane disappeared from the
+# regenerated candidate: apinex regenerates no leg for this supply at all, and
+# orcarouter stopped announcing `tencent/hy3-free` on 2026-12-17. Both are
+# `billing = "free"` on their own shared free scope, so neither is a paid lane
+# being dropped. `upstream_model` pins each entry to the one supply it parks:
+# the apinex credential also reaches other upstreams, and the reader can tell
+# which one stopped. `billing_candidate` is left out because no candidate
+# carries the supply, so there is no class to compare, and `last_success_utc`
+# is left out because the evidence here is regeneration and catalog output,
+# not request history.
+[[parked]]
+deployment = "apinex-free-deepseek-v4-pro-0813"
+model = "deepseek-v4-pro-0813"
+credential = "apinex-key"
+upstream_model = "free/deepseek-v4-pro-0813"
+base_url = "https://api.apinex.bond/v1"
+reason = "regeneration_no_longer_emits_this_free_leg"
+evidence_date = "2026-12-29"
+billing_served = "free"
+
+[[parked]]
+deployment = "orcarouter-free-tencent-hy3"
+model = "hy3"
+credential = "upstream-orcarouter"
+upstream_model = "tencent/hy3-free"
+base_url = "https://api.orcarouter.ai/v1"
+reason = "upstream_catalog_withdrew_the_free_lane_orcarouter_2026_12_17"
+evidence_date = "2026-12-29"
+billing_served = "free"

@@ -49,18 +49,25 @@ use llmux_config::{
     snapshot_retarget, ConfigInventory,
 };
 
-/// Removes every leg whose upstream is not the model it is filed under, and
-/// every `[[model_upgrades]]` pair the result cannot serve. Configuration
-/// validation rejects both; dropping them here lets the rest of the import
-/// through and tells the site which routes it lost.
+/// Removes every leg whose upstream is not the model it is filed under and
+/// prunes the budget guards that named them. Configuration validation rejects
+/// those legs; dropping them here lets the rest of the import through and tells
+/// the site which routes it lost.
 ///
-/// Returns the models left without a leg. The caller removes them, prunes the
-/// references that named a dropped leg, and then runs
-/// `drop_unserving_upgrades` again so a pair naming a removed model leaves
-/// with it.
+/// The `[[model_upgrades]]` pairs are not judged by their request row here: a
+/// pair whose request name the export never carried is the name's only
+/// statement, so [`materialize_pair_opened_shells`] adds the row it needs, and
+/// the request-row pruning runs at the end, after the settle, against the rows
+/// the result really keeps. A pair whose supply left is pruned now, because no
+/// row can make it open a name.
+///
+/// Returns the models left without a leg. Which of those stay as the legless
+/// shell a pair allows beside it is not decided here and not decided twice: the
+/// caller settles that once, after this pass, because the identity cleanup can
+/// still take the supply leg a pair named and leave the row an orphan.
 fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) -> Vec<String> {
     let (dropped_ids, emptied) = drop_unserving_legs(config, warnings);
-    drop_unserving_upgrades(config, warnings);
+    drop_unserving_supplies(config, warnings);
     prune_dropped_leg_references(config, &dropped_ids, warnings);
     if !emptied.is_empty() {
         warnings.push(format!(
@@ -246,11 +253,557 @@ fn prune_dropped_leg_references(
     }
 }
 
+/// A `[[model_upgrades]]` pair the result can still serve, and the legs it
+/// opens there. While this holds, the pair's request name is a route the
+/// active slot answers, even when the export carries no row for it.
+struct PairOpening {
+    request: String,
+    supply: String,
+    legs: Vec<String>,
+}
+
+/// The pairs in `config` whose supply the result still carries: the supply
+/// model is present and either every leg the pair names is present, or,
+/// when it names none, the supply model still has a leg. Expiry and a disabled
+/// credential are not judged here: the deploy's inventory guard owns whether
+/// the supply can serve. Only the pair's own name reachability is this
+/// module's business, because dropping the pair drops the name.
+fn pair_openings(config: &Value) -> Vec<PairOpening> {
+    let models = array(config, "models");
+    let names: HashSet<String> = models
+        .iter()
+        .map(|model| string(model, "name").to_owned())
+        .collect();
+    let leg_ids: HashSet<String> = models
+        .iter()
+        .flat_map(|model| array(model, "deployments").iter())
+        .map(|deployment| string(deployment, "id").to_owned())
+        .collect();
+    let mut openings = Vec::new();
+    for pair in array(config, "model_upgrades") {
+        let request = string(pair, "request").to_owned();
+        let supply = string(pair, "supply").to_owned();
+        if request.is_empty() || !names.contains(&supply) {
+            continue;
+        }
+        let named: Vec<String> = array(pair, "supply_deployments")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let legs: Vec<String> = if named.is_empty() {
+            models
+                .iter()
+                .filter(|model| string(model, "name") == supply.as_str())
+                .flat_map(|model| array(model, "deployments").iter())
+                .map(|deployment| string(deployment, "id").to_owned())
+                .collect()
+        } else if named.iter().any(|id| !leg_ids.contains(id)) {
+            continue;
+        } else {
+            named
+        };
+        if legs.is_empty() {
+            continue;
+        }
+        openings.push(PairOpening {
+            request,
+            supply,
+            legs,
+        });
+    }
+    openings
+}
+
+/// Names what the import kept and why: the pair an operator declared is now
+/// the only thing that answers this request name.
+fn announce_shell(opening: &PairOpening, warnings: &mut Vec<String>) {
+    warnings.push(format!(
+        "model {}: kept as a pair-opened shell; model upgrade {} -> {} opens {}",
+        opening.request,
+        opening.request,
+        opening.supply,
+        opening.legs.join(", ")
+    ));
+}
+
+/// Adds the legless request row for a pair the export and the site overlay
+/// both leave out, and returns the names it added through `added`. The pair is
+/// the only statement of that name: while its supply model and the legs it
+/// names are carried, the name is inventory, so the row joins the result as the
+/// zero-leg shell the loader allows beside the pair. A name a declaration
+/// removed is never added, and a request spelling another model already answers
+/// as an alias adds no row: the alias would then be a duplicate spelling.
+///
+/// The row is not `{"name": ...}` alone. The loader's defaults are not the
+/// served copy's settings: a synthesized row would start supporting streaming,
+/// and the pair validation would then refuse a supply that never supported it
+/// even though the slot served that pair. So the row is the served copy's row
+/// when the trusted configuration states one, its legs aside, and otherwise the
+/// supply models' settings the pair validation reads.
+fn materialize_pair_opened_shells(
+    config: &mut Value,
+    trusted: Option<&regen_guard::TrustedConfig>,
+    declared: &HashSet<String>,
+    dead: &mut HashSet<String>,
+    added: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let openings = pair_openings(config);
+    for opening in &openings {
+        if declared.contains(&opening.request) {
+            continue;
+        }
+        let present = array(config, "models")
+            .iter()
+            .any(|model| string(model, "name") == opening.request);
+        if present {
+            continue;
+        }
+        // The loader refuses a pair whose request is an alias ("must name
+        // existing canonical models, not aliases"), and the site's declared pair
+        // is this name's only statement. So the pair's canonical spelling wins
+        // and the alias the restore brought back yields: the served owner keeps
+        // its row and its route, but not the spelling the pair declares. The
+        // owner's key restriction travels with the spelling instead of being
+        // left behind: a spelling a key was denied must not come back wider on
+        // a row synthesized for a pair.
+        let mut yielded: Vec<String> = Vec::new();
+        let mut owner_keys: Vec<Vec<String>> = Vec::new();
+        if let Some(models) = config["models"].as_array_mut() {
+            for model in models.iter_mut() {
+                let name = string(model, "name").to_owned();
+                let restricted: Option<Vec<String>> = model
+                    .get("allowed_keys")
+                    .and_then(Value::as_array)
+                    .map(|keys| {
+                        keys.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|keys| !keys.is_empty());
+                let mut emptied = false;
+                if let Some(aliases) = model.get_mut("aliases").and_then(Value::as_array_mut) {
+                    let before = aliases.len();
+                    aliases.retain(|alias| alias.as_str() != Some(opening.request.as_str()));
+                    emptied = aliases.is_empty();
+                    if aliases.len() != before && !yielded.contains(&name) {
+                        yielded.push(name);
+                        if let Some(keys) = restricted {
+                            owner_keys.push(keys);
+                        }
+                    }
+                }
+                if emptied {
+                    if let Some(object) = model.as_object_mut() {
+                        object.remove("aliases");
+                    }
+                }
+            }
+        }
+        if !yielded.is_empty() {
+            warnings.push(format!(
+                "model {}: the spelling a declared upgrade pair opens as its request; \
+                 dropped from {} where the restore had stated it as an alias, \
+                 carrying that row's key restriction onto the added row",
+                opening.request,
+                yielded.join(", ")
+            ));
+        }
+        let mut row = match trusted
+            .and_then(|trusted| regen_guard::model_row(trusted, opening.request.as_str()))
+        {
+            Some(served) => served.clone(),
+            None => derived_shell_row(config, &opening.request, &openings)?,
+        };
+        if let Some(object) = row.as_object_mut() {
+            // The shell states no leg: the pair's supply legs are the routes.
+            object.remove("deployments");
+        }
+        row["name"] = json!(opening.request);
+        state_shell_settings(&mut row, &opening.request, config, dead, &owner_keys)?;
+        if let Some(models) = config["models"].as_array_mut() {
+            models.push(row);
+        }
+        dead.remove(&opening.request);
+        if !added.contains(&opening.request) {
+            added.push(opening.request.clone());
+        }
+        warnings.push(format!(
+            "model {}: no row in the export or the site overlay; added as the legless shell; \
+             model upgrade {} -> {} opens {}",
+            opening.request,
+            opening.request,
+            opening.supply,
+            opening.legs.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// A stated `allowed_keys` entry and, when this host can read it, the gateway
+/// key it names.
+///
+/// The configuration loader compares resolved values, not reference strings: a
+/// key stated as `env:NAME` in one row and as `file:PATH` in another is one key
+/// when their values match. A reference this host cannot read cannot be
+/// compared by value, and the name is then all there is to go on.
+#[derive(Clone)]
+struct StatedKey {
+    reference: String,
+    value: Option<String>,
+}
+
+/// What two stated keys say about each other.
+enum Agreement {
+    /// They name the same gateway key.
+    Same,
+    /// They name different gateway keys.
+    Different,
+    /// One cannot be read here and they are stated differently, so nothing
+    /// proves they name the same gateway key.
+    Unproven,
+}
+
+/// The gateway key a `allowed_keys` reference resolves to, or `None` when it
+/// names an `env:`/`file:` reference this host cannot read. A reference with
+/// neither prefix is the key itself.
+fn resolved_key(reference: &str) -> Option<String> {
+    if let Some(name) = reference
+        .strip_prefix("env:")
+        .filter(|name| !name.is_empty())
+    {
+        return std::env::var(name)
+            .ok()
+            .map(|value| value.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    if let Some(path) = reference
+        .strip_prefix("file:")
+        .filter(|path| !path.is_empty())
+    {
+        return std::fs::read_to_string(path)
+            .ok()
+            .map(|value| value.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    Some(reference.to_owned())
+}
+
+fn stated_key(reference: &str) -> StatedKey {
+    StatedKey {
+        reference: reference.to_owned(),
+        value: resolved_key(reference),
+    }
+}
+
+fn agreement(left: &StatedKey, right: &StatedKey) -> Agreement {
+    match (&left.value, &right.value) {
+        (Some(left), Some(right)) if left == right => Agreement::Same,
+        (Some(_), Some(_)) => Agreement::Different,
+        _ if left.reference == right.reference => Agreement::Same,
+        _ => Agreement::Unproven,
+    }
+}
+
+/// One row's stated `allowed_keys`, each reference beside the key it names when
+/// this host can read it.
+fn stated_keys(row: &Value) -> Option<Vec<StatedKey>> {
+    row.get("allowed_keys")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(stated_key)
+                .collect()
+        })
+}
+
+/// The entries of `left` whose key `right` also allows, keeping `left`'s
+/// references, and whether a comparison could not be decided on this host.
+fn keys_both_allow(left: &[StatedKey], right: &[StatedKey]) -> (Vec<StatedKey>, bool) {
+    let mut kept = Vec::new();
+    let mut unproven = false;
+    for stated in left {
+        let mut shared = false;
+        for other in right {
+            match agreement(stated, other) {
+                Agreement::Same => {
+                    shared = true;
+                    break;
+                }
+                Agreement::Different => {}
+                Agreement::Unproven => unproven = true,
+            }
+        }
+        if shared {
+            kept.push(stated.clone());
+        }
+    }
+    (kept, unproven)
+}
+
+/// The settings of an added shell that the result decides, not the source row:
+/// its aliases and its key restriction.
+///
+/// Aliases: a spelling the operator excluded (`dead`, which carries
+/// `--exclude-models` and the approved drops) never returns on a synthesized
+/// row, the row's own name is not restated as an alias, and a spelling another
+/// row already answers to is not added twice, so the shell cannot reintroduce a
+/// collision the loader would refuse.
+///
+/// Keys: the shell states the restriction both the row it copies and the rows
+/// that yielded the spelling allow, compared by the gateway key each reference
+/// resolves to rather than by the reference string, because the loader compares
+/// resolved values. Reassigning a spelling to a pair must neither widen who may
+/// call it nor deny a key the row that held it allowed. When the two sides allow
+/// no key in common the import stops: stating either set would widen one way and
+/// deny the other, and the pair cannot be served honestly.
+/// When this host cannot read an `env:`/`file:` reference either side states,
+/// the comparison cannot decide a shared key, and the stop says so: it reports
+/// that no shared key could be proven here rather than a confirmed disjoint set.
+/// No reference and no key is printed, because a reference may be the key itself
+/// and the message reaches the importer's log.
+fn state_shell_settings(
+    row: &mut Value,
+    request: &str,
+    config: &Value,
+    dead: &HashSet<String>,
+    owner_keys: &[Vec<String>],
+) -> Result<(), String> {
+    let occupied: HashSet<String> = array(config, "models")
+        .iter()
+        .flat_map(|model| {
+            std::iter::once(string(model, "name").to_owned()).chain(
+                array(model, "aliases")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            )
+        })
+        .collect();
+    if let Some(aliases) = row.get_mut("aliases").and_then(Value::as_array_mut) {
+        aliases.retain(|alias| {
+            alias.as_str().is_some_and(|alias| {
+                alias != request && !dead.contains(alias) && !occupied.contains(alias)
+            })
+        });
+        if aliases.is_empty() {
+            if let Some(object) = row.as_object_mut() {
+                object.remove("aliases");
+            }
+        }
+    }
+    let mut owners: Option<Vec<StatedKey>> = None;
+    let mut unproven = false;
+    for keys in owner_keys {
+        let yielding: Vec<StatedKey> = keys.iter().map(|reference| stated_key(reference)).collect();
+        owners = Some(match owners {
+            None => yielding,
+            Some(previous) => {
+                let (kept, undecided) = keys_both_allow(&previous, &yielding);
+                unproven |= undecided;
+                kept
+            }
+        });
+    }
+    let Some(owners) = owners else {
+        return Ok(());
+    };
+    let own = stated_keys(row);
+    let stated = match &own {
+        Some(own) => {
+            let (kept, undecided) = keys_both_allow(own, &owners);
+            unproven |= undecided;
+            kept
+        }
+        None => owners.clone(),
+    };
+    if stated.is_empty() {
+        if unproven {
+            return Err(format!(
+                "model {request}: the spelling a declared upgrade pair opens is restricted by the \
+                 row the shell copies and by the row that held it as an alias, and this host \
+                 cannot read every `env:`/`file:` key reference they state, so it cannot prove a \
+                 key the two allow; the import stops rather than widen who may call the spelling \
+                 (no reference is printed: a reference may be the key)"
+            ));
+        }
+        return Err(format!(
+            "model {request}: the spelling a declared upgrade pair opens is restricted by the row \
+             the shell copies and by the row that held it as an alias, and the two allow no key in \
+             common; stating either set would grant a key the other denied or deny a key the other \
+             allowed, so the import stops (no reference is printed: a reference may be the key)"
+        ));
+    }
+    let references: Vec<String> = stated.into_iter().map(|stated| stated.reference).collect();
+    row["allowed_keys"] = json!(references);
+    Ok(())
+}
+
+/// The settings a pair's validation reads, taken from the supply models that
+/// open `request`: a nonstreaming supply forces a nonstreaming request, and
+/// a restricted supply forces a request restricted to the keys all its pairs
+/// allow. Everything else stays at the loader's defaults, which the shell states
+/// by leaving the key out.
+fn derived_shell_row(
+    config: &Value,
+    request: &str,
+    openings: &[PairOpening],
+) -> Result<Value, String> {
+    let supplies: Vec<&Value> = openings
+        .iter()
+        .filter(|opening| opening.request == request)
+        .filter_map(|opening| {
+            array(config, "models")
+                .iter()
+                .find(|model| string(model, "name") == opening.supply)
+        })
+        .collect();
+    let mut row = json!({"name": request});
+    let streams = supplies
+        .iter()
+        .all(|supply| supply["capabilities"]["stream"].as_bool().unwrap_or(true));
+    if !streams {
+        row["capabilities"] = json!({"stream": false});
+    }
+    let mut allowed: Option<Vec<StatedKey>> = None;
+    let mut unproven = false;
+    let mut every_states = !supplies.is_empty();
+    for supply in &supplies {
+        let Some(keys) = stated_keys(supply) else {
+            every_states = false;
+            continue;
+        };
+        allowed = Some(match allowed {
+            None => keys,
+            Some(previous) => {
+                let (kept, undecided) = keys_both_allow(&previous, &keys);
+                unproven |= undecided;
+                kept
+            }
+        });
+    }
+    if every_states {
+        if let Some(allowed) = allowed {
+            if allowed.is_empty() {
+                if unproven {
+                    return Err(format!(
+                        "model {request}: the supply models that open it restrict it to key sets \
+                         this host cannot compare, because it cannot read every \
+                         `env:`/`file:` key reference they state, so the request row cannot \
+                         prove a shared key; the import stops rather than widen access (no \
+                         reference is printed: a reference may be the key)"
+                    ));
+                }
+                return Err(format!(
+                    "model {request}: the supply models that open it restrict it to key sets \
+                     they do not share; the request row cannot honour both, so the import stops \
+                     (no reference is printed: a reference may be the key)"
+                ));
+            }
+            let references: Vec<String> =
+                allowed.into_iter().map(|stated| stated.reference).collect();
+            row["allowed_keys"] = json!(references);
+        }
+    }
+    Ok(row)
+}
+
+/// Decides every legless row once, after every stage that can take a leg: a row
+/// whose pair still opens its request name stays as the shell the loader allows
+/// beside an explicit pair, and every other row joins `removed` for the
+/// ordinary removal path. A pair judged before the identity cleanup can lose the
+/// supply leg it named right after, so keeping the shell at that moment leaves a
+/// row with no leg and no pair, which the loader refuses. A name an operator's
+/// drop list or the sweep named is never kept: a declared removal stands, and
+/// its pair leaves with it in `drop_unserving_upgrades`.
+fn settle_pair_opened_shells(
+    config: &mut Value,
+    removed: &mut Vec<String>,
+    dead: &mut HashSet<String>,
+    declared: &HashSet<String>,
+    added: &[String],
+    warnings: &mut Vec<String>,
+) {
+    let openings = pair_openings(config);
+    let Some(models) = config["models"].as_array_mut() else {
+        return;
+    };
+    for model in models.iter_mut() {
+        let name = string(model, "name").to_owned();
+        let opening = openings
+            .iter()
+            .find(|opening| opening.request == name && !declared.contains(&name));
+        if !emptied_by_legs(model) {
+            if added.contains(&name) && opening.is_none() {
+                // A row this import added for a pair the later stages left
+                // unserving is an orphan: it leaves like an emptied row.
+                if !removed.contains(&name) {
+                    removed.push(name);
+                }
+                continue;
+            }
+            // A row the trusted-config restore refilled after parking emptied
+            // it is not a removal: this stage is the one place that decides,
+            // so it takes the name back out of every list an earlier stage put
+            // it on. A surviving row was never declared dead, or the earlier
+            // filter would have dropped it.
+            dead.remove(&name);
+            removed.retain(|kept| *kept != name);
+            continue;
+        }
+        match opening {
+            Some(opening) => {
+                // The loader reads `deployments` omitted, not empty, for a
+                // model a pair opens.
+                if let Some(table) = model.as_object_mut() {
+                    table.remove("deployments");
+                }
+                dead.remove(&name);
+                removed.retain(|kept| *kept != name);
+                announce_shell(opening, warnings);
+            }
+            None => {
+                if !removed.contains(&name) {
+                    removed.push(name);
+                }
+            }
+        }
+    }
+}
+
+/// Whether every leg of this row left: an empty `deployments` list is what the
+/// drops write, and a row that never stated the key is the catch-all, which is
+/// not a model a pair opens.
+fn emptied_by_legs(model: &Value) -> bool {
+    model
+        .get("deployments")
+        .is_some_and(|deployments| deployments.as_array().is_some_and(Vec::is_empty))
+}
+
 /// Leaves out an overlay `[[model_upgrades]]` pair whose request or supply
 /// model, or whose named supply leg, is not in the result, and says so. A
 /// pair whose models both exist stays, so configuration validation keeps
-/// rejecting a reverse or cross-family substitution.
+/// rejecting a reverse or cross-family substitution. Whether the pair still
+/// opens its request name is not this pass's business: the row it needs is kept
+/// or removed by `settle_pair_opened_shells`, and a pair left without that row
+/// leaves here.
 fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
+    drop_upgrades(config, warnings, true);
+}
+
+/// Leaves out the pairs whose supply left -- the supply model, or a leg the
+/// pair names, is not in the result. The request row is not judged here: a
+/// pair the export never carried a request row for may still get one
+/// (`materialize_pair_opened_shells`), and the settle decides whether it stays,
+/// so the final [`drop_unserving_upgrades`] owns that judgment.
+fn drop_unserving_supplies(config: &mut Value, warnings: &mut Vec<String>) {
+    drop_upgrades(config, warnings, false);
+}
+
+/// The one pair pruning the two stages above call: `judge_request` decides
+/// whether a missing request row drops the pair now or waits for the settle.
+fn drop_upgrades(config: &mut Value, warnings: &mut Vec<String>, judge_request: bool) {
     let names: HashSet<String> = array(config, "models")
         .iter()
         .map(|model| string(model, "name").to_owned())
@@ -270,11 +823,13 @@ fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
     upgrades.retain(|pair| {
         let request = string(pair, "request");
         let supply = string(pair, "supply");
-        let missing: Vec<String> = [request, supply]
-            .into_iter()
-            .filter(|name| !names.contains(*name))
-            .map(|name| format!("model {name}"))
-            .collect();
+        let mut missing: Vec<String> = Vec::new();
+        if judge_request && !names.contains(request) {
+            missing.push(format!("model {request}"));
+        }
+        if !names.contains(supply) {
+            missing.push(format!("model {supply}"));
+        }
         let missing_legs: Vec<String> = array(pair, "supply_deployments")
             .iter()
             .filter_map(Value::as_str)
@@ -3145,24 +3700,63 @@ pub fn import_with_options(
             }
         }
     }
-    // Parked legs leave before the trusted-config restore, which is told the
-    // same list: a route this list parked is intentionally absent, not a route
-    // regeneration lost, so the guard neither restores it nor reports it.
+    // Parked legs leave before the trusted-config restore. What an operator or
+    // the sweep declared dead, before a parked name joins the set: a parked
+    // name is not dead supply, and its unparked routes must still come back.
     let mut emptied = drop_parked_legs(&mut config, &parked, &mut warnings)?;
+    let declared = dead.clone();
     for name in &emptied {
         dead.insert(name.clone());
     }
+    // A pair the site declared with no request row anywhere is the name's
+    // only statement, so its row joins the result -- but only after the
+    // trusted restore has had its say: `merge_routes` aborts on a row it finds
+    // without a deployments array, and it is the stage that states the served
+    // copy's row (aliases and capabilities included) when it has a route to
+    // restore. The settle below decides finally whether the row stays: a pair
+    // the later stages left unserving explains no name, and the added row
+    // leaves with it.
+    let mut added_shells: Vec<String> = Vec::new();
     if let Some(trusted) = &trusted {
+        // The restore is told only the declared removals: parking empties a
+        // row, it does not retire the name. A parked route is left out by the
+        // parked list it is passed, so telling the restore the parked names
+        // too once skipped the unparked trusted route of a row parking
+        // emptied, and the settle below had to drop the pair-opened name.
         regen_guard::restore_free_routes(
             &mut config,
             trusted,
-            &dead,
+            &declared,
             &parked,
             &retired,
             &mut warnings,
         )?;
     }
     emptied.extend(drop_unserving_parts(&mut config, &mut warnings));
+    // The restore or the identity cleanup may leave a pair unserving that
+    // could not be judged before it, or make another one served after the
+    // supply leg came back: ask the opening question again on the result.
+    materialize_pair_opened_shells(
+        &mut config,
+        trusted.as_ref(),
+        &declared,
+        &mut dead,
+        &mut added_shells,
+        &mut warnings,
+    )?;
+    // The legless rows are decided once here, after every stage that can take
+    // a leg: the pair that opened a name before the identity cleanup may have
+    // lost the supply leg it named, so a shell kept at that moment is an
+    // orphan the loader refuses. The row stays only while its pair opens it
+    // now; every other row leaves by the ordinary removal path.
+    settle_pair_opened_shells(
+        &mut config,
+        &mut emptied,
+        &mut dead,
+        &declared,
+        &added_shells,
+        &mut warnings,
+    );
     if !emptied.is_empty() {
         // A model without a leg fails validation; the same cleanup that
         // handles user-approved drops removes it everywhere. Its aliases
@@ -3205,9 +3799,12 @@ pub fn import_with_options(
                 }
             }
         }
-        // A pair naming a model that just left goes with it.
-        drop_unserving_upgrades(&mut config, &mut warnings);
     }
+    // A pair naming a model that just left goes with it. Always: a pair that
+    // opens a name the result dropped (rather than kept as a shell) fails
+    // validation, and this pass is what leaves it out. It runs even when
+    // nothing was emptied, because a kept shell is not a removal.
+    drop_unserving_upgrades(&mut config, &mut warnings);
     if config["models"]
         .as_array()
         .is_none_or(|models| models.is_empty())

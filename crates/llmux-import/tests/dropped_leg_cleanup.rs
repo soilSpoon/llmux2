@@ -92,10 +92,13 @@ deployments = ["stale-guard-leg", "gemini-3.8-flash-0"]
     );
 }
 
-/// A pair whose request model lost its last leg leaves with the model, so
-/// validation does not reject the dangling pair.
+/// A pair whose request model lost its last leg does not leave a dangling
+/// pair: the request row stays as the legless shell the loader allows beside
+/// an explicit pair, the pair stays, and the pair's supply leg answers the
+/// name. Before B1 the pair left with the model, so the name a buyer calls
+/// stopped resolving.
 #[test]
-fn an_upgrade_pair_leaves_with_the_model_that_lost_its_last_leg() {
+fn an_upgrade_pair_keeps_a_shell_for_the_model_that_lost_its_last_leg() {
     let overlay = r#"
 [[models]]
 name = "gemini-2.5-flash"
@@ -106,15 +109,29 @@ supply = "gemini-3.8-flash"
 "#;
     let (text, warnings) = import(&stale_combo_root(), overlay).expect("the import succeeds");
 
+    let inventory = llmux_config::ConfigInventory::parse(&text)
+        .expect("the pair is not dangling: its request name is a model row");
+    let request = inventory
+        .models
+        .iter()
+        .find(|model| model.name.as_ref() == "gemini-2.5-flash")
+        .expect("the request name stays");
     assert!(
-        !text.contains("[[model_upgrades]]"),
-        "the pair leaves with its model: {text}"
+        request.deployments.is_empty(),
+        "the request row loses its last leg and stays as a shell: {text}"
+    );
+    assert!(
+        inventory
+            .model_upgrades
+            .iter()
+            .any(|pair| pair.request == "gemini-2.5-flash" && pair.supply == "gemini-3.8-flash"),
+        "the pair stays with its request name: {text}"
     );
     assert!(
         warnings.iter().any(|warning| {
-            warning.contains("gemini-2.5-flash -> gemini-3.8-flash") && warning.contains("skipped")
+            warning.contains("gemini-2.5-flash") && warning.contains("pair-opened shell")
         }),
-        "the skipped pair is reported: {warnings:?}"
+        "the kept shell is reported: {warnings:?}"
     );
 }
 

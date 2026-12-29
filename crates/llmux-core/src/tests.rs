@@ -1151,6 +1151,54 @@ async fn restricted_upgrade_does_not_put_a_higher_priority_billed_route_first() 
     );
 }
 
+/// B1: an upgrade pair is the whole supply of a request name that carries no
+/// leg of its own, and `route.rs` reads the pair's selected supply legs as the
+/// request's candidates, so the request is served by the supply leg and sends
+/// that leg's upstream model.
+#[tokio::test]
+async fn an_upgrade_pair_serves_a_request_name_that_has_no_leg_of_its_own() {
+    let (executor, adapter, _, _server) = fixture_full_billing_cooldown_configured(
+        Vec::new(),
+        false,
+        [None; 3],
+        &[("upgrade-request", &[])],
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+        [None; 3],
+        [None; 3],
+        [Billing::Free; 3],
+        [None; 3],
+        llmux_config::CooldownConfig {
+            default: Duration::from_secs(1),
+            max: Duration::from_secs(5),
+            quota_max: Duration::from_secs(10 * 86_400),
+        },
+        ProviderKind("test".into()),
+        |cfg, _| {
+            cfg.model_upgrade_deployments
+                .insert(0, vec![DeploymentIdx(1)].into_boxed_slice());
+        },
+    )
+    .await;
+
+    let mut req = request();
+    req.model = "upgrade-request".into();
+    let response = executor.execute(req).await.unwrap();
+
+    assert_eq!(
+        response.deployment.as_ref(),
+        "dep1",
+        "the pair's selected supply leg is the request name's only candidate"
+    );
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep1".into(), "0".into())],
+        "the request row has no leg of its own, so only the pair's supply leg is called"
+    );
+}
+
 #[tokio::test]
 async fn restricted_billed_fallback_does_not_widen_middle_out_context_limit() {
     let (executor, adapter, _, _server) =

@@ -172,9 +172,14 @@ billing = "free"
 /// One deployment under the model it follows, complete enough for the
 /// gateway's own inventory loader: the guard compares configurations the
 /// runtime would accept, not ad-hoc fragments.
+///
+/// Each leg gets an upstream model of its own (`{id}-upstream`), because the
+/// guard now recognises a served supply that survives under another id. Two
+/// legs built the same way would state one supply, and a fixture that drops
+/// one of two copies would not be dropping a lane at all.
 fn leg(id: &str, billing: &str) -> String {
     format!(
-        "[[models.deployments]]\nid = \"{id}\"\nprovider = \"openai_responses\"\nupstream_model = \"gpt-5-mini\"\nbilling = \"{billing}\"\n"
+        "[[models.deployments]]\nid = \"{id}\"\nprovider = \"openai_responses\"\nupstream_model = \"{id}-upstream\"\nbilling = \"{billing}\"\n"
     )
 }
 

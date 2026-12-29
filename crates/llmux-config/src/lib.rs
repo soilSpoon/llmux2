@@ -868,6 +868,14 @@ pub struct DeploymentInventory {
     /// A fallback leg serves only when no regular leg can; it is hidden
     /// supply for a plain lookup.
     pub fallback: bool,
+    /// The custom headers this leg declares, the set the runtime
+    /// `Deployment.headers` is built from: names lowercased as `HeaderName`
+    /// normalises them, values as the configuration states them. A `env:`/`file:`
+    /// reference is kept as its reference text, so classifying a configuration
+    /// never reads a secret. The inventory guard compares this to recognise the
+    /// same supply under a new id, so a value is compared and never put in a
+    /// message.
+    pub headers: BTreeMap<String, String>,
 }
 
 impl DeploymentInventory {
@@ -1902,6 +1910,20 @@ impl RawConfig {
                     .ok_or_else(|| invalid("deployment requires base_url"))
                     .and_then(upstream_uri)?
                     .to_string();
+                // The headers this leg declares, with names lowercased as the
+                // runtime `HeaderName` normalises them. They are read where the
+                // runtime `Deployment` is built, so the inventory guard sees
+                // the same set the serving loader does. A reference
+                // (`env:`/`file:`) stays the reference text: resolving it here
+                // would make every tool that only classifies a configuration
+                // need the site's secrets, and the deploy's own inventory
+                // check must not depend on the gateway's environment. Two legs
+                // whose headers are written the same declare the same headers.
+                let headers = deployment
+                    .headers
+                    .into_iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                    .collect();
                 if deployment.shared_quota.as_deref().is_some_and(|name| {
                     !shared_quotas.contains_key(name) && !credit_pool_names.contains(name)
                 }) {
@@ -1937,6 +1959,7 @@ impl RawConfig {
                     billing: deployment.billing,
                     balance_consuming: deployment.balance_consuming,
                     fallback: deployment.fallback,
+                    headers,
                 });
             }
             inventory_models.push(ModelInventory {
@@ -7012,6 +7035,63 @@ supply_deployments = ["{selected}"]
         assert!(
             selected.advertised_without_free_leg().is_empty(),
             "the selected unexpired billed supply leg serves the exception"
+        );
+    }
+
+    /// B1: a request name an upgrade pair opens carries no leg of its own, so
+    /// the pair's selected supply legs are its whole routing candidate list.
+    /// The runtime resolves a zero-leg request row only beside a pair that
+    /// names it, and this is the shape regeneration must preserve.
+    #[test]
+    fn a_pair_opened_request_row_routes_to_its_selected_supply_leg() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[models]]
+name = "pair-request-1.2"
+
+[[models]]
+name = "pair-request-1.3"
+[[models.deployments]]
+id = "supply-selected"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "pair-request-1.3"
+billing = "free"
+[[models.deployments]]
+id = "supply-other"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "pair-request-1.3"
+billing = "billed"
+
+[[model_upgrades]]
+request = "pair-request-1.2"
+supply = "pair-request-1.3"
+supply_deployments = ["supply-selected"]
+"#;
+        let runtime =
+            RuntimeConfig::parse(config).expect("a zero-leg request row loads beside its pair");
+        let request = runtime.model_names["pair-request-1.2"];
+        assert!(
+            runtime.models[request].deployments.is_empty(),
+            "the request row carries no leg of its own"
+        );
+        let candidates: Vec<&str> = runtime
+            .deployment_candidates(request)
+            .map(|idx| runtime.deployments[idx.0 as usize].id.as_ref())
+            .collect();
+        assert_eq!(
+            candidates,
+            ["supply-selected"],
+            "the pair's selected leg is the request name's routing candidate, not the supply \
+             leg it did not select"
         );
     }
 
