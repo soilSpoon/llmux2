@@ -2007,3 +2007,171 @@ fn string_field_any(model: &Value, id: &str) -> Option<String> {
         .find(|leg| string_field(leg, "id").as_deref() == Some(id))
         .and_then(|leg| string_field(leg, "upstream_model"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory::{drop_credential, real_serving_slot};
+
+    /// The credential the deploy guard accepts as retired in the same release.
+    const RETIRED: &str = "omniroute-fallback";
+
+    fn parse(text: &str) -> Value {
+        toml::from_str(text).expect("a configuration document parses")
+    }
+
+    fn released_rules() -> Rules {
+        from_text(
+            include_str!("../site-patch.toml"),
+            Path::new("deploy/site-patch.toml"),
+        )
+        .expect("the released site patch parses")
+    }
+
+    fn names(document: &Value) -> BTreeSet<String> {
+        models(document)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|model| name(model))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn leg_ids(document: &Value) -> BTreeSet<String> {
+        models(document)
+            .map(|list| {
+                list.iter()
+                    .filter_map(deployments)
+                    .flatten()
+                    .filter_map(|leg| string_field(leg, "id"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn model_mut<'a>(document: &'a mut Value, wanted: &str) -> Option<&'a mut Value> {
+        models_mut(document)
+            .ok()?
+            .iter_mut()
+            .find(|model| name(model) == Some(wanted))
+    }
+
+    /// Apply one in-place rule the way `run` gates it: a rule with
+    /// `require_id` runs only when the model still carries that id.
+    fn apply_field_rule_at(rule: &FieldRule, document: &mut Value, counts: &mut Counts) {
+        match &rule.model {
+            Some(model_name) => {
+                let Some(model) = model_mut(document, model_name) else {
+                    return;
+                };
+                if rule
+                    .require_id
+                    .as_ref()
+                    .is_some_and(|require| !has_leg(model, require))
+                {
+                    return;
+                }
+                apply_field_rule(model, rule, counts);
+            }
+            None => {
+                let Ok(list) = models_mut(document) else {
+                    return;
+                };
+                for model in list.iter_mut() {
+                    if rule
+                        .require_id
+                        .as_ref()
+                        .is_some_and(|require| !has_leg(model, require))
+                    {
+                        continue;
+                    }
+                    apply_field_rule(model, rule, counts);
+                }
+            }
+        }
+    }
+
+    /// T6: the rules that correct the retired credential's legs, and the
+    /// catch-all rules that name them, are no-ops once the whole supply left.
+    /// The same rules do change a field on the served slot, so the test says
+    /// something: a rule whose leg the retire declaration removed edits
+    /// nothing, prints nothing and fails nothing.
+    #[test]
+    fn the_retired_supply_leaves_the_catch_all_rules_with_nothing_to_change() {
+        let rules = released_rules();
+        let targets: Vec<&FieldRule> = rules
+            .deployment_field
+            .iter()
+            .filter(|rule| rule.id.starts_with("omniroute-fallback-"))
+            .collect();
+        assert_eq!(
+            targets.len(),
+            4,
+            "the released patch carries four in-place rules on the retired credential"
+        );
+
+        let served_text = real_serving_slot();
+        let served = parse(&served_text);
+        let mut document = parse(&drop_credential(&served_text, RETIRED));
+
+        // Before: every rule had a target, and the retired leg served the
+        // catch-all model. After: the credential axis took both away.
+        let served_ids = leg_ids(&served);
+        for rule in &targets {
+            assert!(
+                served_ids.contains(&rule.id),
+                "{} is not a leg the serving slot carries",
+                rule.id
+            );
+        }
+        assert!(
+            names(&served).contains("*"),
+            "the served slot owns a catch-all"
+        );
+        assert!(
+            names(&document).iter().all(|name| name != "*"),
+            "the catch-all left with its last leg"
+        );
+        let carried = leg_ids(&document);
+        for rule in &targets {
+            assert!(!carried.contains(&rule.id), "{} is still carried", rule.id);
+        }
+
+        // The contrast: the same rules edit a field while their legs are
+        // served. One of the four is active on the fixture, the other three
+        // already hold their declared value there.
+        let mut counts = Counts::default();
+        for rule in &targets {
+            let mut served_copy = served.clone();
+            apply_field_rule_at(rule, &mut served_copy, &mut counts);
+        }
+        assert_eq!(
+            counts.fields, 1,
+            "one in-place rule changes a field while its leg is served"
+        );
+
+        // The retired candidate: no rule finds an id to edit, and the
+        // catch-all exclusion list has no catch-all to add an entry to.
+        let mut counts = Counts::default();
+        let before = toml::to_string_pretty(&document).unwrap();
+        for rule in &targets {
+            apply_field_rule_at(rule, &mut document, &mut counts);
+        }
+        for id in &rules.catch_all_exclude {
+            add_catch_all_exclude(&mut document, &rules, id, &mut counts);
+        }
+        let after = toml::to_string_pretty(&document).unwrap();
+        assert_eq!(
+            counts.fields, 0,
+            "no rule changed a field the retired candidate no longer carries"
+        );
+        assert_eq!(after, before, "the retired candidate is unchanged");
+        println!(
+            "T6: {} in-place rules and {} catch-all entries applied to the retired candidate: 0 fields, 0 warnings",
+            targets.len(),
+            rules.catch_all_exclude.len()
+        );
+    }
+}

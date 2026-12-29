@@ -22,7 +22,7 @@ const DEFAULT_REPO: &str = "soilSpoon/llmux2";
 const DEFAULT_TAG: &str = "main-autodeploy";
 const REQUIRED_CHECKS: [&str; 4] = ["check", "coverage", "advisories", "tlc"];
 const EXPECTED_WORKFLOW: &str = ".github/workflows/deploy-release.yml";
-const RELEASE_FILES: [&str; 14] = [
+const RELEASE_FILES: [&str; 15] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -38,6 +38,10 @@ const RELEASE_FILES: [&str; 14] = [
     // match its released hash, and the deploy inventory guard reads it to
     // accept the legs a regeneration left out on purpose.
     "parked-legs.toml",
+    // The reviewed retire declaration: the guard refuses a copy that does not
+    // match its released hash, and reads it to accept a whole credential's
+    // supply leaving the candidate in one entry.
+    "retire-credentials.toml",
     // The export filter's rules: `llmux2-deploy export-filter` reads them from
     // bin/, so a site's producer step names no rules path.
     "export-filter.toml",
@@ -51,9 +55,13 @@ const RELEASE_FILES: [&str; 14] = [
     "refresh-export.conf",
 ];
 /// Release files whose released hash a run proves against a sidecar beside
-/// them: the wrapper before it runs anything, and the list it reads to decide
-/// which parked legs to leave out.
-const HASH_SIDECARS: [&str; 2] = ["llmux2-prune.sh", "parked-legs.toml"];
+/// them: the wrapper before it runs anything, and the two lists the guard reads
+/// to decide which removals a deploy may accept.
+const HASH_SIDECARS: [&str; 3] = [
+    "llmux2-prune.sh",
+    "parked-legs.toml",
+    "retire-credentials.toml",
+];
 const RELEASE_SYSTEMD_UNITS: [&str; 4] = [
     "llmux2-autodeploy.service",
     "llmux2-autodeploy.timer",
@@ -1303,10 +1311,10 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
             mode,
         )?;
     }
-    // The prune wrapper and the parked-legs list each verify themselves
-    // against their released hash before the run uses them, so the install
-    // publishes the hash of the exact bytes it just installed. A local edit
-    // then disagrees with that file and prune refuses to run.
+    // The prune wrapper, the parked-legs list and the retire declaration each
+    // verify themselves against their released hash before the run uses them,
+    // so the install publishes the hash of the exact bytes it just installed.
+    // A local edit then disagrees with that file and the reader refuses it.
     for name in HASH_SIDECARS {
         let hash = crate::file_sha256(&root.join("bin").join(name))?;
         atomic_write(

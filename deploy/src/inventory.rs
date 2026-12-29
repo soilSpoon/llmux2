@@ -10,14 +10,18 @@
 //! gateway loads them with and fails the deploy before the idle slot starts
 //! when anything the serving slot carries is gone.
 //!
-//! A removal is allowed only when one of two reviewed files explains it. The
+//! A removal is allowed only when one of three reviewed files explains it. The
 //! sweep's `dead-models.json` names a model it probed dead, and the importer
 //! reads the same list as `--exclude-models`. The site's
 //! `bin/parked-legs.toml` names a deployment an operator took out of
 //! regeneration on purpose, with its model, credential, reason and evidence
 //! date, and the importer reads it as `--parked-legs`; a model whose every leg
-//! is parked leaves with them. Every other removal, including any credential,
-//! fails. Additions are always allowed.
+//! is parked leaves with them. `bin/retire-credentials.toml` names a whole
+//! credential the site is retiring: every leg that draws on it, the models
+//! that lose their last leg with it, and its own row leave together, by one
+//! reviewed declaration instead of one entry per name. Every other removal,
+//! including a credential no entry retired, fails. Additions are always
+//! allowed.
 //!
 //! This guard compares identity only. It never compares a billing class: a
 //! candidate that keeps every id and flips `free` to `billed` passes here and
@@ -25,6 +29,7 @@
 
 use crate::Result;
 use llmux_config::{parked_legs::ParkedLegs, ConfigInventory, DeploymentInventory};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -185,18 +190,102 @@ fn parked_legs(root: &Path) -> Result<ParkedLegs> {
     if !path.is_file() {
         return Ok(ParkedLegs::default());
     }
-    verify_released_hash(&path)?;
+    verify_released_hash(&path, "parked-legs")?;
     ParkedLegs::load(&path).map_err(Into::into)
 }
 
-/// Prove the list is the released file before the guard trusts what it parks.
-/// The sidecar is the hash autodeploy wrote from the bytes it installed, so an
-/// edit between prune and deploy cannot widen what the deploy may remove.
-fn verify_released_hash(path: &Path) -> Result<()> {
+/// The only retire list format this build reads. A newer site file is refused
+/// here instead of being read as if it had the fields this build knows.
+const RETIRE_SCHEMA_VERSION: u64 = 1;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetireDocument {
+    schema_version: u64,
+    #[serde(default)]
+    retire: Vec<RetireEntry>,
+}
+
+/// One reviewed declaration: the credential whose whole supply leaves, why,
+/// and the day the decision was taken.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetireEntry {
+    credential: String,
+    reason: String,
+    evidence_date: String,
+}
+
+/// The credential ids the site retired in `bin/retire-credentials.toml`, the
+/// reviewed declaration the release installs with its `.sha256` beside it. One
+/// entry explains a whole supply leaving the candidate: the legs that draw on
+/// that credential, the models that lose their last leg with it, and its own
+/// row, so a credential with hundreds of legs needs no per-name entries. A
+/// missing file explains nothing, exactly as before the file existed; a file
+/// that is present is read only when it matches the released hash, because the
+/// guard decides what a deploy may remove from the bytes the release wrote.
+fn retire_credentials(root: &Path) -> Result<BTreeSet<String>> {
+    let path = root.join("bin/retire-credentials.toml");
+    if !path.is_file() {
+        return Ok(BTreeSet::new());
+    }
+    verify_released_hash(&path, "retire-credentials")?;
+    let label = path.display().to_string();
+    let text =
+        fs::read_to_string(&path).map_err(|error| format!("cannot read {label}: {error}"))?;
+    let document: RetireDocument = toml::from_str(&text)
+        .map_err(|error| format!("{label} is not a retire-credentials TOML document: {error}"))?;
+    if document.schema_version != RETIRE_SCHEMA_VERSION {
+        return Err(format!(
+            "{label} declares schema_version {}, but this build reads {RETIRE_SCHEMA_VERSION}",
+            document.schema_version
+        )
+        .into());
+    }
+    let mut retired = BTreeSet::new();
+    for entry in document.retire {
+        let name = if entry.credential.trim().is_empty() {
+            "(no credential)".to_owned()
+        } else {
+            entry.credential.clone()
+        };
+        for (field, value) in [
+            ("credential", &entry.credential),
+            ("reason", &entry.reason),
+            ("evidence_date", &entry.evidence_date),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!(
+                    "{label}: retired entry {name} has an empty `{field}`; an entry must name the credential it retires and why"
+                )
+                .into());
+            }
+        }
+        if entry.credential.contains('*') {
+            return Err(format!(
+                "{label}: retired entry {name} carries a wildcard in `credential`; a retired credential is one id, not a pattern"
+            )
+            .into());
+        }
+        if !retired.insert(entry.credential) {
+            return Err(format!(
+                "{label} retires credential {name} twice; one entry must own each credential"
+            )
+            .into());
+        }
+    }
+    Ok(retired)
+}
+
+/// Prove the list is the released file before the guard trusts what it
+/// explains. The sidecar is the hash autodeploy wrote from the bytes it
+/// installed, so an edit between prune and deploy cannot widen what the deploy
+/// may remove.
+fn verify_released_hash(path: &Path, label: &str) -> Result<()> {
     let sidecar = PathBuf::from(format!("{}.sha256", path.display()));
     if !sidecar.is_file() {
         return Err(format!(
-            "no released parked-legs hash at {}; reinstall the release tools before deploying",
+            "no released {label} hash at {}; reinstall the release tools before deploying",
             sidecar.display()
         )
         .into());
@@ -205,7 +294,7 @@ fn verify_released_hash(path: &Path) -> Result<()> {
     let want = want.trim();
     if want.is_empty() {
         return Err(format!(
-            "released parked-legs hash at {} is empty; reinstall the release tools",
+            "released {label} hash at {} is empty; reinstall the release tools",
             sidecar.display()
         )
         .into());
@@ -213,12 +302,22 @@ fn verify_released_hash(path: &Path) -> Result<()> {
     let actual = crate::file_sha256(path)?;
     if actual != want {
         return Err(format!(
-            "parked-legs list {} is not the released file (sha256 {actual}, release {want}); reinstall it from a release",
+            "{label} list {} is not the released file (sha256 {actual}, release {want}); reinstall it from a release",
             path.display()
         )
         .into());
     }
     Ok(())
+}
+
+/// Whether the site retired the credential this leg draws on. The declaration
+/// covers the leg itself and, through the model rule below, a model left with
+/// no leg once every one of them is retired.
+fn retired_leg(deployment: &DeploymentInventory, retired: &BTreeSet<String>) -> bool {
+    deployment
+        .credential
+        .as_deref()
+        .is_some_and(|credential| retired.contains(credential))
 }
 
 /// Whether the site parked this leg, by the supply the list names: the model
@@ -271,7 +370,21 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
     let candidate = load(candidate, "candidate configuration")?;
     let allowed = dead_models(root)?;
     let list = parked_legs(root)?;
+    let retired = retire_credentials(root)?;
     let now = SystemTime::now();
+
+    // A declaration must name supply the slot serves today: a stale or
+    // misspelled entry explains nothing, and must not sit there waiting to
+    // widen a removal after the next regeneration.
+    let served_credentials = credential_ids(&live);
+    for credential in &retired {
+        if !served_credentials.contains(credential) {
+            return Err(format!(
+                "bin/retire-credentials.toml declares a credential the active slot {slot} does not serve: {credential}; a retired credential must be one the slot serves today"
+            )
+            .into());
+        }
+    }
 
     let candidate_models = model_names(&candidate);
     let candidate_deployments = deployment_ids(&candidate);
@@ -297,9 +410,23 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
 
     let mut lost_models = BTreeSet::new();
     let mut lost_deployments = deployment_ids(&live);
-    lost_deployments.retain(|id| !candidate_deployments.contains(id) && !expired_ids.contains(id));
-    let mut lost_credentials = credential_ids(&live);
-    lost_credentials.retain(|id| !candidate_credentials.contains(id));
+    // The legs that draw on a retired credential leave by the declaration, not
+    // by silence: the id is removed here instead of later, so a model rule can
+    // count them as explained.
+    let retired_leg_ids: BTreeSet<String> = live
+        .models
+        .iter()
+        .flat_map(|model| model.deployments.iter())
+        .filter(|deployment| retired_leg(deployment, &retired))
+        .map(|deployment| deployment.id.to_string())
+        .collect();
+    lost_deployments.retain(|id| {
+        !candidate_deployments.contains(id)
+            && !expired_ids.contains(id)
+            && !retired_leg_ids.contains(id)
+    });
+    let mut lost_credentials = served_credentials;
+    lost_credentials.retain(|id| !candidate_credentials.contains(id) && !retired.contains(id));
 
     for model in &live.models {
         // How many legs that still serve each credential under this model: a
@@ -340,15 +467,17 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
         if candidate_models.contains(model.name.as_ref()) {
             continue;
         }
-        // The sweep named this model dead, or every leg it had is parked or
-        // expired; either way the importer drops it and its legs on purpose. A
-        // model with no leg is never explained by the parked list.
+        // The sweep named this model dead, every leg it had is parked, expired
+        // or on a retired credential, so the importer drops it and its legs on
+        // purpose. A model with no leg is never explained by the parked list.
         let every_leg_explained = !model.deployments.is_empty()
             && model
                 .deployments
                 .iter()
                 .zip(&parked)
-                .all(|(deployment, parked)| *parked || expired(deployment, now));
+                .all(|(deployment, parked)| {
+                    *parked || expired(deployment, now) || retired_leg(deployment, &retired)
+                });
         if allowed.contains(model.name.as_ref()) || every_leg_explained {
             for deployment in &model.deployments {
                 lost_deployments.remove(deployment.id.as_ref());
@@ -375,10 +504,114 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
         return Ok(());
     }
     Err(format!(
-        "candidate drops inventory the active slot serves; a deploy may only remove a model the sweep named in dead-models.json or a leg the site parked in bin/parked-legs.toml, and may not remove a credential:\n  {}",
+        "candidate drops inventory the active slot serves; a deploy may only remove a model the sweep named in dead-models.json, a leg the site parked in bin/parked-legs.toml, or a leg of a credential the site retired in bin/retire-credentials.toml, and may not remove a credential no entry retired:\n  {}",
         parts.join("\n  ")
     )
     .into())
+}
+
+/// The real serving slot the box wrote on 2026-12-28, read from the committed
+/// fixture instead of a copy so a drift in that file shows up here.
+#[cfg(test)]
+pub(crate) fn real_serving_slot() -> String {
+    fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/real-20261228/llmux-a.toml"
+    ))
+    .expect("the committed real serving fixture is readable")
+}
+
+/// Drop every block a retired credential owns from a configuration's text: its
+/// `[[credentials]]` row with its subtables, every `[[models.deployments]]` that
+/// draws on it, and every `[[models]]` left with no leg. Everything else stays
+/// byte for byte, which is what a regeneration that no longer carries the
+/// supply writes. Text surgery rather than a parsed re-emit, because the
+/// fixture is the box's own bytes and the test has to name exactly which block
+/// left.
+#[cfg(test)]
+pub(crate) fn drop_credential(text: &str, credential: &str) -> String {
+    let retired_row = format!("id = \"{credential}\"");
+    let retired_leg = format!("credential = \"{credential}\"");
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Credential,
+        Model,
+        Deployment,
+        Other,
+    }
+
+    // Where each block starts. A single-bracket `[server]` or `[routing]` line
+    // is a top-level block of its own, so a model block never swallows it.
+    let mut starts: Vec<(usize, Kind)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let kind = if line.starts_with("[[credentials]]") {
+            Kind::Credential
+        } else if line.starts_with("[[models]]") {
+            Kind::Model
+        } else if line.starts_with("[[models.deployments]]") {
+            Kind::Deployment
+        } else if line.starts_with("[[")
+            || line.starts_with("[server]")
+            || line.starts_with("[routing]")
+        {
+            Kind::Other
+        } else {
+            continue;
+        };
+        starts.push((index, kind));
+    }
+    let end_of = |position: usize| {
+        starts
+            .get(position + 1)
+            .map_or(lines.len(), |(index, _)| *index)
+    };
+    let holds = |start: usize, end: usize, needle: &str| {
+        lines[start..end].iter().any(|line| line.trim() == needle)
+    };
+
+    let mut dropped = vec![false; lines.len()];
+    let mut dropped_deployment = vec![false; starts.len()];
+    for (position, (start, kind)) in starts.iter().copied().enumerate() {
+        if kind == Kind::Deployment && holds(start, end_of(position), &retired_leg) {
+            dropped_deployment[position] = true;
+            dropped[start..end_of(position)].fill(true);
+        }
+        if kind == Kind::Credential && holds(start, end_of(position), &retired_row) {
+            dropped[start..end_of(position)].fill(true);
+        }
+    }
+    for (position, (start, kind)) in starts.iter().copied().enumerate() {
+        if kind != Kind::Model {
+            continue;
+        }
+        let end = end_of(position);
+        // The deployment blocks inside this model, which are its legs.
+        let mut legs = starts
+            .iter()
+            .enumerate()
+            .skip(position + 1)
+            .take_while(|(_, (index, _))| *index < end)
+            .filter(|(_, (_, kind))| *kind == Kind::Deployment);
+        let Some(first) = legs.next() else {
+            continue;
+        };
+        if std::iter::once(first)
+            .chain(legs)
+            .all(|(index, _)| dropped_deployment[index])
+        {
+            dropped[start..end].fill(true);
+        }
+    }
+
+    let kept: String = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !dropped[*index])
+        .map(|(_, line)| *line)
+        .collect();
+    kept
 }
 
 #[cfg(test)]
@@ -942,5 +1175,294 @@ mod tests {
         let candidate = dir.0.join("llmux-next.toml");
         fs::write(&candidate, served()).unwrap();
         check(&dir.0, "a", &candidate).expect("nothing removed, nothing to explain");
+    }
+
+    // --- The retired-credential declaration -------------------------------
+
+    /// The credential the site retires with this release: 312 legs, 13 models
+    /// that lose their last leg with it, and its own row.
+    const RETIRED: &str = "omniroute-fallback";
+
+    /// Write the declaration the way the release installs it: the bytes and
+    /// the hash of those bytes beside them.
+    fn write_retired(dir: &Dir, text: &str) -> PathBuf {
+        fs::create_dir_all(dir.0.join("bin")).unwrap();
+        let path = dir.0.join("bin/retire-credentials.toml");
+        fs::write(&path, text).unwrap();
+        let hash = crate::file_sha256(&path).unwrap();
+        fs::write(
+            dir.0.join("bin/retire-credentials.toml.sha256"),
+            format!("{hash}\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    /// The declaration this release ships, the bytes the guard will read on
+    /// the box.
+    fn released_declaration() -> String {
+        fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/retire-credentials.toml"
+        ))
+        .expect("the released declaration is committed")
+    }
+
+    fn retire_doc(entries: &[(&str, &str, &str)]) -> String {
+        let mut text = String::from("schema_version = 1\n");
+        for (credential, reason, evidence_date) in entries {
+            text.push_str(&format!(
+                "\n[[retire]]\ncredential = \"{credential}\"\nreason = \"{reason}\"\n\
+                 evidence_date = \"{evidence_date}\"\n"
+            ));
+        }
+        text
+    }
+
+    fn retirement(credential: &str) -> String {
+        retire_doc(&[(credential, "site_retires_the_whole_supply", "2026-12-29")])
+    }
+
+    /// The serving slot and the candidate a regeneration writes once it no
+    /// longer carries the retired credential. The bytes go in unchanged: the
+    /// inventory guard reads them with `ConfigInventory`, which validates
+    /// identity and never resolves a secret or reads an account, so the
+    /// fixture needs no marker substitution here.
+    fn retired_pair(dir: &Dir) -> (PathBuf, PathBuf) {
+        let live = real_serving_slot();
+        fs::write(dir.0.join("llmux-a.toml"), &live).unwrap();
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, drop_credential(&live, RETIRED)).unwrap();
+        (dir.0.join("llmux-a.toml"), candidate)
+    }
+
+    /// What the transform itself removed, measured on the parsed documents:
+    /// the assertion that catches a drift in the fixture before a test
+    /// explains a removal it never made.
+    fn measured_removal(served: &Path, candidate: &Path) -> (usize, usize, usize) {
+        let served = ConfigInventory::load(served).unwrap();
+        let candidate = ConfigInventory::load(candidate).unwrap();
+        let legs = deployment_ids(&served)
+            .difference(&deployment_ids(&candidate))
+            .count();
+        let models = model_names(&served)
+            .difference(&model_names(&candidate))
+            .count();
+        let credentials = credential_ids(&served)
+            .difference(&credential_ids(&candidate))
+            .count();
+        (legs, models, credentials)
+    }
+
+    /// T1a: the candidate a regeneration writes once the credential is gone,
+    /// with no released declaration installed: the guard refuses the drop and
+    /// names what it lost.
+    #[test]
+    fn a_retired_credential_is_refused_without_a_released_declaration() {
+        let dir = Dir::new();
+        let (_, candidate) = retired_pair(&dir);
+        let touched = measured_removal(&dir.0.join("llmux-a.toml"), &candidate);
+        assert_eq!(
+            touched,
+            (312, 13, 1),
+            "the fixture carries 312 legs, 13 models and 1 row on {RETIRED}"
+        );
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        println!("T1a refusal:\n{error}");
+        assert!(error.contains(RETIRED), "{error}");
+        assert!(error.contains("credentials dropped"), "{error}");
+        assert!(error.contains("312"), "{error}");
+        assert!(error.contains("13"), "{error}");
+    }
+
+    /// T1b: the same candidate with this release's own declaration and its
+    /// hash: the guard accepts it, and names no loss.
+    #[test]
+    fn a_released_declaration_explains_the_whole_retired_supply() {
+        let dir = Dir::new();
+        let (_, candidate) = retired_pair(&dir);
+        let declaration = released_declaration();
+        let retired = retire_credentials(&dir.0).unwrap();
+        assert!(
+            retired.is_empty(),
+            "no declaration before the release ships"
+        );
+        write_retired(&dir, &declaration);
+        check(&dir.0, "a", &candidate)
+            .expect("the released declaration explains every leg and model it owns");
+        println!("T1b: the guard accepted the dropped supply by the released declaration");
+    }
+
+    /// The removed names, read from the documents rather than from the text, so
+    /// the assertion is about the fixture and not about the transform. The
+    /// catch-all, the models that only this credential reached, and the ten
+    /// legs the credential serves under ids without its prefix all leave.
+    #[test]
+    fn the_retired_supply_is_matched_on_the_credential_and_not_on_a_name_prefix() {
+        let dir = Dir::new();
+        let (live, candidate) = retired_pair(&dir);
+        let served = ConfigInventory::load(&live).unwrap();
+        let next = ConfigInventory::load(&candidate).unwrap();
+        let lost_models: BTreeSet<String> = model_names(&served)
+            .difference(&model_names(&next))
+            .cloned()
+            .collect();
+        let lost_legs: BTreeSet<String> = deployment_ids(&served)
+            .difference(&deployment_ids(&next))
+            .cloned()
+            .collect();
+        assert_eq!(lost_models.len(), 13, "{lost_models:?}");
+        for name in ["*", "gemini-2.5-flash", "gemini-2.5-pro", "gpt-6-astra"] {
+            assert!(lost_models.contains(name), "{name} left: {lost_models:?}");
+        }
+        assert!(
+            model_names(&next).contains("deepseek-v4.1-flash"),
+            "a model that keeps another leg stays"
+        );
+        assert_eq!(lost_legs.len(), 312);
+        let unprefixed = lost_legs
+            .iter()
+            .filter(|id| !id.starts_with("omniroute-fallback-"))
+            .count();
+        assert_eq!(
+            unprefixed, 10,
+            "ten legs the credential serves without its prefix"
+        );
+        for id in [
+            "omniroute-catch-all",
+            "ci-compat-omniroute-gpt-5.6-luna",
+            "xgrade-fast-omniroute-fallback-deepseek-v4.1-flash-1017-ultrafast",
+        ] {
+            assert!(lost_legs.contains(id), "{id} left: {}", lost_legs.len());
+        }
+        assert_eq!(
+            credential_ids(&served).len() - credential_ids(&next).len(),
+            1
+        );
+    }
+
+    /// Two credentials, each with one model and one leg: the hand-written pair
+    /// the regression test retires one side of.
+    fn two_credentials() -> String {
+        "[server]\nlisten = \"127.0.0.1:8090\"\n\n\
+         [[credentials]]\nkind = \"api_key\"\nid = \"retired-cred\"\nprovider = \"openai\"\nkey = \"test\"\n\n\
+         [[credentials]]\nkind = \"api_key\"\nid = \"kept-cred\"\nprovider = \"openai\"\nkey = \"test\"\n\n\
+         [[models]]\nname = \"kept-model\"\n\
+         [[models.deployments]]\nid = \"kept-leg\"\nbase_url = \"https://api.openai.com/v1\"\n\
+         upstream_model = \"gpt-5-mini\"\ncredential = \"kept-cred\"\nbilling = \"free\"\n\n\
+         [[models]]\nname = \"retired-model\"\n\
+         [[models.deployments]]\nid = \"retired-leg\"\nbase_url = \"https://api.openai.com/v1\"\n\
+         upstream_model = \"gpt-5-mini\"\ncredential = \"retired-cred\"\nbilling = \"free\"\n"
+            .to_owned()
+    }
+
+    /// T2: a declaration explains the credential it names and nothing else.
+    #[test]
+    fn a_declaration_explains_only_the_credential_it_names() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), two_credentials()).unwrap();
+        write_retired(&dir, &retirement("retired-cred"));
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            drop_credential(&two_credentials(), "retired-cred"),
+        )
+        .unwrap();
+        check(&dir.0, "a", &candidate).expect("only the declared credential left");
+
+        // The other credential's model leaves while the declaration names this
+        // one: the guard still refuses, because a declaration explains the
+        // supply it names and not a removal next to it.
+        fs::write(&candidate, drop_credential(&two_credentials(), "kept-cred")).unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(error.contains("kept-model"), "{error}");
+        assert!(
+            error.contains("models dropped without sweep evidence"),
+            "{error}"
+        );
+    }
+
+    /// T3: a declaration for a credential the slot does not serve is a typo
+    /// that must stop the run, not a license to remove anything later.
+    #[test]
+    fn a_declaration_for_a_credential_the_slot_does_not_serve_stops_the_guard() {
+        let dir = Dir::new();
+        fs::write(dir.0.join("llmux-a.toml"), two_credentials()).unwrap();
+        write_retired(&dir, &retirement("no-such-credential"));
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(&candidate, two_credentials()).unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains("declares a credential the active slot a does not serve"),
+            "{error}"
+        );
+        assert!(error.contains("no-such-credential"), "{error}");
+    }
+
+    /// T4: the declaration is released data. No hash, an edit after the release
+    /// and a malformed document are each refused instead of read as an empty
+    /// list.
+    #[test]
+    fn the_declaration_is_the_released_file_or_it_is_refused() {
+        let dir = Dir::new();
+        let (_, candidate) = retired_pair(&dir);
+
+        let path = dir.0.join("bin/retire-credentials.toml");
+        fs::create_dir_all(dir.0.join("bin")).unwrap();
+        fs::write(&path, released_declaration()).unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains("no released retire-credentials hash"),
+            "{error}"
+        );
+
+        write_retired(&dir, &released_declaration());
+        let mut edited = fs::read_to_string(&path).unwrap();
+        edited.push_str("\n# a local edit the release never shipped\n");
+        fs::write(&path, edited).unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(error.contains("is not the released file"), "{error}");
+
+        let unknown_field = "schema_version = 1\n[[retire]]\ncredential = \"retired-cred\"\n\
+             reason = \"x\"\nevidence_date = \"2026-12-29\"\nowner = \"ops\"\n"
+            .to_owned();
+        let cases = [
+            // An unknown field: this build must not read a newer entry as if
+            // it understood it.
+            (unknown_field, "not a retire-credentials TOML document"),
+            // An empty credential names no supply.
+            (retire_doc(&[("", "x", "2026-12-29")]), "empty `credential`"),
+            // One credential, two entries: which one owns it is unclear.
+            (
+                retire_doc(&[
+                    ("retired-cred", "x", "2026-12-29"),
+                    ("retired-cred", "y", "2026-12-30"),
+                ]),
+                "twice",
+            ),
+        ];
+        for (text, expected) in cases {
+            fs::write(&path, &text).unwrap();
+            let hash = crate::file_sha256(&path).unwrap();
+            fs::write(
+                dir.0.join("bin/retire-credentials.toml.sha256"),
+                format!("{hash}\n"),
+            )
+            .unwrap();
+            let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// T5: a declaration whose supply the candidate still carries explains
+    /// nothing and stops nothing. A declaration is a permission to explain a
+    /// removal, not an instruction to make one.
+    #[test]
+    fn a_declaration_whose_credential_is_still_served_is_a_no_op() {
+        let dir = Dir::new();
+        let (live, candidate) = retired_pair(&dir);
+        write_retired(&dir, &released_declaration());
+        fs::write(&candidate, fs::read_to_string(&live).unwrap()).unwrap();
+        check(&dir.0, "a", &candidate).expect("nothing was removed");
     }
 }

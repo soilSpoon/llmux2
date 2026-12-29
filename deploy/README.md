@@ -738,11 +738,15 @@ The wrapper then:
   any swap when the hold refuses the candidate;
 - deploys only after the inventory guard compares the candidate with the
   serving slot using the gateway's own parser. A candidate that drops a served
-  model, deployment or credential fails the deploy; a model named in
-  `dead-models.json` is the only explainable removal, and only when that file
-  carries the sweep's `run_id` and `observed_at_unix`; credentials are never
-  explainable, additions are always allowed, and a changed billing class is
-  the billing gate's call, not this guard's;
+  model, deployment or credential fails the deploy. Three reviewed files
+  explain a removal: a model named in `dead-models.json`, and only when that
+  file carries the sweep's `run_id` and `observed_at_unix`; a leg named in
+  `bin/parked-legs.toml`; and every leg, the models left with no leg, and the
+  own row of a credential named in `bin/retire-credentials.toml`. Both site
+  lists are read only when the installed bytes match the hash the release
+  wrote. A credential no entry retired is still never explainable, additions
+  are always allowed, and a changed billing class is the billing gate's call,
+  not this guard's;
 - deploys the installed release binary with `--canary 300` so a bad
   regenerated config never takes the port alone;
 - reads a retained export snapshot (by default `~/llmux2/export.snapshot.json`;
@@ -755,8 +759,25 @@ The wrapper then:
   name without overwriting the shared data, and its manifest goes with it;
 - skips the run entirely when no sweep output exists yet.
 
+**Retiring a credential's whole supply.** `deploy/retire-credentials.toml`
+ships with the release at `~/llmux2/bin/retire-credentials.toml` beside its
+`sha256` sidecar. One entry names a credential, a reason and an evidence date,
+and the guard accepts the removal of every leg that draws on that credential,
+the models that lose their last leg with it, and the credential's own row. The
+credential axis is what matches, not an id prefix, so a leg whose id does not
+carry the credential's name leaves with the same entry. A missing file explains
+nothing, and a present file is read only when its bytes match the released
+hash, so the box cannot widen what a deploy may remove without a new release.
+A declared credential the serving slot does not carry stops the run before
+anything is compared, and a declaration whose supply the candidate still
+carries is a no-op: the declaration is a permission to explain a removal,
+never an instruction to make one. Undoing it means deleting the entry and
+shipping a release. `deploy/prune.sh` does not change for this: the guard reads
+the file itself at deploy time and proves its own hash there, so the window
+between prune and deploy is closed without a second check.
+
 The weekly timer last fired at 2026-12-25 12:43:58 UTC and failed after two
-seconds. `/var/log/messages` shows where: `filter-export.py` succeeded at
+seconds.`/var/log/messages` shows where: `filter-export.py` succeeded at
 12:43:58 (`connections 36->35 dahl_secret_override=1`), the import produced
 338 models at 12:43:59, site-patch finished at 12:44:00, and `llmux2-deploy`
 exited 1 at 12:44:00 with `billing classes differ from active slot a;
@@ -775,7 +796,8 @@ stays stopped.
 `site-patch.toml` are all mandatory, so the weekly prune fails closed until
 (a) a release has installed `llmux2-prune.sh`, its `.sha256` sidecar, and the
 tracked copies `bin/site-patch.toml`, `bin/export-filter.toml`,
-`bin/dump-omniroute.js` and `bin/refresh-export.conf` via autodeploy, and
+`bin/retire-credentials.toml`, `bin/dump-omniroute.js` and
+`bin/refresh-export.conf` via autodeploy, and
 (b) the operator has copied `bin/site-patch.toml` to
 `~/llmux2/site-patch.toml` (prune reads the root file, so a release never
 overwrites the site's edits there), installed the producer drop-in on the

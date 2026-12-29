@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-const RELEASE_FILES: [&str; 14] = [
+const RELEASE_FILES: [&str; 15] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -21,6 +21,7 @@ const RELEASE_FILES: [&str; 14] = [
     "llmux2-reload",
     "llmux2-prune.sh",
     "parked-legs.toml",
+    "retire-credentials.toml",
     "export-filter.toml",
     "site-patch.toml",
     "dump-omniroute.js",
@@ -1338,6 +1339,29 @@ fn active_listen(root: &Path) -> String {
 
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn the_release_packages_and_installs_the_retired_credential_declaration() {
+    // The packager and the autodeploy validator are two independent lists.
+    // The guard reads the declaration from bin/ and proves its released hash,
+    // so a release without it either ships nothing the guard can read or
+    // rejects a tarball that carries it.
+    let packaging = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/scripts/package-arm64-release.py"),
+    )
+    .unwrap();
+    assert!(
+        packaging.contains("\"retire-credentials.toml\""),
+        "package-arm64-release.py must package retire-credentials.toml"
+    );
+    let autodeploy =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/autodeploy.rs"))
+            .unwrap();
+    assert!(
+        autodeploy.contains("\"retire-credentials.toml\""),
+        "autodeploy must install and hash retire-credentials.toml"
+    );
 }
 
 #[test]
