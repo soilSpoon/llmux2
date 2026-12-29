@@ -490,6 +490,18 @@ fi
 # did; a present anchor whose declared leg disappears stops the run.
 "$dir/bin/llmux2-deploy" site-patch --config "$dir/llmux-next.toml" --patch "$dir/site-patch.toml"
 
+# The trusted free-route guard runs on the patched candidate. Regeneration
+# repairs the routes it lost, but a declared site rule owns the class,
+# credential and address of a leg it names and rewrites them after the import:
+# a served free route that still carries another supply after the patch is a
+# regression, while the same difference before it is the rule's input. The
+# check writes nothing and stops the run before the hold and the swap.
+"$dir/bin/llmux-import" --verify-trusted "$dir/llmux-next.toml" \
+    --trusted-config "$trusted" \
+    --secrets-dir "$dir/secrets" \
+    --parked-legs "$dir/bin/parked-legs.toml" \
+    --exclude-models "$dir/dead-models.json"
+
 # Hold the billing classes that drifted from the served slot where the served
 # class cannot send a free-only request to a leg that now costs money, so the
 # deploy gate needs no acknowledgement for those legs and a regenerated catalog

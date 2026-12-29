@@ -180,6 +180,49 @@ fn run_import_input_with_env(
     command.output().unwrap()
 }
 
+fn run_verify(dir: &Path, trusted: &Path, config: &Path, extra: &[PathBuf]) -> Output {
+    run_verify_with_env(dir, trusted, config, extra, &[])
+}
+
+fn run_verify_acp(dir: &Path, trusted: &Path, config: &Path, extra: &[PathBuf]) -> Output {
+    run_verify_with_env(
+        dir,
+        trusted,
+        config,
+        extra,
+        &[
+            ("TRUSTED_AGENT_KEY", "synthetic-trusted-agent-key"),
+            ("CHANGED_AGENT_KEY", "synthetic-changed-agent-key"),
+        ],
+    )
+}
+
+/// The guard as the wrapper runs it: the released binary over the config the
+/// patch stage wrote.
+fn run_verify_with_env(
+    dir: &Path,
+    trusted: &Path,
+    config: &Path,
+    extra: &[PathBuf],
+    env: &[(&str, &str)],
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .arg("--verify-trusted")
+        .arg(config)
+        .arg("--trusted-config")
+        .arg(trusted)
+        .arg("--secrets-dir")
+        .arg(dir.join("secrets"));
+    for arg in extra {
+        command.arg(arg);
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
 fn assert_success(output: &Output) {
     assert!(
         output.status.success(),
@@ -395,31 +438,104 @@ fn trusted_same_version_free_models_aliases_and_additional_paths_survive_regen()
     assert!(!text.contains("TRUSTED_DEEPAI_KEY-value"));
 }
 
+/// The served slot holds `openai-pin-0` as a free route. Regeneration writes the
+/// same id from the export as a billed leg, and no declared site rule owns that
+/// change: the class was lost in the candidate itself. The import repairs and
+/// records the deferred judgment; `--verify-trusted` is the stage that refuses
+/// it on the config that would ship.
+fn lost_free_class_trusted_config() -> &'static str {
+    r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "upstream-fast"
+kind = "api_key"
+provider = "openai"
+key = "env:TRUSTED_UPSTREAM_FAST"
+
+[[models]]
+name = "openai/pin"
+
+[[models.deployments]]
+id = "openai-pin-0"
+credential = "upstream-fast"
+upstream_model = "pin"
+base_url = "https://api.openai.com/v1"
+billing = "free"
+priority = 0
+"#
+}
+
 #[test]
-fn conflicting_trusted_free_route_fails_generation_without_writing_output() {
+fn a_route_that_lost_its_free_class_is_refused_after_the_patch() {
     let dir = tempfile::tempdir().unwrap();
-    let trusted = write(dir.path(), "trusted.toml", trusted_config());
-    let overlay = write(
-        dir.path(),
-        "site.toml",
-        r#"[[credentials]]
-id = "overlay-cred"
+    let trusted = write(dir.path(), "trusted.toml", lost_free_class_trusted_config());
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("judged after the site patch"),
+        "the import must record the deferred judgment: {stderr}"
+    );
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert!(
+        !verify.status.success(),
+        "the post-patch guard accepted a served free route that lost its class: {}",
+        fs::read_to_string(&output_path).unwrap()
+    );
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(
+        stderr.contains("trusted free route") && stderr.contains("conflict"),
+        "unexpected failure: {stderr}"
+    );
+}
+
+/// The site overlay writes the same leg the served slot holds, with the class
+/// regeneration produces before any declared rule runs: a class rule turns
+/// this leg free afterwards.
+const SITE_CLASS_OVERLAY: &str = r#"[[credentials]]
+id = "deepai-free"
 kind = "api_key"
 provider = "openai_compat"
-key = "env:OVERLAY_KEY"
+key = "env:TRUSTED_DEEPAI_KEY"
 
 [[models]]
 name = "claude-haiku-5.5"
 
 [[models.deployments]]
 id = "deepai-claude-haiku-5-5"
-credential = "overlay-cred"
-upstream_model = "claude-haiku-4-5"
-base_url = "https://overlay.example/v1"
-billing = "free"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "billed"
 priority = 0
-"#,
-    );
+"#;
+
+fn leg_billing(document: &toml::Value, model: &str, id: &str) -> Option<String> {
+    document["models"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some(model))?
+        .get("deployments")?
+        .as_array()?
+        .iter()
+        .find(|deployment| deployment["id"].as_str() == Some(id))
+        .and_then(|deployment| deployment["billing"].as_str())
+        .map(str::to_owned)
+}
+
+/// A declared site rule owns the class of a leg it names, and that rule runs
+/// on the candidate after regeneration. A guard that compares the pre-patch
+/// candidate with the served slot therefore reports every leg a rule
+/// classifies as a regression. The restore stage must leave the regenerated
+/// class alone and the post-patch guard must decide it.
+#[test]
+fn a_site_class_difference_is_deferred_until_the_patch_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let overlay = write(dir.path(), "site.toml", SITE_CLASS_OVERLAY);
     let output_path = dir.path().join("out.toml");
     let output = run_import(
         dir.path(),
@@ -427,15 +543,13 @@ priority = 0
         &output_path,
         &[PathBuf::from("--overlay"), overlay],
     );
-    assert!(!output.status.success(), "regressed config was written");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("trusted free route") && stderr.contains("conflict"),
-        "unexpected failure: {stderr}"
-    );
-    assert!(
-        !output_path.exists(),
-        "regressed output must not be written"
+    assert_success(&output);
+    let candidate: toml::Value =
+        toml::from_str(&fs::read_to_string(&output_path).unwrap()).unwrap();
+    assert_eq!(
+        leg_billing(&candidate, "claude-haiku-5.5", "deepai-claude-haiku-5-5"),
+        Some("billed".to_owned()),
+        "the restore stage overwrote the regenerated class with the served one"
     );
 }
 
@@ -647,7 +761,7 @@ fn empty_export_can_be_recovered_from_trusted_free_routes() {
 }
 
 #[test]
-fn replacement_credential_identity_fails_closed_without_overwriting_it() {
+fn a_replaced_credential_identity_is_refused_after_the_patch_and_left_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
     let overlay = write(
@@ -667,14 +781,29 @@ key = "env:REPLACEMENT_PAID_KEY"
         &output_path,
         &[PathBuf::from("--overlay"), overlay],
     );
-    assert!(!output.status.success());
+    assert_success(&output);
+    // The site's row is the input to a declared rule, not a regression to stop
+    // the import: it survives untouched for the post-patch guard to judge.
+    let text = fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("env:REPLACEMENT_PAID_KEY"), "{text}");
+    assert!(!text.contains("env:TRUSTED_DEEPAI_KEY"), "{text}");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("judged after the site patch"),
+        "the import must record the deferred judgment: {stderr}"
+    );
+    assert!(!stderr.contains("REPLACEMENT_PAID_KEY-value"));
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert!(
+        !verify.status.success(),
+        "the post-patch guard accepted a replaced authentication identity"
+    );
+    let stderr = String::from_utf8_lossy(&verify.stderr);
     assert!(
         stderr.contains("authentication identity changed"),
         "{stderr}"
     );
     assert!(!stderr.contains("REPLACEMENT_PAID_KEY-value"));
-    assert!(!output_path.exists());
 }
 
 #[test]
@@ -1181,6 +1310,88 @@ fn stopped_route_changed_header_wins_without_conflict() {
     assert!(!text.contains("env:OLD_TENANT"));
 }
 
+/// The import keeps what regeneration wrote and the post-patch guard judges it,
+/// so the "nothing was declared to change this" case must still pass.
+#[test]
+fn an_unchanged_served_route_passes_the_post_patch_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_single(false, None));
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&output);
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&verify);
+}
+
+#[test]
+fn a_retained_route_with_another_header_is_refused_after_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "priority = 0\n",
+        "priority = 0\nheaders = { x-tenant = \"env:OLD_TENANT\" }\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        &retained_route_overlay("headers = { x-tenant = \"env:NEW_TENANT\" }"),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    assert!(fs::read_to_string(&output_path)
+        .unwrap()
+        .contains("env:NEW_TENANT"));
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert!(
+        !verify.status.success(),
+        "the post-patch guard accepted a served header carrying another value"
+    );
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(stderr.contains("header x-tenant conflicts"), "{stderr}");
+}
+
+#[test]
+fn a_retained_model_with_another_key_restriction_is_refused_after_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted_text = trusted_single(false, None).replace(
+        "name = \"claude-haiku-5.5\"\n",
+        "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\"]\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &trusted_text);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        &format!(
+            "[server]\nclient_keys = [\"env:TRUSTED_CLIENT_KEY\", \"env:OTHER_CLIENT_KEY\"]\n\n{}",
+            retained_route_overlay("").replace(
+                "name = \"claude-haiku-5.5\"\n",
+                "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:OTHER_CLIENT_KEY\"]\n",
+            )
+        ),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert!(
+        !verify.status.success(),
+        "the post-patch guard accepted a served client key the served model does not allow"
+    );
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(stderr.contains("key restrictions differ"), "{stderr}");
+}
+
 #[test]
 fn dead_aliases_do_not_match_same_version_routes() {
     let dir = tempfile::tempdir().unwrap();
@@ -1297,16 +1508,17 @@ fn assert_acp_identity_mutation_fails_closed(overlay_text: String) {
         &output_path,
         &[PathBuf::from("--overlay"), overlay],
     );
+    assert_success(&output);
+    let verify = run_verify_acp(dir.path(), &trusted, &output_path, &[]);
     assert!(
-        !output.status.success(),
+        !verify.status.success(),
         "changed ACP authentication identity was accepted"
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&verify.stderr);
     assert!(
         stderr.contains("authentication identity changed"),
         "{stderr}"
     );
-    assert!(!output_path.exists());
 }
 
 fn acp_defaults_credential(explicit_defaults: bool) -> String {
@@ -1607,6 +1819,126 @@ priority = 0
         "trusted model access restrictions were lost"
     );
     assert!(text.contains("env:TRUSTED_CLIENT_KEY"));
+    // Every trusted free route is stopped, so the comparison used to ride on
+    // the route list and never run; the equal set must still pass it.
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&verify);
+}
+
+/// The key comparison belongs to the model row: with every trusted free route
+/// stopped, a candidate set wider than the served one must still be refused.
+#[test]
+fn a_widened_key_set_with_no_live_free_route_is_refused_after_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let restricted = trusted_single(false, None).replace(
+        "name = \"claude-haiku-5.5\"\n",
+        "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\"]\n",
+    );
+    let trusted = write(dir.path(), "trusted.toml", &restricted);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[server]
+client_keys = ["env:TRUSTED_CLIENT_KEY", "env:OTHER_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+disabled = true
+
+[[credentials]]
+id = "overlay-billed"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_BILLED_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+allowed_keys = ["env:TRUSTED_CLIENT_KEY", "env:OTHER_CLIENT_KEY"]
+
+[[models.deployments]]
+id = "overlay-billed-haiku"
+credential = "overlay-billed"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://billed.example/v1"
+billing = "billed"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert!(
+        !verify.status.success(),
+        "the post-patch guard accepted a widened key set on a model with no live trusted free route"
+    );
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(stderr.contains("key restrictions differ"), "{stderr}");
+}
+
+#[test]
+fn a_narrowed_key_set_with_no_live_free_route_passes_after_the_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let restricted = trusted_single(false, None)
+        .replace(
+            "client_keys = [\"env:TRUSTED_CLIENT_KEY\"]",
+            "client_keys = [\"env:TRUSTED_CLIENT_KEY\", \"env:SPARE_CLIENT_KEY\"]",
+        )
+        .replace(
+            "name = \"claude-haiku-5.5\"\n",
+            "name = \"claude-haiku-5.5\"\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\", \"env:SPARE_CLIENT_KEY\"]\n",
+        );
+    let trusted = write(dir.path(), "trusted.toml", &restricted);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[server]
+client_keys = ["env:TRUSTED_CLIENT_KEY", "env:SPARE_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+disabled = true
+
+[[credentials]]
+id = "overlay-billed"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:OVERLAY_BILLED_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+allowed_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[models.deployments]]
+id = "overlay-billed-haiku"
+credential = "overlay-billed"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://billed.example/v1"
+billing = "billed"
+priority = 0
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import(
+        dir.path(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert_success(&verify);
 }
 
 #[test]

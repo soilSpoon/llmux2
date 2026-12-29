@@ -277,6 +277,15 @@ fn unexpired(stamp: Option<&str>, now: SystemTime) -> bool {
     expires.unix_timestamp() > now
 }
 
+/// A leg stops serving at the earlier of `expires_at` and `free_until`,
+/// as the runtime and the deploy inventory guard read it
+/// (`DeploymentInventory::effective_expiry`).
+fn route_expired(deployment: &Value, now: SystemTime) -> bool {
+    ["expires_at", "free_until"]
+        .iter()
+        .any(|field| !unexpired(deployment[*field].as_str(), now))
+}
+
 fn raw_free_eligible(
     deployment: &Value,
     credentials: &HashMap<&str, &Value>,
@@ -284,7 +293,7 @@ fn raw_free_eligible(
 ) -> bool {
     if deployment["billing"].as_str() != Some("free")
         || deployment["fallback"].as_bool() == Some(true)
-        || !unexpired(deployment["expires_at"].as_str(), now)
+        || route_expired(deployment, now)
     {
         return false;
     }
@@ -296,11 +305,41 @@ fn raw_free_eligible(
     }
 }
 
+/// `fallback` is `#[serde(default)]` on `RawDeployment`, so a row that omits the
+/// field runs as `false`. Comparing the raw JSON reads an omitted field as no
+/// value, which makes one supply look like two; the value that decides at
+/// runtime is the effective one.
+fn fallback_of(deployment: &Value) -> bool {
+    deployment["fallback"].as_bool().unwrap_or(false)
+}
+
 fn deployment_identity_matches(current: &Value, trusted: &Value) -> bool {
     ["upstream_model", "credential", "base_url", "billing"]
         .iter()
         .all(|field| current[*field] == trusted[*field])
-        && current["fallback"].as_bool() == trusted["fallback"].as_bool()
+        && fallback_of(current) == fallback_of(trusted)
+}
+
+/// The supply a route states: upstream model, credential, address and effective
+/// fallback. The class (`billing`) is left out because a declared site rule
+/// owns it: a row regeneration demoted is still the same leg, while another
+/// credential or address under the same id is another leg wearing the served id.
+fn deployment_supply_matches(current: &Value, trusted: &Value) -> bool {
+    ["upstream_model", "credential", "base_url"]
+        .iter()
+        .all(|field| current[*field] == trusted[*field])
+        && fallback_of(current) == fallback_of(trusted)
+}
+
+/// An elapsed free window is the site's declared expiry only when the row that
+/// states it is the served leg. Regeneration numbers ids by position, so a route
+/// that left the export can leave its id to another supply; the stranger's
+/// elapsed window says nothing about the served route it displaced.
+fn served_leg_holds_the_expiry(config: &Value, route: &Value) -> bool {
+    route["id"]
+        .as_str()
+        .and_then(|id| final_route_row(config, id))
+        .is_some_and(|current| deployment_supply_matches(current, route))
 }
 
 fn credential_stopped(config: &Value, deployment: &Value) -> bool {
@@ -338,7 +377,7 @@ fn deployment_expired_in_final(config: &Value, route: &Value, now: SystemTime) -
         .flatten()
         .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
         .filter(|deployment| deployment["id"].as_str() == Some(id))
-        .any(|deployment| !unexpired(deployment["expires_at"].as_str(), now))
+        .any(|deployment| route_expired(deployment, now))
 }
 
 fn final_provider<'a>(config: &'a Value, deployment: &'a Value) -> Option<&'a str> {
@@ -594,6 +633,7 @@ fn copy_missing_credentials(
     config: &mut Value,
     trusted: &TrustedConfig,
     routes: &[Value],
+    warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let trusted_credentials = credential_rows(&trusted.raw);
     if !routes.iter().any(|route| route["credential"].is_string()) {
@@ -623,8 +663,10 @@ fn copy_missing_credentials(
             if current["disabled"].as_bool() == Some(true) {
                 complete_disabled_credential_row(current, trusted_row);
             } else if !credential_identity_matches(current, trusted_row) {
-                return Err(format!(
-                    "trusted free route credential {id} authentication identity changed; refusing to write regressed config"
+                // A declared site rule may rewrite this credential's legs after
+                // regeneration; verify_trusted_routes judges the final copy.
+                warnings.push(format!(
+                    "trusted free route credential {id}: regenerated identity differs from the served copy; judged after the site patch"
                 ));
             }
         } else {
@@ -635,15 +677,14 @@ fn copy_missing_credentials(
     Ok(())
 }
 
-fn merge_allowed_keys(model: &mut Value, raw_model: &Value, name: &str) -> Result<(), String> {
+fn allowed_keys_within(model: &Value, raw_model: &Value) -> bool {
     let Some(trusted_keys) = raw_model.get("allowed_keys") else {
-        return Ok(());
+        return true;
     };
-    if model.get("allowed_keys").is_none() {
-        model["allowed_keys"] = trusted_keys.clone();
-        return Ok(());
-    }
-    let current: HashSet<&str> = model["allowed_keys"]
+    let Some(current) = model.get("allowed_keys") else {
+        return false;
+    };
+    let current: HashSet<&str> = current
         .as_array()
         .into_iter()
         .flatten()
@@ -655,20 +696,22 @@ fn merge_allowed_keys(model: &mut Value, raw_model: &Value, name: &str) -> Resul
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    if !current.is_empty() && current.is_subset(&trusted) {
-        Ok(())
-    } else {
-        Err(format!(
-            "trusted free route model {name} key restrictions differ from regenerated model; refusing to write regressed config"
-        ))
+    !current.is_empty() && current.is_subset(&trusted)
+}
+
+/// States the trusted key restrictions on a row that states none. A row that
+/// states its own is left alone: a declared site rule may own it, so the
+/// comparison belongs to [`verify_trusted_routes`].
+fn state_missing_allowed_keys(model: &mut Value, raw_model: &Value) {
+    let Some(trusted_keys) = raw_model.get("allowed_keys") else {
+        return;
+    };
+    if model.get("allowed_keys").is_none() {
+        model["allowed_keys"] = trusted_keys.clone();
     }
 }
 
-fn merge_allowed_keys_into_existing_model(
-    config: &mut Value,
-    raw_model: &Value,
-    name: &str,
-) -> Result<(), String> {
+fn state_missing_allowed_keys_on_model(config: &mut Value, raw_model: &Value, name: &str) {
     let Some(model) = config
         .get_mut("models")
         .and_then(Value::as_array_mut)
@@ -678,20 +721,62 @@ fn merge_allowed_keys_into_existing_model(
                 .find(|model| model["name"].as_str() == Some(name))
         })
     else {
-        return Ok(());
+        return;
     };
-    merge_allowed_keys(model, raw_model, name)
+    state_missing_allowed_keys(model, raw_model);
 }
 
-fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result<(), String> {
+/// Places the lanes this stage restored in the order the served slot states.
+///
+/// The served order is the comparison base, not the numbered positions
+/// regeneration wrote. A row the site patch owns (`deferred`) is billed only
+/// until a declared rule restores its class, so it competes as a free lane at the
+/// priority the served copy states; its own priority is never rewritten here
+/// (a declared class rule owns it), and only a `restored` row moves. The restored
+/// lanes go in front of both the billed rows and the deferred lanes, so no later
+/// rule can put a restored lane behind a lane the served order places after it.
+fn restore_priority_order(
+    deployments: &mut [Value],
+    routes: &[Value],
+    deferred: &HashSet<String>,
+) -> Result<(), String> {
     let restored: HashSet<&str> = routes
         .iter()
         .filter_map(|route| route["id"].as_str())
+        .filter(|id| !deferred.contains(*id))
         .collect();
+    // A model whose every route was left to the patch has nothing to place:
+    // the rows stay exactly as regeneration wrote them, so a declared rule
+    // matches the class and priority the candidate states.
+    if restored.is_empty() {
+        return Ok(());
+    }
+    // The priority a lane holds once the patch had its say: a restored lane keeps
+    // the number regeneration wrote for it, a deferred lane lands where the
+    // declared rule and the served copy put it.
+    let patched_priority = |id: &str| {
+        if deferred.contains(id) {
+            routes
+                .iter()
+                .find(|route| route["id"].as_str() == Some(id))
+                .and_then(|route| route["priority"].as_i64())
+        } else {
+            deployments
+                .iter()
+                .find(|deployment| deployment["id"].as_str() == Some(id))
+                .and_then(|deployment| deployment["priority"].as_i64())
+        }
+    };
+    // The rows the patch leaves billed. A row the site patch owns is not one of
+    // them: regeneration left it billed only so a declared rule can restore it,
+    // and its numbered position must not pull the threshold below the lanes
+    // this stage restores.
     let Some(min_billed) = deployments
         .iter()
         .filter(|deployment| {
-            !restored.contains(deployment["id"].as_str().unwrap_or_default())
+            let id = deployment["id"].as_str().unwrap_or_default();
+            !restored.contains(id)
+                && !deferred.contains(id)
                 && deployment["billing"].as_str() != Some("free")
         })
         .filter_map(|deployment| deployment["priority"].as_i64())
@@ -699,20 +784,57 @@ fn restore_priority_order(deployments: &mut [Value], routes: &[Value]) -> Result
     else {
         return Ok(());
     };
+    // The free lanes the served order knows, each with the priority the slot
+    // states and the priority it holds after the patch. Sorting both by the
+    // served copy's lane order shows whether the copy already serves them there.
+    let lanes: Vec<(&str, i64, i64)> = routes
+        .iter()
+        .filter_map(|route| {
+            let id = route["id"].as_str()?;
+            let served = route["priority"].as_i64()?;
+            Some((id, served, patched_priority(id)?))
+        })
+        .collect();
+    let mut served_order = lanes.clone();
+    served_order.sort_by_key(|(_, served, _)| *served);
+    let mut patched_order = lanes;
+    patched_order.sort_by_key(|(_, _, patched)| *patched);
+    let served_lanes: Vec<&str> = served_order.iter().map(|(id, _, _)| *id).collect();
+    let patched_lanes: Vec<&str> = patched_order.iter().map(|(id, _, _)| *id).collect();
+    // A restored lane that already sits ahead of the billed rows and in the
+    // served order needs no rewrite: the copy serves what the trusted slot
+    // states, so a declared priority rule still sees the numbers it declares.
+    let restored_ahead = patched_order
+        .iter()
+        .filter(|(id, _, _)| restored.contains(*id))
+        .all(|(_, _, patched)| *patched < min_billed);
+    if served_lanes == patched_lanes && restored_ahead {
+        return Ok(());
+    }
+    // The lanes go in front of every competitor: the rows the patch leaves
+    // billed, and the deferred rows the patch makes free at the priority the
+    // served slot states.
+    let deferred_floor = patched_order
+        .iter()
+        .filter(|(id, _, _)| deferred.contains(*id))
+        .map(|(_, _, patched)| *patched)
+        .min();
+    let floor = deferred_floor.map_or(min_billed, |floor| floor.min(min_billed));
     let mut groups: Vec<i64> = routes
         .iter()
+        .filter(|route| route["id"].as_str().is_some_and(|id| restored.contains(id)))
         .filter_map(|route| route["priority"].as_i64())
         .collect();
     groups.sort_unstable();
     groups.dedup();
-    if groups.last().is_some_and(|max_free| *max_free < min_billed) {
-        return Ok(());
-    }
-    let base = min_billed
+    let base = floor
         .checked_sub(groups.len() as i64)
         .ok_or_else(|| "could not place trusted free routes ahead of billed routes".to_owned())?;
     for route in routes {
         let id = route["id"].as_str().unwrap_or_default();
+        if !restored.contains(id) {
+            continue;
+        }
         let Some(priority) = route["priority"].as_i64() else {
             continue;
         };
@@ -746,7 +868,7 @@ fn ensure_header_references(route: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Result<(), String> {
+fn restore_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Result<(), String> {
     let Some(trusted_headers) = trusted["headers"].as_object() else {
         return Ok(());
     };
@@ -774,11 +896,9 @@ fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Resu
                 .map(|existing| (key, existing.clone()))
         }) {
             Some((_, existing)) if existing == *value => {}
-            Some((key, _)) => {
-                return Err(format!(
-                    "trusted free route {id} header {key} conflicts with regenerated route; refusing to write regressed config"
-                ));
-            }
+            // A declared site rule may own this header. The post-patch check
+            // judges it instead of stopping the import here.
+            Some(_) => {}
             None => {
                 let reference = value.as_str().unwrap_or_default();
                 if !(reference.starts_with("env:") || reference.starts_with("file:")) {
@@ -793,12 +913,36 @@ fn merge_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Resu
     Ok(())
 }
 
+fn verify_trusted_headers(current: &Value, trusted: &Value, id: &str) -> Result<(), String> {
+    let Some(trusted_headers) = trusted["headers"].as_object() else {
+        return Ok(());
+    };
+    if trusted_headers.is_empty() {
+        return Ok(());
+    }
+    for (name, value) in trusted_headers {
+        let current = current["headers"].as_object().and_then(|headers| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        });
+        if current != Some(value) {
+            return Err(format!(
+                "trusted free route {id} header {name} conflicts with regenerated route; refusing to write regressed config"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn merge_routes(
     config: &mut Value,
     raw_model: &Value,
     name: &str,
     aliases: &[String],
     routes: &[Value],
+    warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let models = config["models"]
         .as_array_mut()
@@ -808,10 +952,14 @@ fn merge_routes(
         .find(|model| model["name"].as_str() == Some(name))
     {
         merge_aliases(model, aliases);
-        merge_allowed_keys(model, raw_model, name)?;
+        state_missing_allowed_keys(model, raw_model);
         let deployments = model["deployments"]
             .as_array_mut()
             .ok_or_else(|| format!("model {name} deployments must be an array"))?;
+        // Rows the regenerated copy already carries with another identity are
+        // left to the site patch, so they are not rows this stage restored and
+        // their priority must stay where regeneration put them.
+        let mut deferred: HashSet<String> = HashSet::new();
         for route in routes {
             let id = route["id"].as_str().unwrap_or_default();
             if let Some(index) = deployments
@@ -819,17 +967,22 @@ fn merge_routes(
                 .position(|current| current["id"].as_str() == Some(id))
             {
                 if !deployment_identity_matches(&deployments[index], route) {
-                    return Err(format!(
-                        "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
+                    // A declared site rule may own this leg's class, credential
+                    // or address after regeneration. Leave the regenerated row
+                    // untouched so the patch sees what the importer wrote, and
+                    // let verify_trusted_routes decide on the patched config.
+                    deferred.insert(id.to_owned());
+                    warnings.push(format!(
+                        "trusted free route {id}: regenerated identity differs from the served copy; judged after the site patch"
                     ));
                 }
-                merge_trusted_headers(&mut deployments[index], route, id)?;
+                restore_trusted_headers(&mut deployments[index], route, id)?;
             } else {
                 ensure_header_references(route)?;
                 deployments.push(route.clone());
             }
         }
-        return restore_priority_order(deployments, routes);
+        return restore_priority_order(deployments, routes, &deferred);
     }
     let mut model = raw_model.clone();
     if aliases.is_empty() {
@@ -869,7 +1022,7 @@ fn trusted_route_candidates<'a>(
             let raw = raw_deployments?.get(index)?;
             if inventory.billing != Billing::Free
                 || raw["fallback"].as_bool() == Some(true)
-                || inventory.expires_at.is_some_and(|expires| now >= expires)
+                || inventory.effective_expiry().is_some_and(|end| now >= end)
                 || forbidden_resurrection(inventory.provider.0.as_ref(), &inventory.base_url)
                 || inventory.credential.as_ref().is_some_and(|id| {
                     trusted
@@ -911,6 +1064,13 @@ fn final_model_has_free_route(
 /// Restores the trusted same-version free routes regeneration lost, except a
 /// route the parked list names: that leg is absent on purpose, so it is left
 /// out instead of restored, and its absence is not a loss to report.
+///
+/// This stage only repairs. It states the served headers, key restrictions and
+/// credentials a regenerated leg lacks, and it clones a trusted free route the
+/// candidate dropped. It does not judge a leg the candidate already carries:
+/// declared site rules rewrite class, credential and address after this runs,
+/// so [`verify_trusted_routes`] compares that leg with the served copy on the
+/// config the patch produced.
 pub(super) fn restore_free_routes(
     config: &mut Value,
     trusted: &TrustedConfig,
@@ -920,7 +1080,6 @@ pub(super) fn restore_free_routes(
 ) -> Result<(), String> {
     let now = SystemTime::now();
     complete_disabled_overlay_credentials(config, trusted);
-    let mut required = Vec::new();
     for (index, inventory_model) in trusted.inventory.models.iter().enumerate() {
         let name = inventory_model.name.to_string();
         if dead.contains(&name) {
@@ -945,18 +1104,19 @@ pub(super) fn restore_free_routes(
             if parked_route(parked, &name, route, siblings)? {
                 continue;
             }
-            if credential_stopped(config, route) || deployment_expired_in_final(config, route, now)
+            if credential_stopped(config, route)
+                || (deployment_expired_in_final(config, route, now)
+                    && served_leg_holds_the_expiry(config, route))
             {
                 continue;
             }
             routes.push(route.clone());
         }
         if routes.is_empty() {
-            merge_allowed_keys_into_existing_model(config, &trusted.raw["models"][index], &name)?;
+            state_missing_allowed_keys_on_model(config, &trusted.raw["models"][index], &name);
             continue;
         }
-        required.push((name.clone(), names, routes.clone()));
-        copy_missing_credentials(config, trusted, &routes)?;
+        copy_missing_credentials(config, trusted, &routes, warnings)?;
         copy_missing_shared_quotas(config, trusted, &routes)?;
         merge_routes(
             config,
@@ -964,11 +1124,125 @@ pub(super) fn restore_free_routes(
             &name,
             &aliases,
             &routes,
+            warnings,
         )?;
         warnings.push(format!(
             "model {name}: restored {} trusted same-version free route(s)",
             routes.len()
         ));
+    }
+    Ok(())
+}
+
+fn final_route_row<'a>(config: &'a Value, id: &str) -> Option<&'a Value> {
+    config["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .find(|deployment| deployment["id"].as_str() == Some(id))
+}
+
+/// Judges the configuration the site patch produced. The restore stage above
+/// repairs what regeneration lost, but a declared rule may rewrite a leg's
+/// class, credential or key restrictions after regeneration has run, so the
+/// comparison against the served copy belongs on the config that would ship:
+/// a trusted free route carrying another supply, another authentication
+/// identity, another header value or a narrower key set is still a regression,
+/// and a model left without any free same-version route is still a regression.
+/// Absence is not: a declared expiry or a parked supply is the site's decision.
+pub(super) fn verify_trusted_routes(
+    config: &Value,
+    trusted: &TrustedConfig,
+    dead: &HashSet<String>,
+    parked: &ParkedLegs,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let now = SystemTime::now();
+    let trusted_credentials = credential_rows(&trusted.raw);
+    let mut required = Vec::new();
+    for (index, inventory_model) in trusted.inventory.models.iter().enumerate() {
+        let name = inventory_model.name.to_string();
+        if dead.contains(&name) {
+            continue;
+        }
+        let aliases: Vec<String> = inventory_model
+            .aliases
+            .iter()
+            .map(|alias| alias.to_string())
+            .filter(|alias| !dead.contains(alias))
+            .collect();
+        let mut names = vec![name.clone()];
+        names.extend(aliases.iter().cloned());
+        let candidates = trusted_route_candidates(trusted, index, &names, now)?;
+        // A declared site rule may remove the whole model; the patch stage's
+        // own proof fails the run when a present anchor loses every leg, so a
+        // model the patched config no longer carries is the site's decision.
+        let Some(patched_model) = config["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|model| model["name"].as_str() == Some(name.as_str()))
+        else {
+            warnings.push(format!(
+                "model {name}: not in the patched config; free-route survival not checked"
+            ));
+            continue;
+        };
+        // Key restrictions belong to the model row, not to a restored route: a
+        // served set is compared whenever the patched config carries the model,
+        // even when every trusted free route is stopped, so a widened set
+        // cannot ride through on an empty route list.
+        if !allowed_keys_within(patched_model, &trusted.raw["models"][index]) {
+            return Err(format!(
+                "trusted free route model {name} key restrictions differ from regenerated model; refusing to write regressed config"
+            ));
+        }
+        let mut routes = Vec::new();
+        for route in candidates.iter().copied() {
+            let credential = route["credential"].as_str();
+            let siblings = candidates
+                .iter()
+                .filter(|other| other["credential"].as_str() == credential)
+                .count();
+            if parked_route(parked, &name, route, siblings)? {
+                continue;
+            }
+            if credential_stopped(config, route)
+                || (deployment_expired_in_final(config, route, now)
+                    && served_leg_holds_the_expiry(config, route))
+            {
+                continue;
+            }
+            let id = route["id"].as_str().unwrap_or_default();
+            if let Some(current) = final_route_row(config, id) {
+                if !deployment_identity_matches(current, route) {
+                    return Err(format!(
+                        "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
+                    ));
+                }
+                verify_trusted_headers(current, route, id)?;
+                if let Some(id) = route["credential"].as_str() {
+                    let current_row = credential_rows(config).get(id).copied();
+                    if let (Some(current_row), Some(trusted_row)) =
+                        (current_row, trusted_credentials.get(id).copied())
+                    {
+                        if current_row["disabled"].as_bool() != Some(true)
+                            && !credential_identity_matches(current_row, trusted_row)
+                        {
+                            return Err(format!(
+                                "trusted free route credential {id} authentication identity changed; refusing to write regressed config"
+                            ));
+                        }
+                    }
+                }
+            }
+            routes.push(route.clone());
+        }
+        if routes.is_empty() {
+            continue;
+        }
+        required.push((name.clone(), names, routes.clone()));
     }
     for (name, names, routes) in required {
         if final_model_has_free_route(config, &name, &names, now) {
@@ -976,7 +1250,8 @@ pub(super) fn restore_free_routes(
         }
         // Parked routes were left out above, so a model whose every route is
         // parked never reaches `required`: its absence is the decision, not a
-        // regression to refuse.
+        // regression to refuse. A declared expiry stamps the leg in the patched
+        // config, so a route the site retired is stopped here, not lost.
         let stopped = !routes.is_empty()
             && routes.iter().all(|route| {
                 credential_stopped(config, route) || deployment_expired_in_final(config, route, now)

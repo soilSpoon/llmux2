@@ -44,7 +44,9 @@ pub fn write_xplabs_free_variant_evidence(
     xplabs::write_free_variant_evidence(path, rows, measured_at)
 }
 
-use llmux_config::{model_identity_conflict, parked_legs::ParkedLegs, snapshot_retarget};
+use llmux_config::{
+    model_identity_conflict, parked_legs::ParkedLegs, snapshot_retarget, ConfigInventory,
+};
 
 /// Removes every leg whose upstream is not the model it is filed under, and
 /// every `[[model_upgrades]]` pair the result cannot serve. Configuration
@@ -364,9 +366,12 @@ pub struct ImportOptions<'a> {
     pub parked_legs: Option<&'a Path>,
     /// Trusted active configuration from the running slot. When regeneration
     /// loses a model whose trusted config carries eligible same-version free
-    /// routes, those routes and aliases are restored; an unsafe loss fails
-    /// generation before any output is written. Secret references are copied
-    /// only as references, never resolved into the generated config.
+    /// routes, those routes and aliases are restored, and a row the candidate
+    /// already carries keeps the class, credential and address regeneration
+    /// wrote because a declared site rule owns them after this stage. The
+    /// refusal therefore belongs to [`verify_trusted_config`], which reads the
+    /// config the patch stage produced. Secret references are copied only as
+    /// references, never resolved into the generated config.
     pub trusted_config: Option<&'a Path>,
     /// JSON list of `{"provider": ..., "evidence": ...}` entries marking
     /// custom provider legs free: `provider` matches the provider-node id or
@@ -1774,6 +1779,106 @@ const NATIVE_CODEX_GPT_MODELS: &[&str] = &[
     "gpt-6.1-terra",
 ];
 
+/// The model spellings regeneration must treat as dead: the reviewed drop
+/// table plus the sweep's own list. The sweep writes
+/// `{"schema_version":1,"run_id":…,"observed_at_unix":…,"models":[…]}` so the
+/// deploy guard can tell its evidence from a hand-edited list; a bare array
+/// (the pre-evidence format) stays accepted here. The second set is what the
+/// sweep named on its own, which the import also uses for the legacy on/off
+/// switches it must not flip.
+fn dead_models(
+    exclude_models: Option<&Path>,
+) -> Result<(HashSet<String>, HashSet<String>), String> {
+    let mut dead: HashSet<String> = approved_drops::USER_APPROVED_DROPS
+        .iter()
+        .map(|drop| drop.spelling.to_owned())
+        .collect();
+    let mut explicit_dead: HashSet<String> = HashSet::new();
+    let Some(path) = exclude_models else {
+        return Ok((dead, explicit_dead));
+    };
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("could not read --exclude-models {}: {e}", path.display()))?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "--exclude-models {} must be a JSON array of nonempty model names or the sweep's evidence object with `models`: {e}",
+            path.display()
+        )
+    })?;
+    let listed = match &value {
+        Value::Object(map) => map.get("models").cloned().ok_or_else(|| {
+            format!(
+                "--exclude-models {} is an object without a `models` list",
+                path.display()
+            )
+        })?,
+        other => other.clone(),
+    };
+    let listed: Vec<String> = serde_json::from_value(listed).map_err(|_| {
+        format!(
+            "--exclude-models {} must be a JSON array of nonempty model names",
+            path.display()
+        )
+    })?;
+    if listed
+        .iter()
+        .any(|name| name.is_empty() || name.contains('*'))
+    {
+        return Err(format!(
+            "--exclude-models {} must be a JSON array of nonempty model names",
+            path.display()
+        ));
+    }
+    explicit_dead.extend(listed.iter().cloned());
+    dead.extend(listed);
+    Ok((dead, explicit_dead))
+}
+
+/// `llmux-import --verify-trusted CONFIG`: the trusted free-route guard on the
+/// config the site patch produced.
+///
+/// `import_with_options` repairs the routes regeneration lost, but a declared
+/// site rule may rewrite a leg's class, credential or address afterwards. This
+/// entry point therefore re-reads the patched candidate and applies the same
+/// refusal to it: a served free route that now carries another supply, another
+/// authentication identity, another header value or a narrower key set, and a
+/// model left with no free same-version route, still stop the run before any
+/// slot swap. It writes nothing.
+pub fn verify_trusted_config(
+    config: &Path,
+    trusted_config: &Path,
+    secrets_dir: &Path,
+    parked_legs: Option<&Path>,
+    exclude_models: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(config)
+        .map_err(|e| format!("could not read --verify-trusted {}: {e}", config.display()))?;
+    ConfigInventory::parse(&text).map_err(|error| {
+        format!(
+            "--verify-trusted {} is not loadable: {error}",
+            config.display()
+        )
+    })?;
+    let document = toml::from_str::<toml::Value>(&text)
+        .map_err(|_| format!("--verify-trusted {} must be valid TOML", config.display()))?;
+    let final_config = overlay_value(document)?;
+    let (dead, _explicit_dead) = dead_models(exclude_models)?;
+    let parked = match parked_legs {
+        Some(path) => ParkedLegs::load(path)?,
+        None => ParkedLegs::default(),
+    };
+    let mut warnings = Vec::new();
+    let Some(trusted) = regen_guard::load(trusted_config, secrets_dir, &mut warnings)? else {
+        warnings.push(format!(
+            "--verify-trusted {}: no model survives the identity guard; nothing to compare",
+            trusted_config.display()
+        ));
+        return Ok(warnings);
+    };
+    regen_guard::verify_trusted_routes(&final_config, &trusted, &dead, &parked, &mut warnings)?;
+    Ok(warnings)
+}
+
 pub fn import_with_options(
     input: &str,
     output: &Path,
@@ -1786,51 +1891,7 @@ pub fn import_with_options(
     // needs no Rust edit. Entries without their own zero-cost evidence fail
     // closed, and a malformed sidecar stops the import instead of guessing.
     policy.xplabs_free = xplabs::sidecar_variants(output)?;
-    let mut dead: HashSet<String> = approved_drops::USER_APPROVED_DROPS
-        .iter()
-        .map(|drop| drop.spelling.to_owned())
-        .collect();
-    let mut explicit_dead: HashSet<String> = HashSet::new();
-    if let Some(path) = options.exclude_models {
-        // The sweep writes `{"schema_version":1,"run_id":…,"observed_at_unix":…,
-        // "models":[…]}` so the deploy guard can tell its evidence from a
-        // hand-edited list; the importer reads the same file, and a bare
-        // array (the pre-evidence format) stays accepted here.
-        let text = fs::read_to_string(path)
-            .map_err(|e| format!("could not read --exclude-models {}: {e}", path.display()))?;
-        let value: Value = serde_json::from_str(&text).map_err(|e| {
-            format!(
-                "--exclude-models {} must be a JSON array of nonempty model names or the sweep's evidence object with `models`: {e}",
-                path.display()
-            )
-        })?;
-        let listed = match &value {
-            Value::Object(map) => map.get("models").cloned().ok_or_else(|| {
-                format!(
-                    "--exclude-models {} is an object without a `models` list",
-                    path.display()
-                )
-            })?,
-            other => other.clone(),
-        };
-        let listed: Vec<String> = serde_json::from_value(listed).map_err(|_| {
-            format!(
-                "--exclude-models {} must be a JSON array of nonempty model names",
-                path.display()
-            )
-        })?;
-        if listed
-            .iter()
-            .any(|name| name.is_empty() || name.contains('*'))
-        {
-            return Err(format!(
-                "--exclude-models {} must be a JSON array of nonempty model names",
-                path.display()
-            ));
-        }
-        explicit_dead.extend(listed.iter().cloned());
-        dead.extend(listed);
-    }
+    let (mut dead, explicit_dead) = dead_models(options.exclude_models)?;
     let parked = match options.parked_legs {
         Some(path) => ParkedLegs::load(path)?,
         None => ParkedLegs::default(),

@@ -186,10 +186,19 @@ with the regenerated identity stops the write. Every trusted deployment that
 qualifies is restored, except a model the dead list removes, so a second
 lane of the same model comes back too. A lane that disappeared from the
 dump can therefore stay on its old credential, and the `is_active=0`
-connection disappears only when no trusted free route covers it. If
-regeneration would still lack an eligible trusted free route, the import
-refuses to write the configuration; a route whose credential is stopped
-or whose expiry has passed is not restored at all.
+connection disappears only when no trusted free route covers it. A regenerated
+route that conflicts with the served identity is not refused at import: a
+declared site rule owns the class, credential and address of a leg it names
+and rewrites them after the import, so the same difference before the rules
+run may be the rule's input. The importer states what the regenerated row
+lacks and leaves the rest alone, and `llmux-import --verify-trusted`, run
+between the site patch and the hold, refuses the patched candidate instead:
+a served free route still carrying another supply, another authentication
+identity, another header value or narrower key restrictions, and a model left
+without any eligible free same-version route. A route whose credential is
+stopped or whose expiry has passed is not restored at all, and the same stop
+in the patched config exempts it, so an intentional removal is not a
+regression.
 A surviving id whose class also changed is recorded as `unheld_needs_ack` and
 the gate asks for the same acknowledgment; an id that comes back with the same
 class needs none, because the gate compares classes by id.
@@ -717,6 +726,12 @@ The wrapper then:
   directory is never deleted: the importer reuses identical secret files
   and aborts on any that differ, so both slots always resolve the same
   `file:` references;
+- verifies the patched candidate with `llmux-import --verify-trusted` before
+  the hold: the trusted free-route guard compares the bytes the declared rules
+  produced with the serving slot, so a rule that restores a served leg's class,
+  credential or address passes and a leg still carrying another supply stops
+  the run. It writes nothing, so a refusal leaves the candidate and both slots
+  untouched;
 - holds every billing class that drifted from the served slot through
   `llmux2-deploy hold-drift` (no acknowledgment is ever supplied), records
   the held plan and the build inputs it consumed, and fails the run before
@@ -828,7 +843,11 @@ them. This wrapper adds no such flag and keeps no unproven free class:
 preserving a class without evidence is the site owner's decision, recorded as
 one acknowledgment per leg, never a default of the prune path. The
 `--trusted-config` line in this wrapper comes from #240, whose scope is a lane
-the regeneration dropped, not a class that survived.
+the regeneration dropped, not a class that survived. The class a leg lands at
+after the declared rules is what the post-patch verification compares with the
+served slot, so a rule that reclassifies a served free leg is the rule's
+decision and any other change of that class is still a regression the run
+refuses.
 
 `llmux2-prune.service` carries `OnFailure=llmux2-alert.service`: a failed
 weekly run starts the alert evaluator, so the failure is evaluated against the
