@@ -2832,3 +2832,167 @@ allowed_keys = ["env:TRUSTED_CLIENT_KEY"]
         "a refused transfer must write no serving configuration"
     );
 }
+
+/// The generated id of a combo's first leg is the model name plus its position,
+/// so a conflicting leg can reuse the id of the trusted route that would repair
+/// the model. The merge appends only routes whose id the row lacks, so the
+/// conflicting leg stays, the cleanup drops it, and the model keeps no survivor
+/// of its own.
+fn reused_route_id_trusted_config() -> &'static str {
+    r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "cfp-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_CFP_KEY"
+
+[[models]]
+name = "glm-4.7-flash"
+aliases = ["cfpd/zai-org/glm-4.7-flash"]
+
+[[models.deployments]]
+id = "cfp-glm-4-7-flash"
+credential = "cfp-free"
+upstream_model = "glm-4.7-flash"
+base_url = "https://cfp.example/v1"
+billing = "free"
+priority = 0
+
+[[models]]
+name = "gpt-5.4-mini"
+
+[[models.deployments]]
+id = "gpt-5.4-mini-0"
+credential = "cfp-free"
+upstream_model = "gpt-5.4-mini"
+base_url = "https://cfp.example/v1"
+billing = "free"
+priority = 0
+"#
+}
+
+fn reused_route_id_export() -> String {
+    r#"{
+        "provider_connections":[{"id":"keyed","provider":"openai","auth_type":"apikey","api_key":"synthetic-key","is_active":1}],
+        "api_keys":[{"key":"synthetic-client"}],
+        "combos":[
+            {"id":"mini-id","name":"gpt-5.4-mini","data":{"name":"gpt-5.4-mini","strategy":"priority","models":["openai/gpt-5.5"]}}
+        ],
+        "key_value":{"modelAliases":{}},
+        "model_combo_mappings":[
+            {"pattern":"glm-4.7-flash","combo_id":"mini-id","enabled":1,"priority":1}
+        ]
+    }"#
+    .to_owned()
+}
+
+/// Which of the follow-up regressions this commit proves red first. The other
+/// returns early so the run reports the focused failure; the fix commit removes
+/// this gate and runs both.
+const RED_FOCUS: &str = "reusedid";
+
+fn focused(only: &str) -> bool {
+    RED_FOCUS == "all" || RED_FOCUS == only
+}
+
+#[test]
+fn a_reused_route_id_does_not_keep_a_discarded_owner() {
+    if !focused("reusedid") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", reused_route_id_trusted_config());
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_input(
+        dir.path(),
+        &reused_route_id_export(),
+        &trusted,
+        &output_path,
+        &[],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    let served = model(&inventory, COLLIDED_MODEL).expect(
+        "a model the merge gives no leg must not block the restore of the spelling it dropped",
+    );
+    assert!(served.deployments.iter().any(|deployment| {
+        deployment.billing == Billing::Free && deployment.upstream_model.as_ref() == COLLIDED_MODEL
+    }));
+    assert!(
+        model(&inventory, "gpt-5.4-mini").is_none(),
+        "the conflicting leg that reused the route id is removed with its model"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("trusted model name glm-4.7-flash already names model gpt-5.4-mini"),
+        "a model that gains no surviving leg must not hold the spelling: {stderr}"
+    );
+}
+
+/// The overlay supplies the preview route as a fallback with another id. The
+/// identity tuple ignores fallback status, so the exemption would waive the
+/// alias evidence for a lane the next run does not keep: candidates exclude
+/// fallback rows, and the direct route's only proof is the alias the export
+/// owns.
+fn fallback_overlay_supplies_preview_route() -> &'static str {
+    r#"[[credentials]]
+id = "cfp-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_CFP_KEY"
+
+[[models]]
+name = "glm-4.7-flash"
+
+[[models.deployments]]
+id = "cfp-glm-4-7-flash-preview-fallback"
+credential = "cfp-free"
+upstream_model = "glm-4.7-flash-preview"
+base_url = "https://cfp.example/v1"
+billing = "free"
+priority = 0
+fallback = true
+"#
+}
+
+#[test]
+fn a_fallback_row_does_not_waive_alias_evidence() {
+    if !focused("fallback") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        preview_alias_is_the_only_evidence_trusted_config(),
+    );
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        fallback_overlay_supplies_preview_route(),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_input(
+        dir.path(),
+        &preview_alias_owned_by_candidate_export(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert!(
+        !output.status.success(),
+        "a fallback row shares the identity but not the lane, so it must not waive the alias evidence"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("is the only same-version match for free route cfp-glm-4-7-flash-preview"),
+        "the refusal must name the route the alias proves: {stderr}"
+    );
+    assert!(
+        !output_path.exists(),
+        "a refused restore must write no serving configuration"
+    );
+}
