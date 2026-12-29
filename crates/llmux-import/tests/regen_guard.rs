@@ -2892,7 +2892,7 @@ fn reused_route_id_export() -> String {
 /// Which of the follow-up regressions this commit proves red first. The other
 /// returns early so the run reports the focused failure; the fix commit removes
 /// this gate and runs both.
-const RED_FOCUS: &str = "reusedid";
+const RED_FOCUS: &str = "fallback";
 
 fn focused(only: &str) -> bool {
     RED_FOCUS == "all" || RED_FOCUS == only
