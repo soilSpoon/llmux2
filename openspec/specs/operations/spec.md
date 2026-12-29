@@ -1391,12 +1391,14 @@ The candidate SHALL keep a request name the active slot serves only through a
 `[[model_upgrades]]` pair, not leave it out: regeneration SHALL keep that request
 row in place as the zero-leg model shell the loader allows beside an explicit
 pair, with its aliases, whenever the pair's supply model and the supply legs it
-names survive in the candidate, and SHALL keep the pair that opens it. That
-decision SHALL be taken once, after every stage that can drop a leg, because a
-pair the identity cleanup emptied cannot answer the shell's name either. A
-request row that still carries legs SHALL NOT be rewritten by this rule. When the
-supply model, or a leg the pair names, does not survive, the import SHALL drop
-the pair and the name together and report both.
+names survive in the candidate, and SHALL keep the pair that opens it. When the
+export and the site overlay both carry no row for that name, the import SHALL
+add the shell instead of leaving the name out. That decision SHALL be taken
+once, after every stage that can drop a leg, because a pair the identity cleanup
+emptied cannot answer the shell's name either. A request row that still carries
+legs SHALL NOT be rewritten by this rule. When the supply model, or a leg the
+pair names, does not survive, the import SHALL drop the pair and the name
+together and report both.
 
 The deploy inventory guard SHALL read the active slot's `model_upgrades` and
 SHALL refuse a candidate that loses a request name such a pair opens. It SHALL
@@ -1427,6 +1429,13 @@ and the supply legs it names survive the candidate
 THEN the candidate keeps the request row as a zero-leg model shell with its
 aliases and keeps the pair, and the imported result names the shell and the pair
 that opens it, so the request name still routes to the pair's supply leg.
+
+#### Scenario: A pair-opened request name absent from both inputs is added
+
+WHEN neither the export nor the site overlay carries a row for the request name
+a declared pair opens, and the pair's supply model and the leg it names survive
+THEN the import adds the request row as a zero-leg model shell, keeps the pair,
+and warns with the name and the leg the pair opens.
 
 #### Scenario: A pair-opened request name that disappears is refused
 

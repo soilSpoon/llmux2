@@ -49,10 +49,17 @@ use llmux_config::{
     snapshot_retarget, ConfigInventory,
 };
 
-/// Removes every leg whose upstream is not the model it is filed under, and
-/// every `[[model_upgrades]]` pair the result cannot serve. Configuration
-/// validation rejects both; dropping them here lets the rest of the import
-/// through and tells the site which routes it lost.
+/// Removes every leg whose upstream is not the model it is filed under and
+/// prunes the budget guards that named them. Configuration validation rejects
+/// those legs; dropping them here lets the rest of the import through and tells
+/// the site which routes it lost.
+///
+/// The `[[model_upgrades]]` pairs are not judged by their request row here: a
+/// pair whose request name the export never carried is the name's only
+/// statement, so [`materialize_pair_opened_shells`] adds the row it needs, and
+/// the request-row pruning runs at the end, after the settle, against the rows
+/// the result really keeps. A pair whose supply left is pruned now, because no
+/// row can make it open a name.
 ///
 /// Returns the models left without a leg. Which of those stay as the legless
 /// shell a pair allows beside it is not decided here and not decided twice: the
@@ -60,7 +67,7 @@ use llmux_config::{
 /// still take the supply leg a pair named and leave the row an orphan.
 fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) -> Vec<String> {
     let (dropped_ids, emptied) = drop_unserving_legs(config, warnings);
-    drop_unserving_upgrades(config, warnings);
+    drop_unserving_supplies(config, warnings);
     prune_dropped_leg_references(config, &dropped_ids, warnings);
     if !emptied.is_empty() {
         warnings.push(format!(
@@ -320,6 +327,54 @@ fn announce_shell(opening: &PairOpening, warnings: &mut Vec<String>) {
     ));
 }
 
+/// Adds the legless request row for a pair the export and the site overlay
+/// both leave out, and returns the names it added through `added`. The pair is
+/// the only statement of that name: while its supply model and the legs it
+/// names are carried, the name is inventory, so the row joins the result as the
+/// zero-leg shell the loader allows beside the pair. A name a declaration
+/// removed is never added, and a request spelling another model already answers
+/// as an alias adds no row: the alias would then be a duplicate spelling.
+fn materialize_pair_opened_shells(
+    config: &mut Value,
+    declared: &HashSet<String>,
+    dead: &mut HashSet<String>,
+    added: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let openings = pair_openings(config);
+    for opening in openings {
+        if declared.contains(&opening.request) {
+            continue;
+        }
+        let present = array(config, "models")
+            .iter()
+            .any(|model| string(model, "name") == opening.request);
+        let an_alias = array(config, "models").iter().any(|model| {
+            array(model, "aliases")
+                .iter()
+                .any(|alias| alias.as_str() == Some(opening.request.as_str()))
+        });
+        if present || an_alias {
+            continue;
+        }
+        if let Some(models) = config["models"].as_array_mut() {
+            models.push(json!({"name": opening.request}));
+        }
+        dead.remove(&opening.request);
+        if !added.contains(&opening.request) {
+            added.push(opening.request.clone());
+        }
+        warnings.push(format!(
+            "model {}: no row in the export or the site overlay; added as the legless shell; \
+             model upgrade {} -> {} opens {}",
+            opening.request,
+            opening.request,
+            opening.supply,
+            opening.legs.join(", ")
+        ));
+    }
+}
+
 /// Decides every legless row once, after every stage that can take a leg: a row
 /// whose pair still opens its request name stays as the shell the loader allows
 /// beside an explicit pair, and every other row joins `removed` for the
@@ -333,6 +388,7 @@ fn settle_pair_opened_shells(
     removed: &mut Vec<String>,
     dead: &mut HashSet<String>,
     declared: &HashSet<String>,
+    added: &[String],
     warnings: &mut Vec<String>,
 ) {
     let openings = pair_openings(config);
@@ -340,13 +396,28 @@ fn settle_pair_opened_shells(
         return;
     };
     for model in models.iter_mut() {
-        if !emptied_by_legs(model) {
-            continue;
-        }
         let name = string(model, "name").to_owned();
         let opening = openings
             .iter()
             .find(|opening| opening.request == name && !declared.contains(&name));
+        if !emptied_by_legs(model) {
+            if added.contains(&name) && opening.is_none() {
+                // A row this import added for a pair the later stages left
+                // unserving is an orphan: it leaves like an emptied row.
+                if !removed.contains(&name) {
+                    removed.push(name);
+                }
+                continue;
+            }
+            // A row the trusted-config restore refilled after parking emptied
+            // it is not a removal: this stage is the one place that decides,
+            // so it takes the name back out of every list an earlier stage put
+            // it on. A surviving row was never declared dead, or the earlier
+            // filter would have dropped it.
+            dead.remove(&name);
+            removed.retain(|kept| *kept != name);
+            continue;
+        }
         match opening {
             Some(opening) => {
                 // The loader reads `deployments` omitted, not empty, for a
@@ -384,6 +455,21 @@ fn emptied_by_legs(model: &Value) -> bool {
 /// or removed by `settle_pair_opened_shells`, and a pair left without that row
 /// leaves here.
 fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
+    drop_upgrades(config, warnings, true);
+}
+
+/// Leaves out the pairs whose supply left -- the supply model, or a leg the
+/// pair names, is not in the result. The request row is not judged here: a
+/// pair the export never carried a request row for may still get one
+/// (`materialize_pair_opened_shells`), and the settle decides whether it stays,
+/// so the final [`drop_unserving_upgrades`] owns that judgment.
+fn drop_unserving_supplies(config: &mut Value, warnings: &mut Vec<String>) {
+    drop_upgrades(config, warnings, false);
+}
+
+/// The one pair pruning the two stages above call: `judge_request` decides
+/// whether a missing request row drops the pair now or waits for the settle.
+fn drop_upgrades(config: &mut Value, warnings: &mut Vec<String>, judge_request: bool) {
     let names: HashSet<String> = array(config, "models")
         .iter()
         .map(|model| string(model, "name").to_owned())
@@ -403,11 +489,13 @@ fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
     upgrades.retain(|pair| {
         let request = string(pair, "request");
         let supply = string(pair, "supply");
-        let missing: Vec<String> = [request, supply]
-            .into_iter()
-            .filter(|name| !names.contains(*name))
-            .map(|name| format!("model {name}"))
-            .collect();
+        let mut missing: Vec<String> = Vec::new();
+        if judge_request && !names.contains(request) {
+            missing.push(format!("model {request}"));
+        }
+        if !names.contains(supply) {
+            missing.push(format!("model {supply}"));
+        }
         let missing_legs: Vec<String> = array(pair, "supply_deployments")
             .iter()
             .filter_map(Value::as_str)
@@ -3278,28 +3366,53 @@ pub fn import_with_options(
             }
         }
     }
-    // Parked legs leave before the trusted-config restore, which is told the
-    // same list: a route this list parked is intentionally absent, not a route
-    // regeneration lost, so the guard neither restores it nor reports it.
+    // Parked legs leave before the trusted-config restore. What an operator or
+    // the sweep declared dead, before a parked name joins the set: a parked
+    // name is not dead supply, and its unparked routes must still come back.
     let mut emptied = drop_parked_legs(&mut config, &parked, &mut warnings)?;
-    // What an operator or the sweep declared dead, before a parked name joins
-    // the set: the settle below may keep a parked name as a shell, never a
-    // declared one.
     let declared = dead.clone();
     for name in &emptied {
         dead.insert(name.clone());
     }
+    // A pair the site declared with no request row anywhere is the name's
+    // only statement, so its row joins the result before the restore can fill
+    // it and before the pair pruning judges the pair by the row it opens. The
+    // settle below decides finally whether the row stays: a pair the later
+    // stages left unserving explains no name, and the added row leaves with it.
+    let mut added_shells: Vec<String> = Vec::new();
+    materialize_pair_opened_shells(
+        &mut config,
+        &declared,
+        &mut dead,
+        &mut added_shells,
+        &mut warnings,
+    );
     if let Some(trusted) = &trusted {
+        // The restore is told only the declared removals: parking empties a
+        // row, it does not retire the name. A parked route is left out by the
+        // parked list it is passed, so telling the restore the parked names
+        // too once skipped the unparked trusted route of a row parking
+        // emptied, and the settle below had to drop the pair-opened name.
         regen_guard::restore_free_routes(
             &mut config,
             trusted,
-            &dead,
+            &declared,
             &parked,
             &retired,
             &mut warnings,
         )?;
     }
     emptied.extend(drop_unserving_parts(&mut config, &mut warnings));
+    // The restore or the identity cleanup may leave a pair unserving that
+    // could not be judged before it, or make another one served after the
+    // supply leg came back: ask the opening question again on the result.
+    materialize_pair_opened_shells(
+        &mut config,
+        &declared,
+        &mut dead,
+        &mut added_shells,
+        &mut warnings,
+    );
     // The legless rows are decided once here, after every stage that can take
     // a leg: the pair that opened a name before the identity cleanup may have
     // lost the supply leg it named, so a shell kept at that moment is an
@@ -3310,6 +3423,7 @@ pub fn import_with_options(
         &mut emptied,
         &mut dead,
         &declared,
+        &added_shells,
         &mut warnings,
     );
     if !emptied.is_empty() {

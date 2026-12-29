@@ -356,3 +356,155 @@ fn a_parked_request_name_whose_pair_still_opens_stays_a_shell() {
         "the pair's supply leg still answers the name: {text}"
     );
 }
+
+/// The same two models without the request row: the pair is the only statement
+/// of the name, as in an export that stopped carrying the model.
+fn supply_only_overlay(supply_deployments: &str) -> String {
+    format!(
+        r#"
+[[models]]
+name = "{SUPPLY}"
+
+[[models.deployments]]
+id = "{SUPPLY_LEG}"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{SUPPLY}"
+billing = "free"
+
+[[model_upgrades]]
+request = "{REQUEST}"
+supply = "{SUPPLY}"
+{supply_deployments}
+"#
+    )
+}
+
+/// Devin finding 1: the export and the overlay both omit the request row, and
+/// the pair is the only thing that answers the name. The pair's supply model and
+/// named leg survive, so the name is inventory: the import must add the legless
+/// row the loader allows beside it instead of dropping the pair with the name.
+#[test]
+fn a_pair_opened_request_missing_from_the_export_is_added_as_a_shell() {
+    let site = supply_only_overlay(&format!("supply_deployments = [\"{SUPPLY_LEG}\"]"));
+    let (text, warnings, runtime) = run(&site).expect("the import succeeds");
+
+    let inventory = ConfigInventory::parse(&text).expect("the added shell and the pair load");
+    let request = model(&inventory, REQUEST).expect("the pair's request name keeps a row");
+    assert!(
+        request.deployments.is_empty(),
+        "the added row is the legless shell the loader allows, not a row with a leg: {text}"
+    );
+    assert!(
+        pair_kept(&inventory),
+        "the pair that opens the name stays: {text}"
+    );
+    assert!(
+        warnings.iter().any(|warning| warning
+            .contains(&format!("model {REQUEST}: no row in the export"))
+            && warning.contains(SUPPLY_LEG)),
+        "the import must say which name it added and which pair opens it: {warnings:?}"
+    );
+    let request_index = runtime
+        .model_names
+        .get(REQUEST)
+        .copied()
+        .expect("the added name resolves");
+    let opened: Vec<&str> = runtime
+        .deployment_candidates(request_index)
+        .map(|idx| runtime.deployments[idx.0 as usize].id.as_ref())
+        .collect();
+    assert_eq!(
+        opened,
+        [SUPPLY_LEG],
+        "the pair's supply leg answers the added name: {text}"
+    );
+}
+
+/// The credential the trusted copy's last free route draws on, kept apart from
+/// the one the parked list names.
+const TRUSTED_CREDENTIAL: &str = "trusted-free";
+const TRUSTED_LEG: &str = "trusted-free-0";
+
+/// The served copy before the deploy: the same request name, answering through
+/// an unparked free route on its own credential. Regeneration must not lose it
+/// while parking one leg of the row.
+fn trusted_copy() -> String {
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "{TRUSTED_CREDENTIAL}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREE_KEY"
+
+[[models]]
+name = "{REQUEST}"
+
+[[models.deployments]]
+id = "{TRUSTED_LEG}"
+credential = "{TRUSTED_CREDENTIAL}"
+upstream_model = "{REQUEST}"
+base_url = "https://free.example/v1"
+billing = "free"
+"#
+    )
+}
+
+/// Devin finding 2: parking takes the request row's own leg, but the served
+/// copy carried an unparked trusted free route for the same name. Telling the
+/// restore that every emptied name is dead skipped it, so a shell with no free
+/// route went to the post-patch verification, which refuses the deploy.
+#[test]
+fn a_parked_pair_opened_name_keeps_its_unparked_trusted_free_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("site.toml");
+    fs::write(&path, credentialed_overlay(SUPPLY)).unwrap();
+    let parked_path = dir.path().join("parked-legs.toml");
+    fs::write(&parked_path, parked_document()).unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, trusted_copy()).unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            parked_legs: Some(&parked_path),
+            trusted_config: Some(&trusted_path),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("the parked leg and the restored free route are both accepted");
+
+    let text = fs::read_to_string(&output).unwrap();
+    let inventory = ConfigInventory::parse(&text).expect("the result loads");
+    let request = model(&inventory, REQUEST).expect("the request row is kept");
+    assert!(
+        request
+            .deployments
+            .iter()
+            .any(|leg| leg.id.as_ref() == TRUSTED_LEG),
+        "the unparked trusted free route comes back to the row parking emptied: {text}"
+    );
+    assert!(
+        pair_kept(&inventory),
+        "the pair that opens the name stays: {text}"
+    );
+    // The check the prune runs on the patched candidate, which refused the
+    // shell: with the route restored the deployment is admitted.
+    llmux_import::verify_trusted_config(
+        &output,
+        &trusted_path,
+        &dir.path().join("secrets"),
+        Some(&parked_path),
+        None,
+        None,
+    )
+    .expect("the patched candidate keeps the trusted free route");
+}
