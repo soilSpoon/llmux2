@@ -567,6 +567,16 @@ pub(crate) fn drop_credential(text: &str, credential: &str) -> String {
             .get(position + 1)
             .map_or(lines.len(), |(index, _)| *index)
     };
+    // The block a model ends at is the next block above its legs: a model
+    // block holds its `[[models]]` line, its sub-tables and its leg blocks,
+    // so a leg start does not end it.
+    let model_end_of = |position: usize| {
+        starts
+            .iter()
+            .skip(position + 1)
+            .find(|(_, kind)| *kind != Kind::Deployment)
+            .map_or(lines.len(), |(index, _)| *index)
+    };
     let holds = |start: usize, end: usize, needle: &str| {
         lines[start..end].iter().any(|line| line.trim() == needle)
     };
@@ -586,7 +596,7 @@ pub(crate) fn drop_credential(text: &str, credential: &str) -> String {
         if kind != Kind::Model {
             continue;
         }
-        let end = end_of(position);
+        let end = model_end_of(position);
         // The deployment blocks inside this model, which are its legs.
         let mut legs = starts
             .iter()
