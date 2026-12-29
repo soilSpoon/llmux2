@@ -795,7 +795,7 @@ it, that the input no longer carries under a retired credential. Undoing it
 means deleting the entry and shipping a release.
 
 The weekly timer last fired at 2026-12-25 12:43:58 UTC and failed after two
-seconds.`/var/log/messages` shows where: `filter-export.py` succeeded at
+seconds. `/var/log/messages` shows where: `filter-export.py` succeeded at
 12:43:58 (`connections 36->35 dahl_secret_override=1`), the import produced
 338 models at 12:43:59, site-patch finished at 12:44:00, and `llmux2-deploy`
 exited 1 at 12:44:00 with `billing classes differ from active slot a;
