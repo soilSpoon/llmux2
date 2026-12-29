@@ -2226,3 +2226,229 @@ fn a_legacy_antigravity_route_on_a_custom_host_does_not_abort_regeneration() {
         "a target the current host rule rejects must not be restored"
     );
 }
+
+/// The export maps the served model name to a combo whose only leg says another
+/// version. The identity cleanup drops that leg, the combo model and the alias
+/// it claimed leave with it, so the spelling is free again by the time the
+/// config is written. Reading ownership before that cleanup let a discarded
+/// model keep a claim it could not hold.
+fn alias_on_a_discarded_candidate() -> String {
+    r#"{
+        "provider_connections":[{"id":"keyed","provider":"openai","auth_type":"apikey","api_key":"synthetic-key","is_active":1}],
+        "api_keys":[{"key":"synthetic-client"}],
+        "combos":[
+            {"id":"other-id","name":"other","data":{"name":"other","strategy":"priority","models":["openai/other"]}},
+            {"id":"discard-id","name":"gpt-5.4-mini","data":{"name":"gpt-5.4-mini","strategy":"priority","models":["openai/gpt-5.5"]}}
+        ],
+        "key_value":{"modelAliases":{}},
+        "model_combo_mappings":[
+            {"pattern":"glm-4.7-flash","combo_id":"discard-id","enabled":1,"priority":1}
+        ]
+    }"#
+    .to_owned()
+}
+
+#[test]
+fn an_alias_on_a_model_the_identity_cleanup_discards_does_not_block_restoration() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", alias_taken_trusted_config());
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_input(
+        dir.path(),
+        &alias_on_a_discarded_candidate(),
+        &trusted,
+        &output_path,
+        &[],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+
+    assert!(
+        model(&inventory, "gpt-5.4-mini").is_none(),
+        "the model whose only leg conflicts with its own name must leave with its alias"
+    );
+    let served = model(&inventory, COLLIDED_MODEL).expect(
+        "a spelling claimed only by a model the cleanup removes must not block the restore",
+    );
+    assert!(
+        served.deployments.iter().any(|deployment| {
+            deployment.billing == Billing::Free
+                && deployment.upstream_model.as_ref() == COLLIDED_MODEL
+        }),
+        "the served free route must come back with the model it belongs to"
+    );
+    let aliases: Vec<String> = served
+        .aliases
+        .iter()
+        .map(|alias| alias.to_string())
+        .collect();
+    assert!(aliases.iter().any(|alias| alias == SERVED_ALIAS_KEPT));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("trusted model name glm-4.7-flash already names"),
+        "a claim the cleanup discards must not stop the restore: {stderr}"
+    );
+}
+
+/// A served model that restricted its keys cannot hand its spelling to a model
+/// that states none: every gateway key could then reach a spelling the served
+/// copy kept them out of, and the post-patch guard would not see it because the
+/// restricted model is no longer in the patched config.
+fn restricted_alias_taken_trusted_config() -> String {
+    alias_taken_trusted_config().replace(
+        "aliases = [\"cfp/zai-org/glm-4.7-flash\", \"cfpd/zai-org/glm-4.7-flash\"]",
+        "aliases = [\"cfp/zai-org/glm-4.7-flash\", \"cfpd/zai-org/glm-4.7-flash\"]\nallowed_keys = [\"env:TRUSTED_CLIENT_KEY\"]",
+    )
+}
+
+#[test]
+fn a_trusted_alias_moving_to_an_unrestricted_model_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        &restricted_alias_taken_trusted_config(),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_input(
+        dir.path(),
+        &alias_taken_by_candidate_export(),
+        &trusted,
+        &output_path,
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "handing a restricted spelling to an unrestricted model must stop the run"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("allowed_keys are wider"),
+        "the refusal must name the restriction: {stderr}"
+    );
+    assert!(
+        !output_path.exists(),
+        "a refused transfer must write no serving configuration"
+    );
+}
+
+#[test]
+fn a_trusted_alias_moving_to_an_equally_restricted_model_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        &restricted_alias_taken_trusted_config(),
+    );
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[server]
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[models]]
+name = "cfp/zai-org/glm-4.7-flash"
+allowed_keys = ["env:TRUSTED_CLIENT_KEY"]
+"#,
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_input(
+        dir.path(),
+        &alias_taken_by_candidate_export(),
+        &trusted,
+        &output_path,
+        &[PathBuf::from("--overlay"), overlay],
+    );
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    let served = model(&inventory, COLLIDED_MODEL).unwrap();
+    let aliases: Vec<String> = served
+        .aliases
+        .iter()
+        .map(|alias| alias.to_string())
+        .collect();
+    assert!(!aliases.iter().any(|alias| alias == COLLIDING_MODEL));
+    let verify = run_verify(dir.path(), &trusted, &output_path, &[]);
+    assert!(
+        verify.status.success(),
+        "an equal restriction on the new owner must pass: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+/// The served free leg answers upstream `glm-4.7-flash-preview`, and the only
+/// served spelling that says that version is the alias the export owns. The
+/// first run can still see the route through it. The output carries only the
+/// model name, so a second run reading that output as its trusted copy would no
+/// longer recognize the route and would drop the free lane without a refusal.
+fn preview_alias_is_the_only_evidence_trusted_config() -> &'static str {
+    r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "cfp-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_CFP_KEY"
+
+[[models]]
+name = "glm-4.7-flash"
+aliases = ["cfp/zai-org/glm-4.7-flash-preview"]
+
+[[models.deployments]]
+id = "cfp-glm-4-7-flash-preview"
+credential = "cfp-free"
+upstream_model = "glm-4.7-flash-preview"
+base_url = "https://cfp.example/v1"
+billing = "free"
+priority = 0
+"#
+}
+
+fn preview_alias_owned_by_candidate_export() -> String {
+    r#"{
+        "provider_connections":[{"id":"keyed","provider":"openai","auth_type":"apikey","api_key":"synthetic-key","is_active":1}],
+        "api_keys":[{"key":"synthetic-client"}],
+        "combos":[
+            {"id":"other-id","name":"other","data":{"name":"other","strategy":"priority","models":["openai/other"]}}
+        ],
+        "key_value":{"modelAliases":{}},
+        "model_combo_mappings":[
+            {"pattern":"cfp/zai-org/glm-4.7-flash-preview","combo_id":"other-id","enabled":1,"priority":1}
+        ]
+    }"#
+    .to_owned()
+}
+
+#[test]
+fn an_alias_that_is_the_only_same_version_evidence_is_not_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(
+        dir.path(),
+        "trusted.toml",
+        preview_alias_is_the_only_evidence_trusted_config(),
+    );
+    let output_path = dir.path().join("out.toml");
+    let output = run_import_input(
+        dir.path(),
+        &preview_alias_owned_by_candidate_export(),
+        &trusted,
+        &output_path,
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "leaving out the only same-version evidence must stop the run instead of \
+         writing a config whose next regeneration loses the free route"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("only same-version match for free route"),
+        "the refusal must name the route and the spelling: {stderr}"
+    );
+    assert!(
+        !output_path.exists(),
+        "a refused regeneration must write no serving configuration"
+    );
+}
