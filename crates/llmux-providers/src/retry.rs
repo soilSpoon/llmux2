@@ -173,7 +173,7 @@ async fn background(inner: Weak<Inner>) {
                 );
                 return;
             }
-            Err(AuthError::Unavailable) => {
+            Err(err @ AuthError::Unavailable) => {
                 // Structural, not remote: no later attempt can fix it.
                 eprintln!(
                     "llmux-providers: credential '{}' cannot sign in ({err}); it stays closed",
