@@ -474,7 +474,7 @@ async fn oauth_shared_file_lock_wait_leaves_a_full_grant_timeout() {
 }
 
 #[tokio::test]
-async fn oauth_startup_rejects_failed_or_empty_token_responses_without_leaking_secrets() {
+async fn oauth_startup_degrades_a_refused_or_empty_token_response_without_leaking_secrets() {
     for (status, body) in [
         (
             StatusCode::BAD_REQUEST,
@@ -491,12 +491,38 @@ async fn oauth_startup_rejects_failed_or_empty_token_responses_without_leaking_s
         )
         .await
         .unwrap();
-        let error = llmux_server::app(config(&upstream.url()))
+        let gateway = TestServer::start(
+            llmux_server::app(config(&upstream.url()))
+                .await
+                .expect("a refused OAuth sign-in must not end the build"),
+        )
+        .await
+        .unwrap();
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let response = client
+            .request(
+                Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                    .header(header::AUTHORIZATION, "Bearer gateway-key")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"model":"model","messages":[{"role":"user","content":"Hello"}]}"#,
+                    )))
+                    .unwrap(),
+            )
             .await
-            .expect_err("startup must fail")
-            .to_string();
-        assert!(!error.contains("refresh-secret"));
-        assert!(!error.contains("client-secret"));
+            .unwrap();
+        let status = response.status();
+        let text =
+            String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
+                .to_string();
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "a source with no material fails over: {text}"
+        );
+        assert!(!text.contains("refresh-secret"), "{text}");
+        assert!(!text.contains("client-secret"), "{text}");
+        drop(gateway);
     }
 }
 
@@ -615,7 +641,7 @@ upstream_model = "upstream"
 }
 
 #[tokio::test]
-async fn oauth_token_field_missing_field_fails_without_leaking() {
+async fn oauth_token_field_missing_field_degrades_without_leaking() {
     let secrets = tempfile::tempdir().unwrap();
     for (name, value) in [("client", "gateway-key"), ("refresh", "refresh-secret")] {
         fs::write(secrets.path().join(name), value).unwrap();
@@ -652,10 +678,31 @@ upstream_model = "upstream"
         path = path,
         url = upstream.url()
     );
-    let error = llmux_server::app(RuntimeConfig::parse(&text).unwrap())
+    let gateway = TestServer::start(
+        llmux_server::app(RuntimeConfig::parse(&text).unwrap())
+            .await
+            .expect("an unusable token field must not end the build"),
+    )
+    .await
+    .unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let response = client
+        .request(
+            Request::post(format!("{}/v1/chat/completions", gateway.url()))
+                .header(header::AUTHORIZATION, "Bearer gateway-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"model":"model","messages":[{"role":"user","content":"Hello"}]}"#,
+                )))
+                .unwrap(),
+        )
         .await
-        .expect_err("startup must fail when the configured token field is absent")
+        .unwrap();
+    let status = response.status();
+    let text = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
         .to_string();
-    assert!(!error.contains("access-token"));
-    assert!(!error.contains("refresh-secret"));
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert!(!text.contains("access-token"), "{text}");
+    assert!(!text.contains("refresh-secret"), "{text}");
+    drop(gateway);
 }
