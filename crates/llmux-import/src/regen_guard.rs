@@ -1061,6 +1061,26 @@ fn final_model_has_free_route(
         })
 }
 
+/// Every spelling the config already answers to, its model name or one of its
+/// aliases, with the model that owns it. llmux keeps names and aliases in one
+/// global table, so a restore that reuses another model's spelling fails
+/// validation and stops the whole regeneration.
+fn spelling_owners(config: &Value) -> HashMap<String, String> {
+    let mut owners = HashMap::new();
+    for model in config["models"].as_array().into_iter().flatten() {
+        let Some(name) = model["name"].as_str() else {
+            continue;
+        };
+        owners.insert(name.to_owned(), name.to_owned());
+        for alias in model["aliases"].as_array().into_iter().flatten() {
+            if let Some(alias) = alias.as_str() {
+                owners.entry(alias.to_owned()).or_insert(name.to_owned());
+            }
+        }
+    }
+    owners
+}
+
 /// Restores the trusted same-version free routes regeneration lost, except a
 /// route the parked list names: that leg is absent on purpose, so it is left
 /// out instead of restored, and its absence is not a loss to report.
@@ -1071,6 +1091,11 @@ fn final_model_has_free_route(
 /// declared site rules rewrite class, credential and address after this runs,
 /// so [`verify_trusted_routes`] compares that leg with the served copy on the
 /// config the patch produced.
+///
+/// A trusted alias another model already answers to is not restored, and a
+/// trusted model whose name another model answers to is not cloned: the export
+/// owns that spelling, and writing both would fail validation instead of
+/// shipping. Both cases warn with the spelling left out, so the log names it.
 pub(super) fn restore_free_routes(
     config: &mut Value,
     trusted: &TrustedConfig,
@@ -1080,9 +1105,21 @@ pub(super) fn restore_free_routes(
 ) -> Result<(), String> {
     let now = SystemTime::now();
     complete_disabled_overlay_credentials(config, trusted);
+    let mut owners = spelling_owners(config);
     for (index, inventory_model) in trusted.inventory.models.iter().enumerate() {
         let name = inventory_model.name.to_string();
         if dead.contains(&name) {
+            continue;
+        }
+        // A cloned model takes its own name, so a name another model already
+        // answers to cannot be restored: dropping an alias would not settle it.
+        let taken = owners
+            .get(&name)
+            .filter(|owner| owner.as_str() != name.as_str());
+        if let Some(owner) = taken {
+            warnings.push(format!(
+                "model {name}: trusted model name {name} already names model {owner}; not restored"
+            ));
             continue;
         }
         let aliases: Vec<String> = inventory_model
@@ -1118,14 +1155,26 @@ pub(super) fn restore_free_routes(
         }
         copy_missing_credentials(config, trusted, &routes, warnings)?;
         copy_missing_shared_quotas(config, trusted, &routes)?;
-        merge_routes(
-            config,
-            &trusted.raw["models"][index],
-            &name,
-            &aliases,
-            &routes,
-            warnings,
-        )?;
+        // An alias another model answers to is the export's spelling; handing
+        // it to the restored model would leave two owners and fail validation.
+        let mut restorable = Vec::new();
+        for alias in &aliases {
+            let taken = owners
+                .get(alias)
+                .filter(|owner| owner.as_str() != name.as_str());
+            if let Some(owner) = taken {
+                warnings.push(format!(
+                    "model {name}: trusted alias {alias} already names model {owner}; not restored"
+                ));
+                continue;
+            }
+            restorable.push(alias.clone());
+        }
+        let raw_model = &trusted.raw["models"][index];
+        merge_routes(config, raw_model, &name, &restorable, &routes, warnings)?;
+        for alias in &restorable {
+            owners.insert(alias.clone(), name.clone());
+        }
         warnings.push(format!(
             "model {name}: restored {} trusted same-version free route(s)",
             routes.len()
