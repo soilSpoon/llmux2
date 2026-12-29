@@ -1,0 +1,330 @@
+//! A credential the site retires as a whole is reviewed data, not code: one
+//! `[[retire]]` entry names it, and the trusted-config regeneration guard must
+//! not resurrect the free routes and the credential row the input no longer
+//! carries under it. These tests drive the released binary the way prune does,
+//! so the claim is proven on the same command the box runs: the import reads
+//! `--retire-credentials` and `--verify-trusted` reads it too.
+
+use llmux_config::ConfigInventory;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+const DB_FIXTURE: &str = include_str!("fixtures/db-dump.json");
+
+/// The retired credential's free route lives only in the trusted config: this
+/// export carries no leg for the model at all, so the restore stage is the one
+/// that would bring it back.
+const TRUSTED: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+aliases = ["haiku-5.5"]
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+"#;
+
+fn write(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, content).unwrap();
+    path
+}
+
+fn declaration(credential: &str) -> String {
+    format!(
+        "schema_version = 1\n\n[[retire]]\ncredential = \"{credential}\"\n\
+         reason = \"site_retires_the_whole_supply\"\nevidence_date = \"2026-12-29\"\n"
+    )
+}
+
+fn run_import(dir: &Path, trusted: &Path, output: &Path, extra: &[PathBuf]) -> Output {
+    let input = write(dir, "export.json", DB_FIXTURE);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .arg("--input")
+        .arg(input)
+        .arg("--output")
+        .arg(output)
+        .arg("--secrets-dir")
+        .arg(dir.join("secrets"))
+        .arg("--trusted-config")
+        .arg(trusted);
+    for arg in extra {
+        command.arg(arg);
+    }
+    command.output().unwrap()
+}
+
+fn run_verify(dir: &Path, trusted: &Path, config: &Path, extra: &[PathBuf]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_llmux-import"));
+    command
+        .arg("--verify-trusted")
+        .arg(config)
+        .arg("--trusted-config")
+        .arg(trusted)
+        .arg("--secrets-dir")
+        .arg(dir.join("secrets"));
+    for arg in extra {
+        command.arg(arg);
+    }
+    command.output().unwrap()
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn retired_args(declaration: &Path) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("--retire-credentials"),
+        declaration.to_path_buf(),
+    ]
+}
+
+fn model<'a>(
+    inventory: &'a ConfigInventory,
+    name: &str,
+) -> Option<&'a llmux_config::ModelInventory> {
+    inventory
+        .models
+        .iter()
+        .find(|model| model.name.as_ref() == name)
+}
+
+fn route_ids(inventory: &ConfigInventory) -> Vec<String> {
+    inventory
+        .models
+        .iter()
+        .flat_map(|model| model.deployments.iter())
+        .map(|deployment| deployment.id.to_string())
+        .collect()
+}
+
+fn serves_credential(inventory: &ConfigInventory, id: &str) -> bool {
+    inventory.credentials.keys().any(|name| name.as_ref() == id)
+}
+
+/// A route the declaration names is absent on purpose: the guard must not
+/// restore it, and the credential row it draws on must not travel with it.
+/// Without the declaration the same bytes restore the route, which is the
+/// resurrection the retirement must survive a prune without.
+#[test]
+fn a_retired_free_route_is_not_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", TRUSTED);
+
+    // Control: the trusted route comes back when nothing declares the
+    // credential retired. A passing retirement assertion on a route that was
+    // never restorable would prove nothing.
+    let plain = dir.path().join("plain.toml");
+    let output = run_import(dir.path(), &trusted, &plain, &[]);
+    assert_success(&output);
+    let resurrected = ConfigInventory::load(&plain).unwrap();
+    assert!(
+        route_ids(&resurrected).contains(&"deepai-claude-haiku-5-5".to_owned()),
+        "the fixture must restore the trusted route without a declaration: {:?}",
+        route_ids(&resurrected)
+    );
+    assert!(serves_credential(&resurrected, "deepai-free"));
+
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let retired = dir.path().join("retired.toml");
+    let output = run_import(dir.path(), &trusted, &retired, &retired_args(&retired_path));
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&retired).unwrap();
+    assert!(
+        !route_ids(&inventory).contains(&"deepai-claude-haiku-5-5".to_owned()),
+        "a retired free route was restored from the trusted config: {:?}",
+        route_ids(&inventory)
+    );
+    assert!(
+        model(&inventory, "claude-haiku-5.5").is_none(),
+        "the model left with its only leg"
+    );
+    assert!(
+        !serves_credential(&inventory, "deepai-free"),
+        "the retired credential's row was copied back from the trusted config"
+    );
+}
+
+/// The restore stage only adds: a route the input still carries under the
+/// retired credential is not deleted. The overlay is how a site re-adds one
+/// after the retirement, and that leg stays.
+#[test]
+fn a_route_still_in_the_input_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", TRUSTED);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "site-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+"#,
+    );
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let output_path = dir.path().join("out.toml");
+    let mut extra = retired_args(&retired_path);
+    extra.insert(0, PathBuf::from("--overlay"));
+    extra.insert(1, overlay);
+    let output = run_import(dir.path(), &trusted, &output_path, &extra);
+    assert_success(&output);
+    let inventory = ConfigInventory::load(&output_path).unwrap();
+    assert!(
+        route_ids(&inventory).contains(&"site-haiku-5-5".to_owned()),
+        "the route the input still carried was deleted: {:?}",
+        route_ids(&inventory)
+    );
+    assert!(model(&inventory, "claude-haiku-5.5").is_some());
+}
+
+/// The post-patch guard reads the same declaration: the absence of the retired
+/// free route is the decision, not a lost route. Without the declaration the
+/// same candidate is refused, which is what a prune would hit.
+#[test]
+fn verify_trusted_accepts_a_retired_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", TRUSTED);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "paid-credential"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_PAID_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "paid-haiku-5-5"
+credential = "paid-credential"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://paid.example/v1"
+"#,
+    );
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let candidate = dir.path().join("out.toml");
+    let mut extra = retired_args(&retired_path);
+    extra.insert(0, PathBuf::from("--overlay"));
+    extra.insert(1, overlay);
+    let output = run_import(dir.path(), &trusted, &candidate, &extra);
+    assert_success(&output);
+
+    let refused = run_verify(dir.path(), &trusted, &candidate, &[]);
+    assert!(
+        !refused.status.success(),
+        "a lost free route passed the guard without a declaration: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("would be lost"), "{error}");
+
+    let accepted = run_verify(
+        dir.path(),
+        &trusted,
+        &candidate,
+        &retired_args(&retired_path),
+    );
+    assert_success(&accepted);
+}
+
+/// Fail closed stays: the declaration explains the credential it names, and a
+/// route missing under any other credential is still a regression.
+#[test]
+fn verify_trusted_still_refuses_an_undeclared_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", TRUSTED);
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[[credentials]]
+id = "paid-credential"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_PAID_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "paid-haiku-5-5"
+credential = "paid-credential"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://paid.example/v1"
+"#,
+    );
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let candidate = dir.path().join("out.toml");
+    let mut extra = retired_args(&retired_path);
+    extra.insert(0, PathBuf::from("--overlay"));
+    extra.insert(1, overlay);
+    let output = run_import(dir.path(), &trusted, &candidate, &extra);
+    assert_success(&output);
+
+    let other = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("another-free"),
+    );
+    let refused = run_verify(dir.path(), &trusted, &candidate, &retired_args(&other));
+    assert!(
+        !refused.status.success(),
+        "an undeclared absence passed the guard: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("would be lost"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}

@@ -1253,9 +1253,9 @@ every leg is parked or expired. A leg past its effective expiry (the earlier of
 NOT count as a sibling an entry must narrow, its absence SHALL NOT count as a
 lost deployment, and the guard SHALL report how many legs it left out that
 way. The guard SHALL still refuse every other removal, including any
-credential. Because the candidate no longer carries the parked supply, the
-billing gate has no class to compare for it and SHALL demand no acknowledgement
-for it.
+credential that no retirement declaration names (see *Retired credentials*).
+Because the candidate no longer carries the parked supply, the billing gate
+has no class to compare for it and SHALL demand no acknowledgement for it.
 
 Rollback SHALL be the deletion of that entry in the reviewed file: the next
 regeneration carries the leg again at whatever class the supply then
@@ -1286,6 +1286,91 @@ its effective expiry
 THEN the wide entry parks the leg that still serves, the expired leg's
 absence is not counted as a lost deployment, and the guard reports how many
 expired legs it left out.
+
+### Requirement: Retired credentials
+
+A credential the site is retiring as a whole SHALL be declared as reviewed data,
+not code: `deploy/retire-credentials.toml` lists one `[[retire]]` entry per
+credential, naming the `credential`, a `reason`, and an `evidence_date`.
+`schema_version = 1` SHALL be the only format read; another schema, an unknown
+field, an empty required field, a wildcard, or a repeated credential SHALL fail
+the read instead of being read as an empty list.
+
+The release SHALL ship the file beside the tools and install it at
+`~/llmux2/bin/retire-credentials.toml` with the sha256 of the installed bytes
+beside it, and the scheduled prune SHALL refuse to run when the installed copy
+does not match that hash. An absent file SHALL mean no retirement, so a release
+that clears a completed entry installs normally.
+
+One entry SHALL explain the removal of every leg that draws on that credential,
+whatever its deployment id spelling, of every model that loses its last leg
+with it, and of the credential's own row. The import SHALL read the installed
+file as `--retire-credentials` and the trusted-config regeneration guard SHALL
+NOT restore a free route or credential row that the input no longer carries
+under a retired credential, and SHALL NOT count that absence as a lost route; a
+route the input still carries SHALL stay. `--verify-trusted` SHALL accept that
+absence and SHALL still refuse the absence of any undeclared route.
+
+The deploy inventory guard SHALL read the installed file only when its bytes
+match the sha256 the install wrote beside it, and SHALL accept only removals a
+declared credential the active slot serves today explains. A declaration naming
+a credential the active slot no longer serves SHALL be inert and reported: it
+SHALL NOT block a later deploy, a rollback that re-adds the credential, or a
+release that clears it, and SHALL explain no removal. Every other removal,
+including any credential no declaration names, SHALL still be refused, so a
+typo in the declaration SHALL leave the intended removal refused.
+
+Rollback SHALL be the deletion of the entry in the reviewed file and a release
+that installs it; the next regeneration carries the supply again at whatever
+class it then announces, and the remaining declaration is inert.
+
+#### Scenario: One declaration removes the credential's whole supply
+
+WHEN a released declaration names a credential the active slot serves and the
+candidate no longer carries the legs that draw on it, the models that lost their
+last leg with them, or the credential's own row
+THEN the deploy inventory guard accepts exactly those removals and refuses any
+supply the declaration does not name.
+
+#### Scenario: A completed retirement carries the next deploy
+
+WHEN the retirement is done and the active slot no longer serves the declared
+credential, with a later deploy whose candidate removes nothing
+THEN the guard reports the completed entry as inert and the deploy proceeds.
+
+#### Scenario: A rollback that re-adds the credential is accepted
+
+WHEN a reviewed candidate carries the retired credential again, either through
+a slot that still served it or through a release that installs the reviewed
+file without its entry
+THEN the guard accepts the candidate, because additions are always allowed and
+an entry that names nothing served explains no removal.
+
+#### Scenario: A declaration that names nothing served is inert
+
+WHEN the installed file declares a credential the active slot does not serve
+and the candidate removes nothing
+THEN the guard reports that entry and stops nothing.
+
+#### Scenario: A typo leaves the intended removal refused
+
+WHEN the declaration misspells the credential the candidate removes
+THEN the guard still refuses the removal, naming the legs, models and credential
+it would drop, because the entry explains only a credential the slot serves.
+
+#### Scenario: Prune does not restore a retired free route
+
+WHEN the input no longer carries a free route under a retired credential
+THEN the regeneration guard leaves that route and its credential row out,
+`--verify-trusted` accepts their absence, and a route the input still carries
+stays.
+
+#### Scenario: A release that clears the entry installs and deploys
+
+WHEN a release ships no retire-credentials file and the prune finds none
+installed
+THEN the run proceeds without a declaration and the next regeneration carries
+the supply again at the class it then announces.
 
 ### Requirement: Free-model discovery scan
 

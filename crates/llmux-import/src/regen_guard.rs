@@ -1,5 +1,7 @@
 use crate::{approved_drops, overlay_value};
-use llmux_config::{parked_legs::ParkedLegs, ConfigInventory};
+use llmux_config::{
+    parked_legs::ParkedLegs, retire_credentials::RetireCredentials, ConfigInventory,
+};
 use llmux_types::Billing;
 use serde_json::Value;
 use std::{
@@ -1062,8 +1064,9 @@ fn final_model_has_free_route(
 }
 
 /// Restores the trusted same-version free routes regeneration lost, except a
-/// route the parked list names: that leg is absent on purpose, so it is left
-/// out instead of restored, and its absence is not a loss to report.
+/// route the parked list names or one that draws on a retired credential: that
+/// leg is absent on purpose, so it is left out instead of restored, and its
+/// absence is not a loss to report.
 ///
 /// This stage only repairs. It states the served headers, key restrictions and
 /// credentials a regenerated leg lacks, and it clones a trusted free route the
@@ -1076,6 +1079,7 @@ pub(super) fn restore_free_routes(
     trusted: &TrustedConfig,
     dead: &HashSet<String>,
     parked: &ParkedLegs,
+    retired: &RetireCredentials,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let now = SystemTime::now();
@@ -1102,6 +1106,12 @@ pub(super) fn restore_free_routes(
                 .filter(|other| other["credential"].as_str() == credential)
                 .count();
             if parked_route(parked, &name, route, siblings)? {
+                continue;
+            }
+            // A completed retirement: the input no longer carries this route
+            // under the retired credential, so its absence is the decision,
+            // not supply regeneration lost.
+            if credential.is_some_and(|id| retired.contains(id)) {
                 continue;
             }
             if credential_stopped(config, route)
@@ -1150,12 +1160,14 @@ fn final_route_row<'a>(config: &'a Value, id: &str) -> Option<&'a Value> {
 /// a trusted free route carrying another supply, another authentication
 /// identity, another header value or a narrower key set is still a regression,
 /// and a model left without any free same-version route is still a regression.
-/// Absence is not: a declared expiry or a parked supply is the site's decision.
+/// Absence is not: a declared expiry, a parked supply or a retired credential
+/// is the site's decision.
 pub(super) fn verify_trusted_routes(
     config: &Value,
     trusted: &TrustedConfig,
     dead: &HashSet<String>,
     parked: &ParkedLegs,
+    retired: &RetireCredentials,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let now = SystemTime::now();
@@ -1206,6 +1218,12 @@ pub(super) fn verify_trusted_routes(
                 .filter(|other| other["credential"].as_str() == credential)
                 .count();
             if parked_route(parked, &name, route, siblings)? {
+                continue;
+            }
+            // A completed retirement: the input no longer carries this route
+            // under the retired credential, so its absence is the decision,
+            // not supply regeneration lost.
+            if credential.is_some_and(|id| retired.contains(id)) {
                 continue;
             }
             if credential_stopped(config, route)

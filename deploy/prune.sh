@@ -112,6 +112,23 @@ verify_released_parked_legs() {
     [[ "$want" == "$actual" ]] || fail "parked-legs list $file is not the released file (sha256 $actual, release $want); reinstall it from a release"
 }
 
+# The retire-credentials declaration decides which retiring supply a
+# regeneration leaves out and which removal the deploy guard lets go, so a
+# present copy must be the released one and not a local edit of it. A release
+# that clears a completed entry installs no file at all: absence is no
+# retirement, so this returns nothing and the run continues without it.
+verify_retire_credentials() {
+    local file="$dir/bin/retire-credentials.toml" expected="$dir/bin/retire-credentials.toml.sha256"
+    [[ -f "$file" ]] || return 0
+    [[ -f "$expected" ]] || fail "no released retire-credentials hash at $expected; reinstall the release tools before running prune"
+    local want actual
+    want="$(tr -d '[:space:]' < "$expected")"
+    [[ -n "$want" ]] || fail "released retire-credentials hash at $expected is empty"
+    actual="$(sha256_of "$file")"
+    [[ "$want" == "$actual" ]] || fail "retire-credentials list $file is not the released file (sha256 $actual, release $want); reinstall it from a release"
+    printf '%s\n' "$file"
+}
+
 # When producer.env declares how this site produces the snapshot, prove its
 # prerequisites before the import can read a stale, absent or unfresh file.
 # The declared names are the site's; the wrapper never chooses a source and
@@ -402,6 +419,7 @@ load_import_flags() {
 
 verify_released_wrapper
 verify_released_parked_legs
+RETIRE_CREDENTIALS="$(verify_retire_credentials)"
 
 check_producer
 
@@ -480,6 +498,9 @@ import_args+=(
     --overlay "$dir/site.toml"
     --trusted-config "$trusted"
 )
+if [[ -n "$RETIRE_CREDENTIALS" ]]; then
+    import_args+=(--retire-credentials "$RETIRE_CREDENTIALS")
+fi
 if ((${#IMPORT_FLAGS[@]})); then
     import_args+=("${IMPORT_FLAGS[@]}")
 fi
@@ -496,11 +517,17 @@ fi
 # a served free route that still carries another supply after the patch is a
 # regression, while the same difference before it is the rule's input. The
 # check writes nothing and stops the run before the hold and the swap.
-"$dir/bin/llmux-import" --verify-trusted "$dir/llmux-next.toml" \
-    --trusted-config "$trusted" \
-    --secrets-dir "$dir/secrets" \
-    --parked-legs "$dir/bin/parked-legs.toml" \
+verify_args=(
+    --verify-trusted "$dir/llmux-next.toml"
+    --trusted-config "$trusted"
+    --secrets-dir "$dir/secrets"
+    --parked-legs "$dir/bin/parked-legs.toml"
     --exclude-models "$dir/dead-models.json"
+)
+if [[ -n "$RETIRE_CREDENTIALS" ]]; then
+    verify_args+=(--retire-credentials "$RETIRE_CREDENTIALS")
+fi
+"$dir/bin/llmux-import" "${verify_args[@]}"
 
 # Hold the billing classes that drifted from the served slot where the served
 # class cannot send a free-only request to a leg that now costs money, so the

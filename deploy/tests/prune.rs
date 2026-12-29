@@ -1201,3 +1201,80 @@ fn a_missing_producer_input_stops_before_the_import() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// The retire declaration ships like the parked list: the wrapper proves the
+/// installed bytes against the sidecar the install wrote, and hands the path
+/// to both readers, the import and the post-patch guard. Without the proof a
+/// local edit could widen what a deploy may remove.
+#[test]
+fn the_retire_declaration_is_proven_and_passed_to_both_readers() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    let retire = dir.join("bin/retire-credentials.toml");
+    fs::write(&retire, b"schema_version = 1\n").unwrap();
+    fs::write(
+        dir.join("bin/retire-credentials.toml.sha256"),
+        format!("{}\n", sha256(&retire)),
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = format!("--retire-credentials\n{}\n", retire.display());
+    let args = fs::read_to_string(dir.join("import.args")).unwrap();
+    assert!(
+        args.contains(&expected),
+        "the import did not receive the declaration: {args}"
+    );
+    let verify = fs::read_to_string(dir.join("verify.args")).unwrap();
+    assert!(
+        verify.contains(&expected),
+        "the post-patch guard did not receive the declaration: {verify}"
+    );
+}
+
+/// A copy that is not the released file cannot decide what may leave the
+/// catalog, and the run stops before the snapshot is read.
+#[test]
+fn a_retire_declaration_that_is_not_the_released_file_stops_the_run() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    let retire = dir.join("bin/retire-credentials.toml");
+    fs::write(&retire, b"schema_version = 1\n").unwrap();
+    fs::write(
+        dir.join("bin/retire-credentials.toml.sha256"),
+        "0000000000000000000000000000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert_rejected(&fixture, &output, "is not the released file");
+}
+
+/// A release that clears the completed entry installs no file at all: the
+/// declaration is absent, and the run proceeds without it.
+#[test]
+fn an_absent_retire_declaration_is_no_retirement() {
+    let fixture = Fixture::new();
+    let dir = fixture.dir();
+    fixture.import_stub();
+    fixture.deploy_stub();
+    let output = fixture.run();
+    assert!(
+        output.status.success(),
+        "prune failed without a declaration: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.join("bin/retire-credentials.toml").exists());
+    let args = fs::read_to_string(dir.join("import.args")).unwrap();
+    assert!(
+        !args.contains("--retire-credentials"),
+        "a missing declaration was passed to the import: {args}"
+    );
+}

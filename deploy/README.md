@@ -768,13 +768,16 @@ credential axis is what matches, not an id prefix, so a leg whose id does not
 carry the credential's name leaves with the same entry. A missing file explains
 nothing, and a present file is read only when its bytes match the released
 hash, so the box cannot widen what a deploy may remove without a new release.
-A declared credential the serving slot does not carry stops the run before
-anything is compared, and a declaration whose supply the candidate still
-carries is a no-op: the declaration is a permission to explain a removal,
-never an instruction to make one. Undoing it means deleting the entry and
-shipping a release. `deploy/prune.sh` does not change for this: the guard reads
-the file itself at deploy time and proves its own hash there, so the window
-between prune and deploy is closed without a second check.
+A declaration whose supply the candidate still carries is a no-op: the
+declaration is a permission to explain a removal, never an instruction to make
+one. Once the retirement is done the declared credential is no longer served,
+so that entry is inert and reported: it never blocks a later deploy, a rollback
+that re-adds the credential, or a release that clears it, and a mistyped entry
+still leaves its intended removal refused. `deploy/prune.sh` proves the installed
+file against its released hash and passes it to both readers, and the
+regeneration guard does not restore a free route, or the credential row under
+it, that the input no longer carries under a retired credential. Undoing it
+means deleting the entry and shipping a release.
 
 The weekly timer last fired at 2026-12-25 12:43:58 UTC and failed after two
 seconds.`/var/log/messages` shows where: `filter-export.py` succeeded at

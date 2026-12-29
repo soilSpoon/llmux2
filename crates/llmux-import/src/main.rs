@@ -20,6 +20,7 @@ fn run() -> Result<(), String> {
     let mut retire_omniroute_fallback = false;
     let mut excluded = None;
     let mut parked_legs = None;
+    let mut retire_credentials = None;
     let mut listen = None;
     let mut overlay = None;
     let mut trusted_config = None;
@@ -133,6 +134,7 @@ fn run() -> Result<(), String> {
             Some("--omniroute-key") => &mut key,
             Some("--exclude-models") => &mut excluded,
             Some("--parked-legs") => &mut parked_legs,
+            Some("--retire-credentials") => &mut retire_credentials,
             Some("--listen") => &mut listen,
             Some("--overlay") => &mut overlay,
             Some("--trusted-config") => &mut trusted_config,
@@ -156,7 +158,7 @@ fn run() -> Result<(), String> {
             Some("--verify-free") => &mut verify_free,
             Some("--verify-free-request-log") => &mut verify_free_request_log,
             _ => return Err(
-                "usage: llmux-import [--input export.json (otherwise set LLMUX_IMPORT_SNAPSHOT)] --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--retire-omniroute-fallback] [--exclude-models PATH] [--parked-legs PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] [--scan-evidence-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N] | llmux-import --verify-trusted CONFIG --trusted-config PATH --secrets-dir DIR [--parked-legs PATH] [--exclude-models PATH]"
+                "usage: llmux-import [--input export.json (otherwise set LLMUX_IMPORT_SNAPSHOT)] --output llmux.toml [--secrets-dir DIR] [--cloudflare-account-id-file PATH --cloudflare-token-file PATH] [--workers-ai-models PATH] [--kilo-free-models PATH] [--kilo-key-file PATH] [--devin-models PATH] [--nous-state PATH --nous-models PATH] [--openrouter-replacements] [--morph-ultra] [--workers-ai-rpm RPM] [--omniroute-fallback BASE_URL --omniroute-key SECRET_REF] [--retire-omniroute-fallback] [--exclude-models PATH] [--parked-legs PATH] [--retire-credentials PATH] [--listen HOST:PORT] [--overlay PATH] [--trusted-config PATH] [--free-providers PATH] [--deepai-code-state PATH --deepai-code-token-file PATH] [--canonical-map PATH] | llmux-import --scan-free PROVIDER [--scan-page-url URL] [--scan-probe-base URL] [--scan-key-file PATH] [--scan-credential ID] [--scan-metadata-only] [--scan-configured PATH] [--leg-state PATH] [--scan-config CONFIG] [--scan-min-interval SECS --scan-last-read PATH] [--scan-outcome-file PATH] [--scan-evidence-file PATH] | llmux-import --verify-free CONFIG [--verify-free-request-log PATH] [--verify-free-probe-budget N] | llmux-import --verify-trusted CONFIG --trusted-config PATH --secrets-dir DIR [--parked-legs PATH] [--retire-credentials PATH] [--exclude-models PATH]"
                     .into(),
             ),
         };
@@ -201,6 +203,7 @@ fn run() -> Result<(), String> {
             &secrets,
             parked_legs.as_deref(),
             excluded.as_deref(),
+            retire_credentials.as_deref(),
         )?;
         for warning in warnings {
             eprintln!("warning: {warning}");
@@ -256,6 +259,7 @@ fn run() -> Result<(), String> {
         listen: listen.as_deref().and_then(|p| p.to_str()),
         exclude_models: excluded.as_deref(),
         parked_legs: parked_legs.as_deref(),
+        retire_credentials: retire_credentials.as_deref(),
         overlay: overlay.as_deref(),
         trusted_config: trusted_config.as_deref(),
         free_providers: free_providers.as_deref(),
