@@ -26,5 +26,14 @@ jobs:
         run: cargo test --locked --workspace --doc
       - name: Test dashboard browser logic
         run: node --test crates/llmux-server/tests/dashboard.cjs
+      # The host producer runs on the box's Python 3.9. `ubuntu-latest` (26.04)
+      # has no 3.9 in the setup-python manifest, so the step uses the official
+      # 3.9 image and the two package versions the box check measured. The
+      # contract test builds a synthetic eight-table database and proves the
+      # dump, the fail-closed exit and the environment names.
+      - name: Prove the host producer's contract on Python 3.9
+        run: |
+          docker run --rm -v "$PWD":/w -w /w python:3.9-slim \
+            sh -c 'pip install --quiet apsw==3.51.0.0 cryptography==36.0.1 && python deploy/producer/test_dump_omniroute.py'
       - name: Lint supply billing and advertised names
         run: cargo xtask supply-lint examples/llmux.example.toml examples/llmux.free-providers.example.toml examples/llmux.raon.example.toml
