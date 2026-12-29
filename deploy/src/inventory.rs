@@ -337,9 +337,9 @@ impl<'a> Supply<'a> {
 /// configuration cannot serve — past its effective expiry, or on a credential
 /// it starts disabled — explains nothing: the row exists, but routing skips it
 /// and the slot's leg is still gone.
-fn supplier<'a, 'b>(
+fn supplier<'a>(
     inventory: &'a ConfigInventory,
-    stopped: &BTreeSet<&'b str>,
+    stopped: &BTreeSet<&str>,
     now: SystemTime,
 ) -> Vec<Supply<'a>> {
     inventory
