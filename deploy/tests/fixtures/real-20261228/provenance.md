@@ -32,6 +32,11 @@ string the guard compares.
 Routing, class, credential and priority bytes reach the rules unchanged; no row
 is dropped and no comparison is skipped.
 
+The parser also loads the `autoclaw_portal` account state file and refuses the
+config without it. The test points that `state_file` at a marker JSON with the
+four fields an account state carries, and both documents share the mapping, so
+the `state_file` field the guard compares stays equal.
+
 ## Why these files carry no secret
 
 - Every `key`, `client_keys` entry and `dashboard_key` is an `env:` or `file:`

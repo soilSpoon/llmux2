@@ -95,6 +95,11 @@ impl RealPair {
     /// keys under another path. The two paths stay distinct here and only
     /// share bytes, so the validity check passes without merging any reference
     /// string the guard compares.
+    ///
+    /// The same parser loads the `autoclaw_portal` account state and refuses
+    /// the config without it, so a credential's `state_file` also points at a
+    /// marker file on this host. Both documents share that mapping too, which
+    /// keeps the `state_file` field the guard compares equal.
     fn resolve_references(&self) {
         let served = fs::read_to_string(&self.served).unwrap();
         let patched = fs::read_to_string(&self.candidate).unwrap();
@@ -118,8 +123,24 @@ impl RealPair {
         for (path, file) in &mapping {
             fs::write(file, markers.get(path).unwrap()).unwrap();
         }
-        fs::write(&self.served, rewrite_references(&served, &mapping)).unwrap();
-        fs::write(&self.candidate, rewrite_references(&patched, &mapping)).unwrap();
+        let served = rewrite_references(&served, &mapping);
+        let patched = rewrite_references(&patched, &mapping);
+        let mut states = state_file_paths(&served);
+        states.extend(state_file_paths(&patched));
+        states.sort();
+        states.dedup();
+        let mut state_mapping = BTreeMap::new();
+        for (index, path) in states.iter().enumerate() {
+            let file = self.root.join(format!("state-{index}.json"));
+            fs::write(&file, STATE_JSON).unwrap();
+            state_mapping.insert(path.clone(), file.to_string_lossy().into_owned());
+        }
+        fs::write(&self.served, rewrite_state_files(&served, &state_mapping)).unwrap();
+        fs::write(
+            &self.candidate,
+            rewrite_state_files(&patched, &state_mapping),
+        )
+        .unwrap();
     }
 
     fn verify(&self) -> Result<Vec<String>, String> {
@@ -173,6 +194,57 @@ fn rewrite_references(text: &str, mapping: &BTreeMap<String, String>) -> String 
         rest = &tail[end..];
     }
     out.push_str(rest);
+    out
+}
+
+/// The public marker state an `autoclaw_portal` credential needs before the
+/// config parser will accept it: the box's state file holds the signed-in
+/// account's tokens, so the test states the four fields with marker bytes and
+/// never touches the account.
+const STATE_JSON: &str = r#"{
+  "api_base_url": "https://autoclaw.example",
+  "access_token": "public-validation-only",
+  "refresh_token": "public-validation-only",
+  "device_id": "public-validation-only"
+}"#;
+
+fn state_file_value(line: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = line.trim_start();
+    let after_key = trimmed.strip_prefix("state_file")?;
+    let after_eq = after_key.trim_start().strip_prefix('=')?.trim_start();
+    let quoted = after_eq.strip_prefix('"')?;
+    let (path, tail) = quoted.split_once('"')?;
+    if path.is_empty() || !path.starts_with('/') {
+        return None;
+    }
+    let start = line.len() - tail.len() - path.len() - 1;
+    Some((&line[..start], path, &line[start + path.len()..]))
+}
+
+fn state_file_paths(text: &str) -> Vec<String> {
+    text.split_inclusive('\n')
+        .filter_map(|line| state_file_value(line.strip_suffix('\n').unwrap_or(line)))
+        .map(|(_, path, _)| path.to_owned())
+        .collect()
+}
+
+fn rewrite_state_files(text: &str, mapping: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        match state_file_value(body) {
+            Some((prefix, path, suffix)) => {
+                out.push_str(prefix);
+                out.push_str(mapping.get(path).map(String::as_str).unwrap_or(path));
+                out.push_str(suffix);
+            }
+            None => out.push_str(body),
+        }
+        out.push_str(newline);
+    }
     out
 }
 
