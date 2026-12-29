@@ -28,6 +28,7 @@ use tokio::{
     time::Instant,
 };
 
+#[derive(Clone)]
 pub struct NousPortalConfig {
     pub state_path: PathBuf,
     pub refresh_skew: Duration,

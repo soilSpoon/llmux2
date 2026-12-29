@@ -33,6 +33,7 @@ const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PROVENANCE_EDGES: usize = 32;
 
 /// Secrets are intentionally not Debug. No endpoint response is included in errors.
+#[derive(Clone)]
 pub struct OAuthConfig {
     pub token_url: String,
     pub client_id: String,

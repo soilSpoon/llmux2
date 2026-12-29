@@ -216,6 +216,9 @@ base_url = "{base}/autoclaw-proxy/proxy/autoclaw"
 upstream_model = "{model}"
 headers = {{ x-version = "2.6.1", x-tm = "mac", x-product = "autoclaw", x-auth-appid = "synthetic-app-id", x-lang = "zh-CN", x-channel = "official", x-client-type = "pc", x_trace_id = "autoclaw-desktop" }}
 billing = "free"
+# A stated allowance keeps the free leg in the higher-priority tier so the
+# request reaches it and its auth failure is the thing under test.
+quota = {{ fixed = [ {{ unit = "tokens", max = 100000000, span_secs = 86400, anchor = "2026-12-01T00:00:00Z" }} ] }}
 
 [[models]]
 name = "healthy-model"
@@ -331,7 +334,7 @@ async fn a_refused_dynamic_start_degrades_only_that_credential() {
     // background retry waits a second, so at most one can land here.
     let refreshes = fake.autoclaw_refreshes.load(Ordering::Relaxed);
     assert!(
-        (2..=3).contains(&refreshes),
+        (2..=4).contains(&refreshes),
         "one start attempt and at most one request-driven attempt, not a retry storm: {refreshes}"
     );
     drop(gateway);

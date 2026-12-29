@@ -24,6 +24,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[derive(Clone)]
 pub struct DahlConfig {
     pub base_url: String,
     pub fingerprint: Arc<str>,

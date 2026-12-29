@@ -1195,11 +1195,59 @@ admin credential surface SHALL report the live flag and whether the config
 requests the disabled state; the admin API MAY still re-enable a
 config-disabled credential until the next reload restores the flag.
 
+A config-disabled dynamic credential SHALL NOT be contacted at load: its
+credential source SHALL make no call to the token or refresh endpoint while
+the disable stands, and SHALL report no material until a request or an admin
+re-enable needs it. Starting the source would otherwise spend a remote
+refresh, and a refused one, on a credential that can never serve.
+
 #### Scenario: Disabled credential survives reload
 
 WHEN a credential carries `disabled = true` and the config reloads
 THEN the credential stays disabled and its deployments never serve traffic,
 while the admin list reports the config-sourced state.
+
+#### Scenario: Disabled dynamic credential is not contacted
+
+WHEN the config disables an `oauth`, `nous_portal`, `dahl`, or
+`autoclaw_portal` credential
+THEN loading the config makes zero calls to its token or refresh endpoint.
+
+### Requirement: Dynamic credential sign-in isolation
+
+A dynamic credential's remote sign-in SHALL never take the gateway down. When
+an enabled `oauth`, `nous_portal`, `dahl`, or `autoclaw_portal` credential
+cannot sign in at load, the gateway SHALL still start: that credential loads
+with no material, its deployments fail over as unavailable, and no request is
+sent unauthenticated. The credential SHALL be retried with bounded pressure —
+one serialized start attempt per request that needs it, plus a background
+task whose delay starts at 1 second and doubles to a 60 second cap, and whose
+retries stop when a reload replaces the source.
+
+A failed attempt on a credential that has not signed in yet SHALL NOT park it,
+so a returned login heals it on the next request; a credential that signed in
+and was later refused SHALL still park. A structural failure — an empty
+`app_id` or `app_key`, an invalid `token_url` or `base_url`, a zero timeout, or
+a missing or unparseable state file — SHALL remain fail-closed at config load
+and SHALL NOT be opened by this isolation.
+
+#### Scenario: Logged-out account at restart
+
+WHEN the gateway starts and one dynamic credential's refresh endpoint answers
+a logged-out refusal
+THEN the gateway starts, the other legs serve, that credential's legs answer
+as unavailable, and the upstream sees no unauthenticated request.
+
+#### Scenario: Login returns
+
+WHEN the account signs in again after starting degraded
+THEN the next request signs the credential in and its leg serves without a
+reload or an admin action.
+
+#### Scenario: Structural failure stays fatal
+
+WHEN a dynamic credential's state file is missing or unparseable
+THEN the config load fails and the gateway does not start.
 
 ### Requirement: Excluded providers and practices
 

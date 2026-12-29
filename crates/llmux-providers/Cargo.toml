@@ -28,7 +28,7 @@ tempfile = "3"
 time.workspace = true
 tower-service.workspace = true
 url.workspace = true
-tokio = { workspace = true, features = ["sync", "process", "io-util"] }
+tokio = { workspace = true, features = ["sync", "process", "io-util", "time"] }
 
 [dev-dependencies]
 axum.workspace = true

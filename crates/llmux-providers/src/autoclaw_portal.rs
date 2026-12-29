@@ -34,6 +34,7 @@ use tokio::{
 
 pub const X_AUTHORIZATION: HeaderName = HeaderName::from_static("x-authorization");
 
+#[derive(Clone)]
 pub struct AutoClawPortalConfig {
     pub state_path: PathBuf,
     /// The app identifier and key the desktop client signs with; resolved

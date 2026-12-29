@@ -124,6 +124,14 @@ pub trait CredentialSource: Send + Sync {
     fn account_identity(&self) -> Option<AccountIdentity> {
         self.current().ok().map(AccountIdentity::from_material)
     }
+
+    /// Whether this source holds no material because its sign-in has not
+    /// landed yet. A refused attempt on such a source is not an upstream
+    /// refusal, so routing must not park the credential: the next request's
+    /// refresh may still sign it in.
+    fn awaiting_login(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
