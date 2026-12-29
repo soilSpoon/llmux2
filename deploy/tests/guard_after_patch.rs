@@ -131,7 +131,7 @@ upstream_model = "dahl-flash"
 base_url = "https://dahl.example/v1"
 billing = "free"
 priority = 0
-free_until = "2020-01-01T00:00:00Z"
+free_until = 2020-01-01T00:00:00Z
 
 [[models.deployments]]
 id = "dahl-paid-0"
