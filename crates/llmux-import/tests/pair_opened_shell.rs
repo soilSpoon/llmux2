@@ -197,3 +197,162 @@ fn a_pair_whose_request_row_is_normal_is_untouched() {
         "no shell was needed: {warnings:?}"
     );
 }
+
+/// The credential every leg in the parking fixtures draws on: the import names
+/// a provider connection `upstream-<id>`, and a parked entry is keyed by that
+/// credential, so these legs cannot be anonymous.
+const CREDENTIAL: &str = "upstream-keyed";
+
+/// The same two-model overlay with legs on a real credential: one leg of the
+/// request model the parked list takes, and one supply leg the pair names.
+/// `supply_upstream` decides whether the identity cleanup also takes that leg:
+/// a leg filed under another version is dropped, and with it the pair.
+fn credentialed_overlay(supply_upstream: &str) -> String {
+    format!(
+        r#"
+[[models]]
+name = "{REQUEST}"
+aliases = ["{REQUEST}-alias"]
+
+[[models.deployments]]
+id = "muse-12"
+credential = "{CREDENTIAL}"
+base_url = "https://example.com/v1"
+upstream_model = "{REQUEST}"
+billing = "free"
+
+[[models]]
+name = "{SUPPLY}"
+
+[[models.deployments]]
+id = "{SUPPLY_LEG}"
+credential = "{CREDENTIAL}"
+base_url = "https://example.com/v1"
+upstream_model = "{supply_upstream}"
+billing = "free"
+
+[[model_upgrades]]
+request = "{REQUEST}"
+supply = "{SUPPLY}"
+supply_deployments = ["{SUPPLY_LEG}"]
+"#
+    )
+}
+
+/// The reviewed entry that parks the request model's only leg.
+fn parked_document() -> String {
+    format!(
+        r#"
+schema_version = 1
+
+[[parked]]
+deployment = "muse-12"
+model = "{REQUEST}"
+credential = "{CREDENTIAL}"
+upstream_model = "{REQUEST}"
+reason = "the free lane stopped answering and was parked on 2026-12-29"
+evidence_date = "2026-12-29"
+"#
+    )
+}
+
+fn run_parked(site: &str, parked: &str) -> Result<(String, Vec<String>, RuntimeConfig), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("site.toml");
+    fs::write(&path, site).unwrap();
+    let parked_path = dir.path().join("parked-legs.toml");
+    fs::write(&parked_path, parked).unwrap();
+    let output = dir.path().join("out.toml");
+    let report = llmux_import::import_with_options(
+        &fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            parked_legs: Some(&parked_path),
+            ..ImportOptions::default()
+        },
+    )?;
+    let runtime = RuntimeConfig::load(&output).expect("the imported result loads");
+    Ok((
+        fs::read_to_string(&output).unwrap(),
+        report.warnings,
+        runtime,
+    ))
+}
+
+/// A shell kept while its pair still opened, whose supply leg the identity
+/// cleanup takes right after: the row outlived its pair, and the result is no
+/// configuration the loader accepts (a model needs a leg or an explicit pair).
+/// The shell decision must read the pairs as they stand after every leg drop,
+/// so the row leaves with the pair instead of failing the whole regeneration.
+#[test]
+fn a_shell_whose_pair_lost_its_supply_leg_leaves_with_the_pair() {
+    // The supply leg is filed under another version, so the identity cleanup
+    // drops it after the parked list took the request row's only leg.
+    let (text, warnings, _runtime) =
+        run_parked(&credentialed_overlay("muse-spark-1.5"), &parked_document())
+            .expect("a shell with no pair must not fail the regeneration");
+    let inventory = ConfigInventory::parse(&text).expect("the result loads");
+    assert!(
+        model(&inventory, REQUEST).is_none(),
+        "a row no pair opens leaves instead of staying as an orphan shell: {text}"
+    );
+    assert!(
+        inventory.model_upgrades.is_empty(),
+        "the pair left with the supply leg it named: {text}"
+    );
+    assert!(
+        warnings.iter().any(
+            |warning| warning.contains(&format!("{REQUEST} -> {SUPPLY}"))
+                && warning.contains("no leg")
+        ),
+        "the skipped pair must name the leg the result lacks: {warnings:?}"
+    );
+}
+
+/// Control: the same parked row, but the pair's supply leg still states the
+/// supply model it is filed under, so the pair opens the name after every drop
+/// and the row stays as the shell beside it.
+#[test]
+fn a_parked_request_name_whose_pair_still_opens_stays_a_shell() {
+    let (text, warnings, runtime) = run_parked(&credentialed_overlay(SUPPLY), &parked_document())
+        .expect("the parked leg and the shell are both accepted");
+    let inventory = ConfigInventory::parse(&text).expect("the result loads");
+    let request = model(&inventory, REQUEST).expect("the pair-opened request row is kept");
+    assert!(
+        request.deployments.is_empty(),
+        "the parked last leg leaves the row the legless shell the loader allows: {text}"
+    );
+    assert!(
+        request
+            .aliases
+            .iter()
+            .any(|alias| alias.as_ref() == "muse-spark-1.2-alias"),
+        "the shell keeps its aliases: {text}"
+    );
+    assert!(
+        pair_kept(&inventory),
+        "the pair that opens it stays: {text}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("pair-opened shell")),
+        "the kept shell is reported: {warnings:?}"
+    );
+    let request_index = runtime
+        .model_names
+        .get(REQUEST)
+        .copied()
+        .expect("the request name resolves");
+    let opened: Vec<&str> = runtime
+        .deployment_candidates(request_index)
+        .map(|idx| runtime.deployments[idx.0 as usize].id.as_ref())
+        .collect();
+    assert_eq!(
+        opened,
+        [SUPPLY_LEG],
+        "the pair's supply leg still answers the name: {text}"
+    );
+}
