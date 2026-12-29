@@ -7038,6 +7038,63 @@ supply_deployments = ["{selected}"]
         );
     }
 
+    /// B1: a request name an upgrade pair opens carries no leg of its own, so
+    /// the pair's selected supply legs are its whole routing candidate list.
+    /// The runtime resolves a zero-leg request row only beside a pair that
+    /// names it, and this is the shape regeneration must preserve.
+    #[test]
+    fn a_pair_opened_request_row_routes_to_its_selected_supply_leg() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| std::env::set_var("LLMUX_CONFIG_OAUTH_TEST_SECRET", "test-secret"));
+        let config = r#"
+[server]
+listen = "127.0.0.1:8080"
+client_keys = ["env:LLMUX_CONFIG_OAUTH_TEST_SECRET"]
+
+[[models]]
+name = "pair-request-1.2"
+
+[[models]]
+name = "pair-request-1.3"
+[[models.deployments]]
+id = "supply-selected"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "pair-request-1.3"
+billing = "free"
+[[models.deployments]]
+id = "supply-other"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "pair-request-1.3"
+billing = "billed"
+
+[[model_upgrades]]
+request = "pair-request-1.2"
+supply = "pair-request-1.3"
+supply_deployments = ["supply-selected"]
+"#;
+        let runtime =
+            RuntimeConfig::parse(config).expect("a zero-leg request row loads beside its pair");
+        let request = runtime.model_names["pair-request-1.2"];
+        assert!(
+            runtime.models[request].deployments.is_empty(),
+            "the request row carries no leg of its own"
+        );
+        let candidates: Vec<&str> = runtime
+            .deployment_candidates(request)
+            .map(|idx| runtime.deployments[idx.0 as usize].id.as_ref())
+            .collect();
+        assert_eq!(
+            candidates,
+            ["supply-selected"],
+            "the pair's selected leg is the request name's routing candidate, not the supply \
+             leg it did not select"
+        );
+    }
+
     /// A billed leg the key is allowed to use on purpose (`billed_allow`)
     /// is still supply when it is the only leg and it has expired: the
     /// catalog shows the name, and a request can only fail, so the doctor

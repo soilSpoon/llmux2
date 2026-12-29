@@ -54,14 +54,24 @@ use llmux_config::{
 /// validation rejects both; dropping them here lets the rest of the import
 /// through and tells the site which routes it lost.
 ///
-/// Returns the models left without a leg. The caller removes them, prunes the
-/// references that named a dropped leg, and then runs
-/// `drop_unserving_upgrades` again so a pair naming a removed model leaves
-/// with it.
-fn drop_unserving_parts(config: &mut Value, warnings: &mut Vec<String>) -> Vec<String> {
-    let (dropped_ids, emptied) = drop_unserving_legs(config, warnings);
-    drop_unserving_upgrades(config, warnings);
+/// Returns the models left without a leg that no pair opens; a model an
+/// upgrade pair opens keeps its row as the legless shell the loader allows
+/// beside the pair, so the name a buyer calls today keeps resolving. The caller
+/// removes the returned models, prunes the references that named a dropped leg,
+/// and runs `drop_unserving_upgrades` again once those removals are done so a
+/// pair naming a removed model leaves with it.
+fn drop_unserving_parts(
+    config: &mut Value,
+    declared: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let (dropped_ids, mut emptied) = drop_unserving_legs(config, warnings);
+    drop_unserving_upgrades(config, declared, warnings);
     prune_dropped_leg_references(config, &dropped_ids, warnings);
+    // A model the pass emptied is still a name an upgrade pair can open: the
+    // pair is that name's whole supply, so the row stays as the legless shell
+    // the loader accepts beside it instead of leaving with its own legs.
+    keep_pair_opened_shells(config, &mut emptied, declared, warnings);
     if !emptied.is_empty() {
         warnings.push(format!(
             "models left without a leg, not advertised: {}",
@@ -246,12 +256,148 @@ fn prune_dropped_leg_references(
     }
 }
 
+/// A `[[model_upgrades]]` pair the result can still serve, and the legs it
+/// opens there. While this holds, the pair's request name is a route the
+/// active slot answers, even when the export carries no row for it.
+struct PairOpening {
+    request: String,
+    supply: String,
+    legs: Vec<String>,
+}
+
+/// The pairs in `config` whose supply the result still carries: the supply
+/// model is present and either every leg the pair names is present, or,
+/// when it names none, the supply model still has a leg. Expiry and a disabled
+/// credential are not judged here: the deploy's inventory guard owns whether
+/// the supply can serve. Only the pair's own name reachability is this
+/// module's business, because dropping the pair drops the name.
+fn pair_openings(config: &Value) -> Vec<PairOpening> {
+    let models = array(config, "models");
+    let names: HashSet<String> = models
+        .iter()
+        .map(|model| string(model, "name").to_owned())
+        .collect();
+    let leg_ids: HashSet<String> = models
+        .iter()
+        .flat_map(|model| array(model, "deployments").iter())
+        .map(|deployment| string(deployment, "id").to_owned())
+        .collect();
+    let mut openings = Vec::new();
+    for pair in array(config, "model_upgrades") {
+        let request = string(pair, "request").to_owned();
+        let supply = string(pair, "supply").to_owned();
+        if request.is_empty() || !names.contains(&supply) {
+            continue;
+        }
+        let named: Vec<String> = array(pair, "supply_deployments")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let legs: Vec<String> = if named.is_empty() {
+            models
+                .iter()
+                .filter(|model| string(model, "name") == supply.as_str())
+                .flat_map(|model| array(model, "deployments").iter())
+                .map(|deployment| string(deployment, "id").to_owned())
+                .collect()
+        } else if named.iter().any(|id| !leg_ids.contains(id)) {
+            continue;
+        } else {
+            named
+        };
+        if legs.is_empty() {
+            continue;
+        }
+        openings.push(PairOpening {
+            request,
+            supply,
+            legs,
+        });
+    }
+    openings
+}
+
+/// Keeps `opening`'s request name as the legless shell an explicit pair allows,
+/// and reports what was kept: which pair opens it and which legs that pair
+/// serves. The caller only asks when the name would otherwise leave the result.
+fn keep_pair_opened_name(config: &mut Value, opening: &PairOpening, warnings: &mut Vec<String>) {
+    let Some(models) = config["models"].as_array_mut() else {
+        return;
+    };
+    let Some(model) = models
+        .iter_mut()
+        .find(|model| string(model, "name") == opening.request.as_str())
+    else {
+        models.push(json!({"name": opening.request}));
+        announce_shell(opening, warnings);
+        return;
+    };
+    // The loader reads `deployments` omitted, not empty, for a model a pair
+    // opens; an empty list is what a model dropped as an unused combo carries.
+    let empty = model
+        .get("deployments")
+        .is_some_and(|deployments| deployments.as_array().is_some_and(Vec::is_empty));
+    if empty {
+        if let Some(table) = model.as_object_mut() {
+            table.remove("deployments");
+        }
+        announce_shell(opening, warnings);
+    }
+}
+
+/// Names what the import kept and why: the pair an operator declared is now
+/// the only thing that answers this request name.
+fn announce_shell(opening: &PairOpening, warnings: &mut Vec<String>) {
+    warnings.push(format!(
+        "model {}: kept as a pair-opened shell; model upgrade {} -> {} opens {}",
+        opening.request,
+        opening.request,
+        opening.supply,
+        opening.legs.join(", ")
+    ));
+}
+
+/// Keeps the request rows upgrade pairs still open for the names `removed`
+/// would take away, and reports each one. A pair is that name's whole supply,
+/// so the row stays as the legless shell the loader allows beside it, with its
+/// aliases, and the name leaves `removed`. A name an operator's drop list or
+/// the sweep named is not kept: a declared removal stands, and its pair leaves
+/// with it in `drop_unserving_upgrades`.
+fn keep_pair_opened_shells(
+    config: &mut Value,
+    removed: &mut Vec<String>,
+    declared: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    for name in removed.clone() {
+        if declared.contains(&name) {
+            continue;
+        }
+        let Some(opening) = pair_openings(config)
+            .into_iter()
+            .find(|opening| opening.request == name)
+        else {
+            continue;
+        };
+        keep_pair_opened_name(config, &opening, warnings);
+        removed.retain(|kept| *kept != name);
+    }
+}
+
 /// Leaves out an overlay `[[model_upgrades]]` pair whose request or supply
 /// model, or whose named supply leg, is not in the result, and says so. A
 /// pair whose models both exist stays, so configuration validation keeps
-/// rejecting a reverse or cross-family substitution.
-fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
-    let names: HashSet<String> = array(config, "models")
+/// rejecting a reverse or cross-family substitution. A pair the result can
+/// serve first keeps its request name as a legless model row: without that
+/// row the loader refuses the pair, so the name a buyer calls today would
+/// stop resolving after the cutover.
+fn drop_unserving_upgrades(
+    config: &mut Value,
+    declared: &HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let mut names: HashSet<String> = array(config, "models")
         .iter()
         .map(|model| string(model, "name").to_owned())
         .collect();
@@ -260,6 +406,14 @@ fn drop_unserving_upgrades(config: &mut Value, warnings: &mut Vec<String>) {
         .flat_map(|model| array(model, "deployments").iter())
         .map(|deployment| string(deployment, "id").to_owned())
         .collect();
+    let openings = pair_openings(config);
+    for opening in &openings {
+        if names.contains(&opening.request) || declared.contains(&opening.request) {
+            continue;
+        }
+        keep_pair_opened_name(config, opening, warnings);
+        names.insert(opening.request.clone());
+    }
     let Some(upgrades) = config
         .get_mut("model_upgrades")
         .and_then(Value::as_array_mut)
@@ -3149,6 +3303,10 @@ pub fn import_with_options(
     // same list: a route this list parked is intentionally absent, not a route
     // regeneration lost, so the guard neither restores it nor reports it.
     let mut emptied = drop_parked_legs(&mut config, &parked, &mut warnings)?;
+    // A name an upgrade pair opens stays even when parking removed its last
+    // leg: the pair answers it, so it is a route, not a model the list took
+    // away, and it must not be carried into `dead` with the parked legs.
+    keep_pair_opened_shells(&mut config, &mut emptied, &dead, &mut warnings);
     for name in &emptied {
         dead.insert(name.clone());
     }
@@ -3162,7 +3320,7 @@ pub fn import_with_options(
             &mut warnings,
         )?;
     }
-    emptied.extend(drop_unserving_parts(&mut config, &mut warnings));
+    emptied.extend(drop_unserving_parts(&mut config, &dead, &mut warnings));
     if !emptied.is_empty() {
         // A model without a leg fails validation; the same cleanup that
         // handles user-approved drops removes it everywhere. Its aliases
@@ -3205,9 +3363,12 @@ pub fn import_with_options(
                 }
             }
         }
-        // A pair naming a model that just left goes with it.
-        drop_unserving_upgrades(&mut config, &mut warnings);
     }
+    // A pair naming a model that just left goes with it. Always: a pair that
+    // opens a name the result dropped (rather than kept as a shell) fails
+    // validation, and this pass is what leaves it out. It runs even when
+    // nothing was emptied, because a kept shell is not a removal.
+    drop_unserving_upgrades(&mut config, &dead, &mut warnings);
     if config["models"]
         .as_array()
         .is_none_or(|models| models.is_empty())
