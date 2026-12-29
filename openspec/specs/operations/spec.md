@@ -1195,17 +1195,29 @@ alias that another model in the candidate already answers to SHALL NOT be
 written: the export owns that spelling, so the importer SHALL leave the alias
 out, or leave the whole model out when the clash is its name, and warn with the
 model, the spelling and the owning model. Ownership SHALL be judged against the
-models the identity cleanup leaves, not the candidate before that cleanup: a
-model whose every leg conflicts with its own name leaves with its aliases, so a
-spelling it no longer answers to SHALL NOT block a restore. A spelling the
-output transfers to another model SHALL keep the served key restriction: when
-the served model states `allowed_keys` and its new owner states none or a set
-that is not a subset of them, the import SHALL fail and write nothing.
+models the identity cleanup leaves plus the models the restore gives an eligible
+free route, not the candidate before that cleanup: a model whose every leg
+conflicts with its own name leaves with its aliases, so a spelling it no longer
+answers to SHALL NOT block a restore, and a model the restore recovers keeps the
+spellings it answers to. A model whose own name another model already answers to
+SHALL NOT count as recovered, because the restore leaves it out and its aliases
+leave with it.
+
+A spelling the output transfers to another model SHALL keep the served key
+restriction: when the served model states `allowed_keys` and its new owner states
+none or a set that is not a subset of them, the import SHALL fail and write
+nothing. The served restrictions SHALL be stated on every candidate row that
+answers to a served name before any transfer is judged, so the verdict SHALL NOT
+depend on the order the served models are listed. The check SHALL cover every
+served alias of a model that is left out because its name is taken.
+
 A restored model whose free route is proved same-version only by an alias
 the export owns SHALL be refused rather than written, because the next scheduled
 run reads that output as its trusted copy and would no longer recognize the
 route; a route the model name or an alias that stays still matches SHALL be
-restored and keep the free lane across that round trip.
+restored and keep the free lane across that round trip. A route the candidate or
+the site overlay already supplies on every run SHALL NOT depend on the alias and
+SHALL NOT trigger that refusal.
 
 #### Scenario: A colliding spelling stays with the export
 
@@ -1222,12 +1234,36 @@ identity-conflicting leg, so the cleanup removes it and its alias
 THEN the spelling it no longer answers to does not block restoration, and the
 trusted model, its aliases and its free route come back.
 
+#### Scenario: A recovered model keeps its spelling
+
+WHEN the candidate model that answers to a trusted spelling as an alias has only
+identity-conflicting legs, and the restore gives that same model an eligible
+served free route
+THEN the model survives the cleanup with its export aliases, no other model is
+written with a spelling it keeps, and the output loads with exactly one owner.
+
 #### Scenario: Key restriction follows a transferred spelling
 
 WHEN a trusted model name or alias moves to a model whose `allowed_keys` are
 absent or wider than the served copy
 THEN the import fails with the spelling and the new owner named and writes no
 serving configuration; an equal or narrower set passes.
+
+#### Scenario: The key restriction verdict does not depend on model order
+
+WHEN two served models state the same `allowed_keys`, one served alias moves to
+the other model, and neither candidate row states the restriction
+THEN both orders of the served model list pass and the new owner keeps the
+served restriction, while a final owner that is unrestricted or wider still
+fails.
+
+#### Scenario: Aliases of a taken model name keep their restriction
+
+WHEN another model already answers to the served model name, so the restore
+leaves the whole model out, and the export transfers one of its served aliases
+to a model with no restriction or a wider one
+THEN the import fails with the alias and the new owner named and writes no
+serving configuration.
 
 #### Scenario: The only same-version evidence is not left behind
 
@@ -1236,6 +1272,13 @@ owns
 THEN the import fails instead of writing an output whose next regeneration would
 stop recognizing the route, and a route whose match is the model name or an alias
 that stays survives a second regeneration with the same export.
+
+#### Scenario: A supplied route needs no alias evidence
+
+WHEN the site overlay already supplies the same eligible free route for the
+model on every run
+THEN the import does not refuse it for an alias the export owns, and a second
+regeneration with the same overlay keeps the free lane.
 
 #### Scenario: Lost approved free route survives regeneration
 

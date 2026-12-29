@@ -2554,20 +2554,8 @@ fn recovered_model_export() -> String {
     .to_owned()
 }
 
-/// Which of the follow-up regressions this commit proves red first. The others
-/// return early so the run reports the focused failure; the fix commit removes
-/// this gate and runs all of them.
-const RED_FOCUS: &str = "security";
-
-fn focused(only: &str) -> bool {
-    RED_FOCUS == "all" || RED_FOCUS == only
-}
-
 #[test]
 fn an_alias_of_a_model_the_restore_recovers_is_not_restored_twice() {
-    if !focused("duplicate") {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(
         dir.path(),
@@ -2675,9 +2663,6 @@ key = "env:TRUSTED_CFP_KEY"
 
 #[test]
 fn a_safe_spelling_transfer_does_not_depend_on_the_trusted_model_order() {
-    if !focused("order") {
-        return;
-    }
     for beta_first in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let trusted = write(
@@ -2755,9 +2740,6 @@ priority = 0
 
 #[test]
 fn an_overlay_supplied_route_needs_no_alias_evidence() {
-    if !focused("overlay") {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(
         dir.path(),
@@ -2806,9 +2788,6 @@ fn all_spellings_taken_by_candidate_export() -> String {
 
 #[test]
 fn aliases_transferred_with_a_taken_model_name_keep_their_restriction() {
-    if !focused("security") {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(
         dir.path(),
