@@ -1061,16 +1061,37 @@ fn final_model_has_free_route(
         })
 }
 
-/// Every spelling the config already answers to, its model name or one of its
-/// aliases, with the model that owns it. llmux keeps names and aliases in one
-/// global table, so a restore that reuses another model's spelling fails
-/// validation and stops the whole regeneration.
+/// Whether the model still answers to its name and aliases in the written
+/// config. The identity cleanup runs after this stage and removes the legs that
+/// conflict with the model's own name, then drops a model left without any and
+/// its aliases with it. A model already emptied here (by the parked list) leaves
+/// the same way. Ownership has to read the survivors, not the candidate this
+/// stage still sees, or a claim that is about to disappear blocks a spelling
+/// the export does not own.
+fn survives_identity_cleanup(model: &Value) -> bool {
+    let Some(deployments) = model["deployments"].as_array() else {
+        return false;
+    };
+    let name = model["name"].as_str().unwrap_or_default();
+    deployments.iter().any(|deployment| {
+        let upstream = deployment["upstream_model"].as_str().unwrap_or_default();
+        llmux_config::model_identity_conflict(name, upstream).is_none()
+    })
+}
+
+/// Every spelling the config will still answer to once the identity cleanup has
+/// run, its model name or one of its aliases, with the model that owns it. llmux
+/// keeps names and aliases in one global table, so a restore that reuses another
+/// model's spelling fails validation and stops the whole regeneration.
 fn spelling_owners(config: &Value) -> HashMap<String, String> {
     let mut owners = HashMap::new();
     for model in config["models"].as_array().into_iter().flatten() {
         let Some(name) = model["name"].as_str() else {
             continue;
         };
+        if !survives_identity_cleanup(model) {
+            continue;
+        }
         owners.insert(name.to_owned(), name.to_owned());
         for alias in model["aliases"].as_array().into_iter().flatten() {
             if let Some(alias) = alias.as_str() {
@@ -1079,6 +1100,76 @@ fn spelling_owners(config: &Value) -> HashMap<String, String> {
         }
     }
     owners
+}
+
+/// Refuses a spelling transfer that would widen who may use it. A name or alias
+/// this stage leaves to the export answers to the model that owns it now, and
+/// the request path reads that owner's `allowed_keys`. A served model that
+/// restricted its keys therefore keeps them only when its new owner states a
+/// subset; an absent or wider set lets gateway keys the served copy kept out
+/// reach the spelling, and [`verify_trusted_routes`] cannot refuse it because
+/// the served model is no longer in the patched config to compare.
+fn ensure_transfer_keeps_restrictions(
+    config: &Value,
+    model: &str,
+    kind: &str,
+    spelling: &str,
+    owner: &str,
+    raw_model: &Value,
+) -> Result<(), String> {
+    let Some(owner_model) = config["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|current| current["name"].as_str() == Some(owner))
+    else {
+        return Ok(());
+    };
+    if allowed_keys_within(owner_model, raw_model) {
+        return Ok(());
+    }
+    Err(format!(
+        "model {model}: trusted {kind} {spelling} now names model {owner}, whose allowed_keys are wider than the served copy; refusing to write regressed config"
+    ))
+}
+
+/// Refuses a restored model whose free route is proven same-version only by an
+/// alias this stage leaves out. The scheduled run reads the written output as its
+/// next trusted copy, and that copy knows the model name plus the aliases that
+/// stayed. A route whose only match was a spelling the export owns is invisible
+/// to the next run, which then drops the free lane and only warns, so leaving it
+/// out is a loss no later stage refuses. A route the model name or a kept alias
+/// still matches is restored and survives the round trip.
+fn ensure_route_evidence_survives(
+    model: &str,
+    aliases: &[String],
+    restorable: &[String],
+    routes: &[Value],
+) -> Result<(), String> {
+    let mut surviving = vec![model.to_owned()];
+    surviving.extend(restorable.iter().cloned());
+    for route in routes {
+        let upstream = route["upstream_model"].as_str().unwrap_or_default();
+        if same_version(upstream, &surviving) {
+            continue;
+        }
+        let leaf = normalized_leaf(upstream);
+        let mut omitted: Vec<&str> = Vec::new();
+        for alias in aliases {
+            if restorable.iter().any(|kept| kept == alias) {
+                continue;
+            }
+            if normalized_leaf(alias) == leaf {
+                omitted.push(alias.as_str());
+            }
+        }
+        return Err(format!(
+            "model {model}: trusted alias {} is the only same-version match for free route {}; leaving it out would lose the route on the next regeneration; refusing to write regressed config",
+            omitted.join(", "),
+            route["id"].as_str().unwrap_or_default()
+        ));
+    }
+    Ok(())
 }
 
 /// Restores the trusted same-version free routes regeneration lost, except a
@@ -1096,6 +1187,11 @@ fn spelling_owners(config: &Value) -> HashMap<String, String> {
 /// trusted model whose name another model answers to is not cloned: the export
 /// owns that spelling, and writing both would fail validation instead of
 /// shipping. Both cases warn with the spelling left out, so the log names it.
+/// Ownership reads the models the identity cleanup leaves, so a claim that leaves
+/// with a discarded model does not block the restore. A spelling that moves to
+/// another model is refused when the new owner states no key restriction or a
+/// wider one, and a restored model is refused when the alias left out is the only
+/// same-version evidence its free route has.
 pub(super) fn restore_free_routes(
     config: &mut Value,
     trusted: &TrustedConfig,
@@ -1111,12 +1207,21 @@ pub(super) fn restore_free_routes(
         if dead.contains(&name) {
             continue;
         }
+        let raw_model = &trusted.raw["models"][index];
         // A cloned model takes its own name, so a name another model already
         // answers to cannot be restored: dropping an alias would not settle it.
         let taken = owners
             .get(&name)
             .filter(|owner| owner.as_str() != name.as_str());
         if let Some(owner) = taken {
+            ensure_transfer_keeps_restrictions(
+                config,
+                &name,
+                "model name",
+                &name,
+                owner.as_str(),
+                raw_model,
+            )?;
             warnings.push(format!(
                 "model {name}: trusted model name {name} already names model {owner}; not restored"
             ));
@@ -1128,6 +1233,25 @@ pub(super) fn restore_free_routes(
             .map(|alias| alias.to_string())
             .filter(|alias| !dead.contains(alias))
             .collect();
+        // The export hands the spelling the served copy restricted to a model
+        // that states no restriction or a wider one, whether or not a free
+        // route repairs this model, so the check runs on every transferred
+        // spelling before the route set is known.
+        for alias in &aliases {
+            let taken = owners
+                .get(alias)
+                .filter(|owner| owner.as_str() != name.as_str());
+            if let Some(owner) = taken {
+                ensure_transfer_keeps_restrictions(
+                    config,
+                    &name,
+                    "alias",
+                    alias,
+                    owner.as_str(),
+                    raw_model,
+                )?;
+            }
+        }
         let mut names = vec![name.clone()];
         names.extend(aliases.iter().cloned());
         let candidates = trusted_route_candidates(trusted, index, &names, now)?;
@@ -1150,7 +1274,7 @@ pub(super) fn restore_free_routes(
             routes.push(route.clone());
         }
         if routes.is_empty() {
-            state_missing_allowed_keys_on_model(config, &trusted.raw["models"][index], &name);
+            state_missing_allowed_keys_on_model(config, raw_model, &name);
             continue;
         }
         copy_missing_credentials(config, trusted, &routes, warnings)?;
@@ -1170,7 +1294,10 @@ pub(super) fn restore_free_routes(
             }
             restorable.push(alias.clone());
         }
-        let raw_model = &trusted.raw["models"][index];
+        // The aliases this stage leaves out are evidence only the next run can
+        // miss, so a route that needs one is refused before it is written without
+        // it.
+        ensure_route_evidence_survives(&name, &aliases, &restorable, &routes)?;
         merge_routes(config, raw_model, &name, &restorable, &routes, warnings)?;
         for alias in &restorable {
             owners.insert(alias.clone(), name.clone());

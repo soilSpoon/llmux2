@@ -2248,20 +2248,8 @@ fn alias_on_a_discarded_candidate() -> String {
     .to_owned()
 }
 
-/// Which of the three regressions this commit proves red first. The others
-/// return early so the run reports the focused failure; the fix commit removes
-/// this gate and runs all three.
-const RED_FOCUS: &str = "evidence";
-
-fn focused(only: &str) -> bool {
-    RED_FOCUS == "all" || RED_FOCUS == only
-}
-
 #[test]
 fn an_alias_on_a_model_the_identity_cleanup_discards_does_not_block_restoration() {
-    if !focused("ownership") {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(dir.path(), "trusted.toml", alias_taken_trusted_config());
     let output_path = dir.path().join("out.toml");
@@ -2315,9 +2303,6 @@ fn restricted_alias_taken_trusted_config() -> String {
 
 #[test]
 fn a_trusted_alias_moving_to_an_unrestricted_model_is_refused() {
-    if !focused("keys") {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(
         dir.path(),
@@ -2438,9 +2423,6 @@ fn preview_alias_owned_by_candidate_export() -> String {
 
 #[test]
 fn an_alias_that_is_the_only_same_version_evidence_is_not_left_out() {
-    if !focused("evidence") {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(
         dir.path(),

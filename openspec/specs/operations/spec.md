@@ -1190,6 +1190,53 @@ or a parked supply SHALL NOT count as a lost route. Repeated
 regeneration using the previous output as the next trusted config SHALL be
 byte-for-byte idempotent.
 
+Model names and aliases share one global spelling space. A trusted model name or
+alias that another model in the candidate already answers to SHALL NOT be
+written: the export owns that spelling, so the importer SHALL leave the alias
+out, or leave the whole model out when the clash is its name, and warn with the
+model, the spelling and the owning model. Ownership SHALL be judged against the
+models the identity cleanup leaves, not the candidate before that cleanup: a
+model whose every leg conflicts with its own name leaves with its aliases, so a
+spelling it no longer answers to SHALL NOT block a restore. A spelling the
+output transfers to another model SHALL keep the served key restriction: when
+the served model states `allowed_keys` and its new owner states none or a set
+that is not a subset of them, the import SHALL fail and write nothing.
+A restored model whose free route is proved same-version only by an alias
+the export owns SHALL be refused rather than written, because the next scheduled
+run reads that output as its trusted copy and would no longer recognize the
+route; a route the model name or an alias that stays still matches SHALL be
+restored and keep the free lane across that round trip.
+
+#### Scenario: A colliding spelling stays with the export
+
+WHEN an exported model name or alias already answers to a trusted model name or
+alias
+THEN the importer leaves that alias out, or the whole model out when its name
+clashes, warns with the model, spelling and owner, and restores the remaining
+served aliases and free routes.
+
+#### Scenario: A discarded owner does not block the restore
+
+WHEN the model that answered to a trusted spelling loses its only
+identity-conflicting leg, so the cleanup removes it and its alias
+THEN the spelling it no longer answers to does not block restoration, and the
+trusted model, its aliases and its free route come back.
+
+#### Scenario: Key restriction follows a transferred spelling
+
+WHEN a trusted model name or alias moves to a model whose `allowed_keys` are
+absent or wider than the served copy
+THEN the import fails with the spelling and the new owner named and writes no
+serving configuration; an equal or narrower set passes.
+
+#### Scenario: The only same-version evidence is not left behind
+
+WHEN the only same-version match of a restored free route is an alias the export
+owns
+THEN the import fails instead of writing an output whose next regeneration would
+stop recognizing the route, and a route whose match is the model name or an alias
+that stays survives a second regeneration with the same export.
+
 #### Scenario: Lost approved free route survives regeneration
 
 WHEN the running config serves `claude-haiku-5.5` through an unexpired free
