@@ -333,6 +333,52 @@ fn deployment_supply_matches(current: &Value, trusted: &Value) -> bool {
         && fallback_of(current) == fallback_of(trusted)
 }
 
+/// The value a row states for a header name, matched without case.
+fn stated_header<'a>(row: &'a Value, name: &str) -> Option<&'a Value> {
+    row["headers"]
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+/// The same variant of a supply: the class both rows state and the headers the
+/// copy states with another value. One credential may serve a billed and a free
+/// lane with one upstream and address, and two free lanes may differ only by
+/// headers, which `deployment_identity` tells apart, so a supply match alone
+/// does not name the carried leg. A row that states no class is not yet another
+/// variant, because a declared site rule may own the class after the patch; a
+/// header the row does not state at all is not a difference either, because the
+/// carried repair completes it.
+fn deployment_variant_matches(current: &Value, trusted: &Value) -> bool {
+    if let (Some(current), Some(trusted)) = (
+        current.get("billing").and_then(Value::as_str),
+        trusted.get("billing").and_then(Value::as_str),
+    ) {
+        if current != trusted {
+            return false;
+        }
+    }
+    !trusted["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(name, value)| stated_header(current, name).is_some_and(|stated| stated != value))
+}
+
+/// Two rows that state the same leg apart from where regeneration placed it: an
+/// ambiguity between these is no ambiguity at all.
+fn same_placement(left: &Value, right: &Value) -> bool {
+    let mut stripped: [Value; 2] = [left.clone(), right.clone()];
+    for row in &mut stripped {
+        if let Some(object) = row.as_object_mut() {
+            object.remove("id");
+            object.remove("priority");
+        }
+    }
+    stripped[0] == stripped[1]
+}
+
 /// An elapsed free window is the site's declared expiry only when the row that
 /// states it is the served leg. Regeneration numbers ids by position, so a route
 /// that left the export can leave its id to another supply; the stranger's
@@ -344,18 +390,62 @@ fn served_leg_holds_the_expiry(config: &Value, route: &Value) -> bool {
         .is_some_and(|current| deployment_supply_matches(current, route))
 }
 
-/// The candidate leg that still carries this trusted route's supply: the same
-/// upstream model, credential and address under that model. An id is not
-/// enough — a leg that left the export can leave its id to another supply — so
-/// the row itself is returned: its caller repairs and judges that supply under
-/// the id regeneration wrote, not under the id the served copy states.
-fn route_carried<'a>(config: &'a Value, model: &str, route: &Value) -> Option<&'a Value> {
-    config["models"]
+/// The candidate leg that still carries this trusted route: the same upstream
+/// model, credential and address under that model. An id is not enough — a leg
+/// that left the export can leave its id to another supply, and one credential
+/// can serve a billed and a free lane with one upstream and address — so the
+/// row itself is returned: its caller repairs and judges that supply under the
+/// id regeneration wrote, not under the id the served copy states.
+///
+/// The variant decides *which* supply match is the leg, never whether the leg is
+/// judged: a leg whose class or header the candidate states differently is still
+/// the same supply, and skipping it would turn a header regression into the
+/// retirement tolerance the verify stage exists to withhold. So a supply match
+/// whose variant also matches is preferred, the served id breaks a tie among
+/// those, and only an ambiguity between whole rows leaves the route unrepaired.
+fn route_carried<'a>(
+    config: &'a Value,
+    model: &str,
+    route: &Value,
+    warnings: &mut Vec<String>,
+) -> Option<&'a Value> {
+    let supply: Vec<&Value> = config["models"]
         .as_array()?
         .iter()
         .filter(|model_row| model_row["name"].as_str() == Some(model))
         .flat_map(|model_row| model_row["deployments"].as_array().into_iter().flatten())
-        .find(|deployment| deployment_supply_matches(deployment, route))
+        .filter(|deployment| deployment_supply_matches(deployment, route))
+        .collect();
+    let variant: Vec<&Value> = supply
+        .iter()
+        .copied()
+        .filter(|deployment| deployment_variant_matches(deployment, route))
+        .collect();
+    let matches = if variant.is_empty() {
+        &supply
+    } else {
+        &variant
+    };
+    let served_id = route["id"].as_str();
+    if let Some(served) = matches
+        .iter()
+        .copied()
+        .find(|deployment| served_id.is_some_and(|id| deployment["id"].as_str() == Some(id)))
+    {
+        return Some(served);
+    }
+    let first = matches.first().copied()?;
+    if matches.len() == 1 || matches.iter().all(|other| same_placement(first, other)) {
+        return Some(first);
+    }
+    // Two lanes the rows cannot tell apart are not one leg: repairing one of them
+    // would state this route's headers on a lane that may be another's.
+    warnings.push(format!(
+        "trusted free route {} on model {model}: {} carried legs could be it; left unrepaired instead of repairing one of them",
+        served_id.unwrap_or_default(),
+        matches.len()
+    ));
+    None
 }
 
 fn credential_stopped(config: &Value, deployment: &Value) -> bool {
@@ -968,12 +1058,7 @@ fn verify_trusted_headers(current: &Value, trusted: &Value, id: &str) -> Result<
         return Ok(());
     }
     for (name, value) in trusted_headers {
-        let current = current["headers"].as_object().and_then(|headers| {
-            headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value)
-        });
+        let current = stated_header(current, name);
         if current != Some(value) {
             return Err(format!(
                 "trusted free route {id} header {name} conflicts with regenerated route; refusing to write regressed config"
@@ -1147,6 +1232,7 @@ pub(super) fn restore_free_routes(
         names.extend(aliases.iter().cloned());
         let candidates = trusted_route_candidates(trusted, index, &names, now)?;
         let mut routes = Vec::new();
+        let mut carried_routes = Vec::new();
         let mut repaired = false;
         for route in candidates.iter().copied() {
             let credential = route["credential"].as_str();
@@ -1165,7 +1251,7 @@ pub(super) fn restore_free_routes(
             let mut route = route.clone();
             let mut carried = false;
             if credential.is_some_and(|id| retired.contains(id)) {
-                let Some(current) = route_carried(config, &name, &route) else {
+                let Some(current) = route_carried(config, &name, &route, warnings) else {
                     continue;
                 };
                 carried = true;
@@ -1182,31 +1268,40 @@ pub(super) fn restore_free_routes(
                 // headers in place leaves the order the export wrote, while the
                 // restore path would place it by the served copy's priority.
                 complete_carried_headers(config, &name, &route)?;
+                carried_routes.push(route);
                 repaired = true;
                 continue;
             }
             routes.push(route);
         }
-        if routes.is_empty() {
-            if repaired {
-                // The model keeps the aliases and key restrictions the served
-                // copy states even when every route it offers was carried and
-                // repaired in place.
-                merge_routes(
-                    config,
-                    &trusted.raw["models"][index],
-                    &name,
-                    &aliases,
-                    &[],
-                    warnings,
-                )?;
-            } else {
-                state_missing_allowed_keys_on_model(config, &trusted.raw["models"][index], &name);
-            }
+        if routes.is_empty() && !repaired {
+            state_missing_allowed_keys_on_model(config, &trusted.raw["models"][index], &name);
             continue;
         }
-        copy_missing_credentials(config, trusted, &routes, warnings)?;
-        copy_missing_shared_quotas(config, trusted, &routes)?;
+        // A carried route is repaired in place, but it still draws on the
+        // retired credential and its quota: the rows it binds must exist in the
+        // copy, exactly as the rows of a restored route must.
+        let traveling: Vec<Value> = routes
+            .iter()
+            .chain(carried_routes.iter())
+            .cloned()
+            .collect();
+        copy_missing_credentials(config, trusted, &traveling, warnings)?;
+        copy_missing_shared_quotas(config, trusted, &traveling)?;
+        if routes.is_empty() {
+            // The model keeps the aliases and key restrictions the served copy
+            // states even when every route it offers was carried and repaired
+            // in place.
+            merge_routes(
+                config,
+                &trusted.raw["models"][index],
+                &name,
+                &aliases,
+                &[],
+                warnings,
+            )?;
+            continue;
+        }
         merge_routes(
             config,
             &trusted.raw["models"][index],
@@ -1308,7 +1403,7 @@ pub(super) fn verify_trusted_routes(
             // the served copy's id may name another supply here.
             let mut route = route.clone();
             if credential.is_some_and(|id| retired.contains(id)) {
-                let Some(current) = route_carried(config, &name, &route) else {
+                let Some(current) = route_carried(config, &name, &route, warnings) else {
                     continue;
                 };
                 route["id"] = current["id"].clone();

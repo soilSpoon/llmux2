@@ -376,6 +376,19 @@ billing = "free"
 x-deepai-session = "env:STALE_DEEPAI_SESSION"
 "#;
 
+fn served_billing(config: &Path, id: &str) -> Option<String> {
+    let document: toml::Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    document["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .find(|deployment| deployment["id"].as_str() == Some(id))
+        .and_then(|deployment| deployment.get("billing"))
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+}
+
 fn served_header(config: &Path, id: &str, header: &str) -> Option<String> {
     let document: toml::Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
     document["models"]
@@ -639,4 +652,264 @@ fn a_retired_route_under_a_new_id_keeps_its_headers() {
         "the repair shook the regenerated lane order: {}",
         fs::read_to_string(&candidate).unwrap()
     );
+}
+
+/// One credential serves a billed and a free lane on the same upstream and
+/// address, and the billed lane holds the id the served copy gave the free
+/// route. The id is then not what identifies the carried leg: the billing class
+/// does, so the free lane is repaired and the billed sibling is left alone.
+const OVERLAY_BILLED_AND_FREE_SIBLINGS: &str = r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "billed"
+priority = 0
+
+[[models.deployments]]
+id = "claude-haiku-5.5-1"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 1
+"#;
+
+#[test]
+fn a_retired_credential_keeps_billed_and_free_siblings_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_with_headers());
+    let overlay = write(dir.path(), "site.toml", OVERLAY_BILLED_AND_FREE_SIBLINGS);
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let candidate = dir.path().join("out.toml");
+    let mut extra = retired_args(&retired_path);
+    extra.insert(0, PathBuf::from("--overlay"));
+    extra.insert(1, overlay);
+    let output = run_import(dir.path(), &trusted, &candidate, &extra);
+    assert_success(&output);
+
+    // The classes are routing behavior, not decoration: the carried repair must
+    // not read the billed sibling as the free route and must not move a class.
+    assert_eq!(
+        served_billing(&candidate, "deepai-claude-haiku-5-5").as_deref(),
+        Some("billed"),
+        "the billed sibling lost its class: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    assert_eq!(
+        served_billing(&candidate, "claude-haiku-5.5-1").as_deref(),
+        Some("free"),
+        "the free lane lost its class: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    // The completion lands on the free lane, and the billed sibling keeps the
+    // headers it states (none).
+    assert_eq!(
+        served_header(&candidate, "claude-haiku-5.5-1", "x-deepai-session").as_deref(),
+        Some("env:TRUSTED_DEEPAI_SESSION"),
+        "the free lane under the retired credential lost its completed header: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    assert_eq!(
+        served_header(&candidate, "deepai-claude-haiku-5-5", "x-deepai-session"),
+        None,
+        "the served header landed on the billed sibling that holds the served id: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    let verified = run_verify(
+        dir.path(),
+        &trusted,
+        &candidate,
+        &retired_args(&retired_path),
+    );
+    assert_success(&verified);
+}
+
+/// Two free lanes share one credential, upstream and address, and differ only
+/// by the header each states: the importer's deployment identity tells lanes
+/// apart by headers, so each trusted route must be judged by its own lane
+/// instead of by the first row that shares its supply.
+const TRUSTED_TWO_HEADER_LANES: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+aliases = ["haiku-5.5"]
+
+[[models.deployments]]
+id = "claude-haiku-5.5-0"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+
+[models.deployments.headers]
+x-deepai-session = "env:TRUSTED_DEEPAI_SESSION"
+
+[[models.deployments]]
+id = "claude-haiku-5.5-1"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 1
+
+[models.deployments.headers]
+x-deepai-session = "env:TRUSTED_DEEPAI_SESSION_SECOND"
+"#;
+
+const OVERLAY_TWO_HEADER_LANES: &str = r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "claude-haiku-5.5-0"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+
+[models.deployments.headers]
+x-deepai-session = "env:TRUSTED_DEEPAI_SESSION"
+
+[[models.deployments]]
+id = "claude-haiku-5.5-1"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 1
+
+[models.deployments.headers]
+x-deepai-session = "env:TRUSTED_DEEPAI_SESSION_SECOND"
+"#;
+
+#[test]
+fn a_retired_credential_keeps_two_free_lanes_apart_by_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", TRUSTED_TWO_HEADER_LANES);
+    let overlay = write(dir.path(), "site.toml", OVERLAY_TWO_HEADER_LANES);
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let candidate = dir.path().join("out.toml");
+    let mut extra = retired_args(&retired_path);
+    extra.insert(0, PathBuf::from("--overlay"));
+    extra.insert(1, overlay);
+    let output = run_import(dir.path(), &trusted, &candidate, &extra);
+    assert_success(&output);
+
+    // Each lane keeps the header it states: the second trusted route is
+    // compared with its own lane, not with the first row of its supply.
+    assert_eq!(
+        served_header(&candidate, "claude-haiku-5.5-0", "x-deepai-session").as_deref(),
+        Some("env:TRUSTED_DEEPAI_SESSION"),
+        "the first lane lost the header it states: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    assert_eq!(
+        served_header(&candidate, "claude-haiku-5.5-1", "x-deepai-session").as_deref(),
+        Some("env:TRUSTED_DEEPAI_SESSION_SECOND"),
+        "the second lane lost the header it states: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    let verified = run_verify(
+        dir.path(),
+        &trusted,
+        &candidate,
+        &retired_args(&retired_path),
+    );
+    assert_success(&verified);
+}
+
+/// An overlay may keep a retired credential's deployment while the credential
+/// row comes only from the trusted config: a carried route is repaired in
+/// place, but it still draws on that credential, so the row it binds must be
+/// copied as a restored route's row is.
+const OVERLAY_RETAINED_WITHOUT_CREDENTIAL_ROW: &str = r#"[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "site-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+"#;
+
+#[test]
+fn a_retained_retired_route_gets_its_credential_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_with_headers());
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        OVERLAY_RETAINED_WITHOUT_CREDENTIAL_ROW,
+    );
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let candidate = dir.path().join("out.toml");
+    let mut extra = retired_args(&retired_path);
+    extra.insert(0, PathBuf::from("--overlay"));
+    extra.insert(1, overlay);
+    let output = run_import(dir.path(), &trusted, &candidate, &extra);
+    assert_success(&output);
+
+    // The candidate carries the retained leg and the credential row it binds.
+    let inventory = ConfigInventory::load(&candidate).unwrap();
+    assert!(
+        route_ids(&inventory).contains(&"site-haiku-5-5".to_owned()),
+        "the retained route left the candidate: {:?}",
+        route_ids(&inventory)
+    );
+    assert!(
+        serves_credential(&inventory, "deepai-free"),
+        "the retained route references a credential the candidate does not carry: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    assert_eq!(
+        served_header(&candidate, "site-haiku-5-5", "x-deepai-session").as_deref(),
+        Some("env:TRUSTED_DEEPAI_SESSION"),
+        "the retained route lost its completed header: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    let verified = run_verify(
+        dir.path(),
+        &trusted,
+        &candidate,
+        &retired_args(&retired_path),
+    );
+    assert_success(&verified);
 }
