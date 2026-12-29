@@ -45,7 +45,8 @@ pub fn write_xplabs_free_variant_evidence(
 }
 
 use llmux_config::{
-    model_identity_conflict, parked_legs::ParkedLegs, snapshot_retarget, ConfigInventory,
+    model_identity_conflict, parked_legs::ParkedLegs, retire_credentials::RetireCredentials,
+    snapshot_retarget, ConfigInventory,
 };
 
 /// Removes every leg whose upstream is not the model it is filed under, and
@@ -364,6 +365,14 @@ pub struct ImportOptions<'a> {
     /// gate would have to compare. An entry that cannot name one supply stops
     /// the import instead of dropping supply the list did not review.
     pub parked_legs: Option<&'a Path>,
+    /// TOML list of retired credentials (see `llmux_config::retire_credentials`):
+    /// reviewed entries naming the credential whose whole supply the site is
+    /// retiring, a reason and an evidence date. The trusted-config guard does
+    /// not restore a free route or credential row the input no longer carries
+    /// under a listed credential, and does not count that absence as a lost
+    /// route; a route the input still carries stays. One entry explains the
+    /// whole supply, however many legs draw on it.
+    pub retire_credentials: Option<&'a Path>,
     /// Trusted active configuration from the running slot. When regeneration
     /// loses a model whose trusted config carries eligible same-version free
     /// routes, those routes and aliases are restored, and a row the candidate
@@ -1850,6 +1859,7 @@ pub fn verify_trusted_config(
     secrets_dir: &Path,
     parked_legs: Option<&Path>,
     exclude_models: Option<&Path>,
+    retire_credentials: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let text = fs::read_to_string(config)
         .map_err(|e| format!("could not read --verify-trusted {}: {e}", config.display()))?;
@@ -1867,6 +1877,10 @@ pub fn verify_trusted_config(
         Some(path) => ParkedLegs::load(path)?,
         None => ParkedLegs::default(),
     };
+    let retired = match retire_credentials {
+        Some(path) => RetireCredentials::load(path)?,
+        None => RetireCredentials::default(),
+    };
     let mut warnings = Vec::new();
     let Some(trusted) = regen_guard::load(trusted_config, secrets_dir, &mut warnings)? else {
         warnings.push(format!(
@@ -1875,7 +1889,14 @@ pub fn verify_trusted_config(
         ));
         return Ok(warnings);
     };
-    regen_guard::verify_trusted_routes(&final_config, &trusted, &dead, &parked, &mut warnings)?;
+    regen_guard::verify_trusted_routes(
+        &final_config,
+        &trusted,
+        &dead,
+        &parked,
+        &retired,
+        &mut warnings,
+    )?;
     Ok(warnings)
 }
 
@@ -1895,6 +1916,10 @@ pub fn import_with_options(
     let parked = match options.parked_legs {
         Some(path) => ParkedLegs::load(path)?,
         None => ParkedLegs::default(),
+    };
+    let retired = match options.retire_credentials {
+        Some(path) => RetireCredentials::load(path)?,
+        None => RetireCredentials::default(),
     };
     let nous = match (options.nous_state, options.nous_models) {
         (None, None) => None,
@@ -3128,7 +3153,14 @@ pub fn import_with_options(
         dead.insert(name.clone());
     }
     if let Some(trusted) = &trusted {
-        regen_guard::restore_free_routes(&mut config, trusted, &dead, &parked, &mut warnings)?;
+        regen_guard::restore_free_routes(
+            &mut config,
+            trusted,
+            &dead,
+            &parked,
+            &retired,
+            &mut warnings,
+        )?;
     }
     emptied.extend(drop_unserving_parts(&mut config, &mut warnings));
     if !emptied.is_empty() {

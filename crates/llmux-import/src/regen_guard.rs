@@ -1,5 +1,7 @@
 use crate::{approved_drops, overlay_value};
-use llmux_config::{parked_legs::ParkedLegs, ConfigInventory};
+use llmux_config::{
+    parked_legs::ParkedLegs, retire_credentials::RetireCredentials, ConfigInventory,
+};
 use llmux_types::Billing;
 use serde_json::Value;
 use std::{
@@ -331,6 +333,52 @@ fn deployment_supply_matches(current: &Value, trusted: &Value) -> bool {
         && fallback_of(current) == fallback_of(trusted)
 }
 
+/// The value a row states for a header name, matched without case.
+fn stated_header<'a>(row: &'a Value, name: &str) -> Option<&'a Value> {
+    row["headers"]
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+/// The same variant of a supply: the class both rows state and the headers the
+/// copy states with another value. One credential may serve a billed and a free
+/// lane with one upstream and address, and two free lanes may differ only by
+/// headers, which `deployment_identity` tells apart, so a supply match alone
+/// does not name the carried leg. A row that states no class is not yet another
+/// variant, because a declared site rule may own the class after the patch; a
+/// header the row does not state at all is not a difference either, because the
+/// carried repair completes it.
+fn deployment_variant_matches(current: &Value, trusted: &Value) -> bool {
+    if let (Some(current), Some(trusted)) = (
+        current.get("billing").and_then(Value::as_str),
+        trusted.get("billing").and_then(Value::as_str),
+    ) {
+        if current != trusted {
+            return false;
+        }
+    }
+    !trusted["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(name, value)| stated_header(current, name).is_some_and(|stated| stated != value))
+}
+
+/// Two rows that state the same leg apart from where regeneration placed it: an
+/// ambiguity between these is no ambiguity at all.
+fn same_placement(left: &Value, right: &Value) -> bool {
+    let mut stripped: [Value; 2] = [left.clone(), right.clone()];
+    for row in &mut stripped {
+        if let Some(object) = row.as_object_mut() {
+            object.remove("id");
+            object.remove("priority");
+        }
+    }
+    stripped[0] == stripped[1]
+}
+
 /// An elapsed free window is the site's declared expiry only when the row that
 /// states it is the served leg. Regeneration numbers ids by position, so a route
 /// that left the export can leave its id to another supply; the stranger's
@@ -340,6 +388,64 @@ fn served_leg_holds_the_expiry(config: &Value, route: &Value) -> bool {
         .as_str()
         .and_then(|id| final_route_row(config, id))
         .is_some_and(|current| deployment_supply_matches(current, route))
+}
+
+/// The candidate leg that still carries this trusted route: the same upstream
+/// model, credential and address under that model. An id is not enough — a leg
+/// that left the export can leave its id to another supply, and one credential
+/// can serve a billed and a free lane with one upstream and address — so the
+/// row itself is returned: its caller repairs and judges that supply under the
+/// id regeneration wrote, not under the id the served copy states.
+///
+/// The variant decides *which* supply match is the leg, never whether the leg is
+/// judged: a leg whose class or header the candidate states differently is still
+/// the same supply, and skipping it would turn a header regression into the
+/// retirement tolerance the verify stage exists to withhold. So a supply match
+/// whose variant also matches is preferred, the served id breaks a tie among
+/// those, and only an ambiguity between whole rows leaves the route unrepaired.
+fn route_carried<'a>(
+    config: &'a Value,
+    model: &str,
+    route: &Value,
+    warnings: &mut Vec<String>,
+) -> Option<&'a Value> {
+    let supply: Vec<&Value> = config["models"]
+        .as_array()?
+        .iter()
+        .filter(|model_row| model_row["name"].as_str() == Some(model))
+        .flat_map(|model_row| model_row["deployments"].as_array().into_iter().flatten())
+        .filter(|deployment| deployment_supply_matches(deployment, route))
+        .collect();
+    let variant: Vec<&Value> = supply
+        .iter()
+        .copied()
+        .filter(|deployment| deployment_variant_matches(deployment, route))
+        .collect();
+    let matches = if variant.is_empty() {
+        &supply
+    } else {
+        &variant
+    };
+    let served_id = route["id"].as_str();
+    if let Some(served) = matches
+        .iter()
+        .copied()
+        .find(|deployment| served_id.is_some_and(|id| deployment["id"].as_str() == Some(id)))
+    {
+        return Some(served);
+    }
+    let first = matches.first().copied()?;
+    if matches.len() == 1 || matches.iter().all(|other| same_placement(first, other)) {
+        return Some(first);
+    }
+    // Two lanes the rows cannot tell apart are not one leg: repairing one of them
+    // would state this route's headers on a lane that may be another's.
+    warnings.push(format!(
+        "trusted free route {} on model {model}: {} carried legs could be it; left unrepaired instead of repairing one of them",
+        served_id.unwrap_or_default(),
+        matches.len()
+    ));
+    None
 }
 
 fn credential_stopped(config: &Value, deployment: &Value) -> bool {
@@ -913,6 +1019,37 @@ fn restore_trusted_headers(current: &mut Value, trusted: &Value, id: &str) -> Re
     Ok(())
 }
 
+/// Completes the served headers on the row a candidate already carries, under
+/// the id that row states. Regeneration numbers ids by position, so the served
+/// copy's id may name another supply on this pass; the trusted route is moved
+/// to the carried row's id before it reaches the normal repair path.
+fn complete_carried_headers(config: &mut Value, model: &str, route: &Value) -> Result<(), String> {
+    let id = route["id"].as_str().unwrap_or_default().to_owned();
+    let deployments = config
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .and_then(|models| {
+            models
+                .iter_mut()
+                .find(|row| row["name"].as_str() == Some(model))
+        })
+        .and_then(|row| row["deployments"].as_array_mut());
+    let Some(deployments) = deployments else {
+        return Err(format!(
+            "trusted free route {id}: model {model} vanished before its headers were completed"
+        ));
+    };
+    let Some(index) = deployments
+        .iter()
+        .position(|deployment| deployment["id"].as_str() == Some(id.as_str()))
+    else {
+        return Err(format!(
+            "trusted free route {id}: the carried row vanished before its headers were completed"
+        ));
+    };
+    restore_trusted_headers(&mut deployments[index], route, &id)
+}
+
 fn verify_trusted_headers(current: &Value, trusted: &Value, id: &str) -> Result<(), String> {
     let Some(trusted_headers) = trusted["headers"].as_object() else {
         return Ok(());
@@ -921,12 +1058,7 @@ fn verify_trusted_headers(current: &Value, trusted: &Value, id: &str) -> Result<
         return Ok(());
     }
     for (name, value) in trusted_headers {
-        let current = current["headers"].as_object().and_then(|headers| {
-            headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value)
-        });
+        let current = stated_header(current, name);
         if current != Some(value) {
             return Err(format!(
                 "trusted free route {id} header {name} conflicts with regenerated route; refusing to write regressed config"
@@ -1097,6 +1229,7 @@ fn spelling_owners(
     trusted: &TrustedConfig,
     dead: &HashSet<String>,
     parked: &ParkedLegs,
+    retired: &RetireCredentials,
     now: SystemTime,
 ) -> HashMap<String, String> {
     let mut owners = HashMap::new();
@@ -1133,8 +1266,20 @@ fn spelling_owners(
                 .map(|alias| alias.to_string())
                 .filter(|alias| !dead.contains(alias)),
         );
-        let Ok(routes) = restorable_routes(config, trusted, index, name, &names, parked, now)
-        else {
+        // The ambiguity warning belongs to the restore, not to this read-only
+        // ownership pass, so it is collected here and dropped.
+        let mut ignored = Vec::new();
+        let Ok((routes, _carried)) = restorable_routes(
+            config,
+            trusted,
+            index,
+            name,
+            &names,
+            parked,
+            retired,
+            &mut ignored,
+            now,
+        ) else {
             continue;
         };
         if gains_surviving_leg(model, &routes) {
@@ -1184,9 +1329,21 @@ fn claim_spellings(owners: &mut HashMap<String, String>, model: &Value) {
 
 /// The trusted free routes this stage can restore for a model: the eligible
 /// candidates no dead spelling, parked supply, disabled credential or final
-/// expiry keeps out. The ownership pass asks the same question before it judges
-/// a model discarded, so a model the restore will give a leg keeps its spellings
-/// and one that gains nothing does not.
+/// expiry keeps out, split into the routes it appends and the routes the export
+/// still carries under a retired credential. The ownership pass asks the same
+/// question before it judges a model discarded, so a model the restore will give
+/// a leg keeps its spellings and one that gains nothing does not.
+///
+/// A completed retirement is an absence on purpose: the input no longer carries
+/// the route under the retired credential, so nothing is appended and nothing
+/// is repaired. A route the input still carries is not an absence but the site
+/// keeping it, and it is repaired where it stands under the id regeneration
+/// wrote: ids are positions, so the served copy's id may now name another supply.
+/// Its caller returns it as carried instead of appending it, which leaves the
+/// lane order the export wrote.
+// The same nine inputs the restore and the ownership pass both need: the
+// candidate set it is asked about and the four declarations that bound it.
+#[allow(clippy::too_many_arguments)]
 fn restorable_routes(
     config: &Value,
     trusted: &TrustedConfig,
@@ -1194,10 +1351,13 @@ fn restorable_routes(
     name: &str,
     names: &[String],
     parked: &ParkedLegs,
+    retired: &RetireCredentials,
+    warnings: &mut Vec<String>,
     now: SystemTime,
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     let candidates = trusted_route_candidates(trusted, model_index, names, now)?;
     let mut routes = Vec::new();
+    let mut carried_routes = Vec::new();
     for route in candidates.iter().copied() {
         let credential = route["credential"].as_str();
         let siblings = candidates
@@ -1207,15 +1367,28 @@ fn restorable_routes(
         if parked_route(parked, name, route, siblings)? {
             continue;
         }
-        if credential_stopped(config, route)
-            || (deployment_expired_in_final(config, route, now)
-                && served_leg_holds_the_expiry(config, route))
+        let mut route = route.clone();
+        let mut carried = false;
+        if credential.is_some_and(|id| retired.contains(id)) {
+            let Some(current) = route_carried(config, name, &route, warnings) else {
+                continue;
+            };
+            carried = true;
+            route["id"] = current["id"].clone();
+        }
+        if credential_stopped(config, &route)
+            || (deployment_expired_in_final(config, &route, now)
+                && served_leg_holds_the_expiry(config, &route))
         {
             continue;
         }
-        routes.push(route.clone());
+        if carried {
+            carried_routes.push(route);
+            continue;
+        }
+        routes.push(route);
     }
-    Ok(routes)
+    Ok((routes, carried_routes))
 }
 
 /// Refuses a spelling transfer that would widen who may use it. A name or alias
@@ -1311,8 +1484,12 @@ fn ensure_route_evidence_survives(
 }
 
 /// Restores the trusted same-version free routes regeneration lost, except a
-/// route the parked list names: that leg is absent on purpose, so it is left
-/// out instead of restored, and its absence is not a loss to report.
+/// route the parked list names or one that draws on a retired credential: that
+/// leg is absent on purpose, so it is left out instead of restored, and its
+/// absence is not a loss to report. A route the retired credential still
+/// carries in the input is repaired where it stands, under the id the candidate
+/// states: regeneration numbers ids by position, so the served copy's id may
+/// name another supply, and the route keeps the order the export wrote.
 ///
 /// This stage only repairs. It states the served headers, key restrictions and
 /// credentials a regenerated leg lacks, and it clones a trusted free route the
@@ -1341,6 +1518,7 @@ pub(super) fn restore_free_routes(
     trusted: &TrustedConfig,
     dead: &HashSet<String>,
     parked: &ParkedLegs,
+    retired: &RetireCredentials,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let now = SystemTime::now();
@@ -1356,7 +1534,7 @@ pub(super) fn restore_free_routes(
             state_missing_allowed_keys_on_model(config, &trusted.raw["models"][index], &name);
         }
     }
-    let mut owners = spelling_owners(config, trusted, dead, parked, now);
+    let mut owners = spelling_owners(config, trusted, dead, parked, retired, now);
     for (index, inventory_model) in trusted.inventory.models.iter().enumerate() {
         let name = inventory_model.name.to_string();
         if dead.contains(&name) {
@@ -1409,13 +1587,27 @@ pub(super) fn restore_free_routes(
         }
         let mut names = vec![name.clone()];
         names.extend(aliases.iter().cloned());
-        let routes = restorable_routes(config, trusted, index, &name, &names, parked, now)?;
-        if routes.is_empty() {
+        let (routes, carried_routes) = restorable_routes(
+            config, trusted, index, &name, &names, parked, retired, warnings, now,
+        )?;
+        if routes.is_empty() && carried_routes.is_empty() {
             state_missing_allowed_keys_on_model(config, raw_model, &name);
             continue;
         }
-        copy_missing_credentials(config, trusted, &routes, warnings)?;
-        copy_missing_shared_quotas(config, trusted, &routes)?;
+        // A carried route is repaired in place, but it still draws on the retired
+        // credential and its quota: the rows it binds must exist in the copy,
+        // exactly as the rows of a restored route must. The repair completes a
+        // missing header on the row the export wrote, so the lane keeps its place.
+        for route in &carried_routes {
+            complete_carried_headers(config, &name, route)?;
+        }
+        let traveling: Vec<Value> = routes
+            .iter()
+            .chain(carried_routes.iter())
+            .cloned()
+            .collect();
+        copy_missing_credentials(config, trusted, &traveling, warnings)?;
+        copy_missing_shared_quotas(config, trusted, &traveling)?;
         // An alias another model answers to is the export's spelling; handing
         // it to the restored model would leave two owners and fail validation.
         let mut restorable = Vec::new();
@@ -1438,6 +1630,12 @@ pub(super) fn restore_free_routes(
         merge_routes(config, raw_model, &name, &restorable, &routes, warnings)?;
         for alias in &restorable {
             owners.insert(alias.clone(), name.clone());
+        }
+        // A model whose every route was carried and repaired in place keeps the
+        // aliases and key restrictions the served copy states, but it restored
+        // nothing, so it reports no restore.
+        if routes.is_empty() {
+            continue;
         }
         warnings.push(format!(
             "model {name}: restored {} trusted same-version free route(s)",
@@ -1463,12 +1661,16 @@ fn final_route_row<'a>(config: &'a Value, id: &str) -> Option<&'a Value> {
 /// a trusted free route carrying another supply, another authentication
 /// identity, another header value or a narrower key set is still a regression,
 /// and a model left without any free same-version route is still a regression.
-/// Absence is not: a declared expiry or a parked supply is the site's decision.
+/// Absence is not: a declared expiry, a parked supply or a retired credential
+/// is the site's decision. A route the retired credential still carries is
+/// compared under the id the candidate states, so a renumbered supply is still
+/// judged by its own headers instead of by the row that took its served id.
 pub(super) fn verify_trusted_routes(
     config: &Value,
     trusted: &TrustedConfig,
     dead: &HashSet<String>,
     parked: &ParkedLegs,
+    retired: &RetireCredentials,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     let now = SystemTime::now();
@@ -1521,20 +1723,32 @@ pub(super) fn verify_trusted_routes(
             if parked_route(parked, &name, route, siblings)? {
                 continue;
             }
-            if credential_stopped(config, route)
-                || (deployment_expired_in_final(config, route, now)
-                    && served_leg_holds_the_expiry(config, route))
+            // A completed retirement: the input no longer carries this route
+            // under the retired credential, so its absence is the decision, not
+            // supply the regeneration lost. A route the input still carries is
+            // judged under the id the candidate states: ids are positions, so
+            // the served copy's id may name another supply here.
+            let mut route = route.clone();
+            if credential.is_some_and(|id| retired.contains(id)) {
+                let Some(current) = route_carried(config, &name, &route, warnings) else {
+                    continue;
+                };
+                route["id"] = current["id"].clone();
+            }
+            if credential_stopped(config, &route)
+                || (deployment_expired_in_final(config, &route, now)
+                    && served_leg_holds_the_expiry(config, &route))
             {
                 continue;
             }
             let id = route["id"].as_str().unwrap_or_default();
             if let Some(current) = final_route_row(config, id) {
-                if !deployment_identity_matches(current, route) {
+                if !deployment_identity_matches(current, &route) {
                     return Err(format!(
                         "trusted free route {id} conflicts with regenerated route identity; refusing to write regressed config"
                     ));
                 }
-                verify_trusted_headers(current, route, id)?;
+                verify_trusted_headers(current, &route, id)?;
                 if let Some(id) = route["credential"].as_str() {
                     let current_row = credential_rows(config).get(id).copied();
                     if let (Some(current_row), Some(trusted_row)) =

@@ -443,6 +443,7 @@ impl Fixture {
             &self.secrets,
             None,
             None,
+            None,
         )
     }
 
@@ -573,6 +574,7 @@ fn a_missing_candidate_is_reported() {
         missing,
         &fixture.trusted,
         &fixture.secrets,
+        None,
         None,
         None,
     )

@@ -39,11 +39,14 @@ SCRIPTS = [("llmux2-prune.sh", "deploy/prune.sh")]
 # Reviewed data the release installs beside the tools. The parked-legs list is
 # read by the prune wrapper (which refuses a copy that does not match its
 # released hash) and by the deploy inventory guard, so it ships like a binary:
-# the installed file and the reviewed source are the same bytes. The export
-# filter's rules are read by `llmux2-deploy export-filter` from bin/, so the
-# producer step a site writes needs no path argument.
+# the installed file and the reviewed source are the same bytes. The retire
+# declaration is read the same way by that guard, and it explains a whole
+# credential's supply leaving the candidate. The export filter's rules are read
+# by `llmux2-deploy export-filter` from bin/, so the producer step a site
+# writes needs no path argument.
 DATA = [
     ("parked-legs.toml", "deploy/parked-legs.toml"),
+    ("retire-credentials.toml", "deploy/retire-credentials.toml"),
     ("export-filter.toml", "deploy/export-filter.toml"),
     ("site-patch.toml", "deploy/site-patch.toml"),
     ("dump-omniroute.js", "deploy/producer/dump-omniroute.js"),
@@ -53,6 +56,11 @@ DATA = [
     ("dump-omniroute.py", "deploy/producer/dump-omniroute.py"),
     ("refresh-export-host.conf", "deploy/producer/refresh-export-host.conf"),
 ]
+
+# The retire declaration is the one optional entry: a release that clears it is
+# the normal end of a completed retirement, so its absence is not a missing build
+# input. The autodeploy removes the installed copy when a release omits it.
+OPTIONAL_DATA = {"retire-credentials.toml"}
 
 
 def run(args, **kwargs):
@@ -128,6 +136,8 @@ def main():
     for name, relative in DATA:
         source = Path(relative)
         if not source.is_file():
+            if name in OPTIONAL_DATA:
+                continue
             raise SystemExit(f"missing release data: {source}")
         dest = package / name
         shutil.copy2(source, dest)
