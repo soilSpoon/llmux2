@@ -77,8 +77,43 @@ impl OAuthConfig {
     /// into the same file is a new one. Only fingerprints are kept.
     pub fn account_identity(&self) -> AccountIdentity {
         AccountIdentity::from_coordinates(identity_coordinates(self))
-            .with_lineage([token_fingerprint(&self.refresh_token)])
+            .with_lineage(recorded_lineage(self))
     }
+}
+
+/// The tokens this login provably owned when the config was read: the token it
+/// holds and every rotation the gateway recorded on the way to it. A reload
+/// whose exchange rotated the file and was then refused the bearer leaves no
+/// live source behind, so this chain is what still names the login it rotated;
+/// without it the next build would read the rotated token as a fresh account
+/// and hand it a new daily window. The walk follows only edges this gateway
+/// wrote under the token file's lock, so a login the operator dropped into the
+/// file starts at its own fingerprint with nothing behind it.
+fn recorded_lineage(config: &OAuthConfig) -> Vec<String> {
+    let fingerprint = token_fingerprint(&config.refresh_token);
+    let edges = match config.refresh_token_path {
+        Some(ref path) => read_provenance(path),
+        None => Vec::new(),
+    };
+    let mut lineage = proven_chain(&fingerprint, &edges);
+    lineage.push(fingerprint);
+    lineage
+}
+
+/// The recorded predecessors of `token`, oldest first and bounded by the edge
+/// window, so a chain that lost its root stops instead of running forever.
+fn proven_chain(token: &str, edges: &[(String, String)]) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut probe = token;
+    for _ in 0..edges.len() {
+        let Some((previous, _)) = edges.iter().rev().find(|(_, next)| next == probe) else {
+            break;
+        };
+        chain.push(previous.clone());
+        probe = previous;
+    }
+    chain.reverse();
+    chain
 }
 
 /// The coordinates `OAuthConfig::account_identity` compares.
