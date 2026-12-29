@@ -308,7 +308,9 @@ fn the_box_pair_survives_the_import_the_catalogue_and_the_guard() {
         .unwrap_or_else(|error| panic!("the importer must accept the box pair: {error}"));
     assert!(
         report.deployments > 0,
-        "the importer must emit a catalogue: {report:?}"
+        "the importer must emit a catalogue: {} models, {} deployments",
+        report.models,
+        report.deployments
     );
     let imported = fs::read_to_string(&replay.candidate).unwrap();
     let restored = free_rows(&imported, "gemma-4-31b-it");
