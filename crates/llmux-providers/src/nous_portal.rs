@@ -43,6 +43,17 @@ impl NousPortalConfig {
             request_timeout: Duration::from_secs(30),
         }
     }
+
+    /// The state file holds the account's rotating refresh token, so the file
+    /// names the account across a rebuild while the token inside it changes.
+    /// It is available before any sign-in, so a source that loads degraded
+    /// still carries the account's spend.
+    pub fn account_identity(&self) -> AccountIdentity {
+        AccountIdentity::from_coordinates([
+            "nous".to_owned(),
+            self.state_path.display().to_string(),
+        ])
+    }
 }
 
 struct Token {
@@ -89,8 +100,10 @@ fn unix_now() -> u64 {
 
 impl NousPortalSource {
     pub async fn start(config: NousPortalConfig) -> Result<Self, AuthError> {
+        // Local validation is `Unavailable`: a bad saved URL or timeout cannot
+        // be fixed by another attempt, so the load stays fail-closed.
         if config.request_timeout.is_zero() {
-            return Err(AuthError::RefreshFailed);
+            return Err(AuthError::Unavailable);
         }
         let state = NousState::load(&config.state_path).map_err(|_| AuthError::Unavailable)?;
         let uri: Uri = format!(
@@ -98,12 +111,12 @@ impl NousPortalSource {
             state.portal_base_url.trim_end_matches('/')
         )
         .parse()
-        .map_err(|_| AuthError::RefreshFailed)?;
+        .map_err(|_| AuthError::Unavailable)?;
         if uri.authority().is_none()
             || uri.authority().is_some_and(|a| a.as_str().contains('@'))
             || !is_https_or_loopback_http(&uri)
         {
-            return Err(AuthError::RefreshFailed);
+            return Err(AuthError::Unavailable);
         }
         let remaining = state.expires_at.saturating_sub(unix_now());
         let initial = (!state.access_token.is_empty() && remaining > 0)
@@ -154,13 +167,8 @@ impl CredentialSource for NousPortalSource {
         self.inner.refresh().await
     }
 
-    /// The state file holds the account's rotating refresh token, so the file
-    /// names the account across a rebuild while the token inside it changes.
     fn account_identity(&self) -> Option<AccountIdentity> {
-        Some(AccountIdentity::from_coordinates([
-            "nous".to_owned(),
-            self.inner.config.state_path.display().to_string(),
-        ]))
+        Some(self.inner.config.account_identity())
     }
 }
 
@@ -508,7 +516,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             NousPortalSource::start(NousPortalConfig::new(path)).await,
-            Err(AuthError::RefreshFailed)
+            Err(AuthError::Unavailable)
         ));
     }
 }

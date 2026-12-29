@@ -48,6 +48,11 @@ pub type Starter = Arc<dyn Fn() -> Attempt + Send + Sync>;
 struct Inner {
     label: Arc<str>,
     start: Starter,
+    /// The account the credential stands for, named from the config so a
+    /// source that loads degraded still carries the replaced account's spend
+    /// across a reload. The live source's own identity wins once it has one:
+    /// it tracks the rotations the account's token lineage went through.
+    identity: Option<AccountIdentity>,
     /// The live source once a sign-in lands; `None` while degraded or held.
     live: Mutex<Option<Arc<dyn CredentialSource>>>,
     /// Serializes start attempts, so a request and a retry never sign in
@@ -70,12 +75,14 @@ impl Retrying {
     pub async fn start(
         label: Arc<str>,
         start: Starter,
+        identity: Option<AccountIdentity>,
         first_delay: Duration,
     ) -> Result<Arc<Self>, AuthError> {
         let retrying = Arc::new(Self {
             inner: Arc::new(Inner {
                 label,
                 start,
+                identity,
                 live: Mutex::new(None),
                 gate: AsyncMutex::new(()),
                 first_delay,
@@ -98,11 +105,12 @@ impl Retrying {
 
     /// A source the config disables or the route never needs yet: it makes no
     /// sign-in attempt, and one starts only when a request asks for it.
-    pub fn hold(label: Arc<str>, start: Starter) -> Arc<Self> {
+    pub fn hold(label: Arc<str>, start: Starter, identity: Option<AccountIdentity>) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(Inner {
                 label,
                 start,
+                identity,
                 live: Mutex::new(None),
                 gate: AsyncMutex::new(()),
                 first_delay: FIRST_RETRY,
@@ -165,6 +173,14 @@ async fn background(inner: Weak<Inner>) {
                 );
                 return;
             }
+            Err(AuthError::Unavailable) => {
+                // Structural, not remote: no later attempt can fix it.
+                eprintln!(
+                    "llmux-providers: credential '{}' cannot sign in ({err}); it stays closed",
+                    inner.label
+                );
+                return;
+            }
             Err(err) => {
                 eprintln!(
                     "llmux-providers: credential '{}' sign-in retry failed ({err}); backing off",
@@ -191,10 +207,12 @@ impl CredentialSource for Retrying {
         }
         // The request's one attempt. A returned login heals the credential
         // here; a still-refused one reports the failure the route turns into
-        // a non-fatal skip and keeps the background retries going.
+        // a non-fatal skip and keeps the background retries going. A
+        // structural failure cannot heal, so it only closes the credential.
         let result = self.inner.sign_in().await;
-        if result.is_err() {
-            self.schedule_retries();
+        match result {
+            Ok(()) | Err(AuthError::Unavailable) => {}
+            Err(_) => self.schedule_retries(),
         }
         result
     }
@@ -207,6 +225,7 @@ impl CredentialSource for Retrying {
         self.inner
             .live()
             .and_then(|source| source.account_identity())
+            .or_else(|| self.inner.identity.clone())
     }
 }
 
@@ -245,9 +264,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_structural_sign_in_is_not_retried() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        // The first attempt is refused remotely, so the source degrades; the
+        // retry finds unusable local state, which no later attempt can fix.
+        let start: Starter = {
+            let calls = calls.clone();
+            Arc::new(move || -> Attempt {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    match attempt {
+                        1 => Err(AuthError::RefreshFailed),
+                        _ => Err(AuthError::Unavailable),
+                    }
+                })
+            })
+        };
+        let source = Retrying::start("structural".into(), start, None, Duration::from_millis(5))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "one start and one retry, then the structural failure ends the loop"
+        );
+        assert!(source.awaiting_login());
+    }
+
+    #[tokio::test]
     async fn a_held_credential_contacts_nobody_until_a_request_asks() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let source = Retrying::hold("held".into(), starter(0, calls.clone()));
+        let source = Retrying::hold("held".into(), starter(0, calls.clone()), None);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(source.awaiting_login());
         assert!(matches!(source.current(), Err(AuthError::Unavailable)));
@@ -265,6 +314,7 @@ mod tests {
         let source = Retrying::start(
             "degraded".into(),
             starter(2, calls.clone()),
+            None,
             Duration::from_millis(5),
         )
         .await
@@ -295,7 +345,7 @@ mod tests {
             Box::pin(async { Err::<Arc<dyn CredentialSource>, AuthError>(AuthError::Unavailable) })
         });
         assert!(matches!(
-            Retrying::start("structural".into(), start, FIRST_RETRY).await,
+            Retrying::start("structural".into(), start, None, FIRST_RETRY).await,
             Err(AuthError::Unavailable)
         ));
     }
@@ -306,6 +356,7 @@ mod tests {
         let source = Retrying::start(
             "heal".into(),
             starter(1, calls.clone()),
+            None,
             // Long enough that only the request can land the second attempt.
             Duration::from_secs(60),
         )
@@ -319,10 +370,44 @@ mod tests {
         assert!(source.current().is_ok());
     }
 
+    /// A credential named by its config keeps that account while it has not
+    /// signed in: a reload that loads degraded still carries its spend, and
+    /// only a real account replacement (a changed config or token lineage)
+    /// starts fresh.
+    #[tokio::test]
+    async fn a_source_without_a_sign_in_still_names_its_account() {
+        let identity = AccountIdentity::from_coordinates(["synthetic-target".to_owned()]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let held = Retrying::hold(
+            "held".into(),
+            starter(0, calls.clone()),
+            Some(identity.clone()),
+        );
+        assert!(held.awaiting_login());
+        assert!(matches!(
+            held.account_identity(),
+            Some(named) if named == identity
+        ));
+
+        let refused = Retrying::start(
+            "closed".into(),
+            starter(usize::MAX, calls),
+            Some(identity.clone()),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(refused.awaiting_login());
+        assert!(matches!(
+            refused.account_identity(),
+            Some(named) if named == identity
+        ));
+    }
+
     #[tokio::test]
     async fn one_request_never_starts_the_credential_twice() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let source = Retrying::hold("once".into(), starter(0, calls.clone()));
+        let source = Retrying::hold("once".into(), starter(0, calls.clone()), None);
         assert!(source.refresh().await.is_ok());
         // A live source delegates, so the starter is not called again.
         assert_eq!(calls.load(Ordering::SeqCst), 1);

@@ -343,6 +343,32 @@ async fn a_refused_dynamic_start_degrades_only_that_credential() {
     drop(gateway);
 }
 
+/// A value in the state file that no request can use is structural, not a
+/// remote refusal: the load stays fail-closed instead of retrying a URL that
+/// cannot work.
+#[tokio::test]
+async fn a_portal_state_with_an_unusable_refresh_url_fails_the_load() {
+    let (upstream, fake) = upstream(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.json");
+    // Plain HTTP to a public name: no request can ever use it.
+    write_autoclaw_state(&state, "http://portal.example.invalid");
+    let text = autoclaw_config(dir.path(), &upstream.url(), &state);
+    let error = match llmux_server::app(RuntimeConfig::parse(&text).unwrap()).await {
+        Ok(_) => panic!("an unusable refresh URL must keep the load fail-closed"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error}").contains("credential is unavailable"),
+        "the load must report the structural failure, not a retryable one: {error}"
+    );
+    assert_eq!(
+        fake.autoclaw_refreshes.load(Ordering::Relaxed),
+        0,
+        "local validation fails before any remote contact"
+    );
+}
+
 /// The degraded credential is not parked: after the account signs in again,
 /// the next request heals it in place, without a reload or an admin action.
 #[tokio::test]

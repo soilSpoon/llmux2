@@ -66,6 +66,33 @@ impl OAuthConfig {
             request_timeout: Duration::from_secs(30),
         }
     }
+
+    /// The account a rebuild compares, named without signing in: the token
+    /// endpoint, the client, the field the bearer is read from, the refresh
+    /// token's home and the fingerprint of the token this config read. The
+    /// access token is deliberately absent because it changes on every
+    /// exchange. A sidecar file is named by its path, since the operator
+    /// replaces the login there; the token it holds joins as a fingerprint,
+    /// because a rotation stays the same login while another login dropped
+    /// into the same file is a new one. Only fingerprints are kept.
+    pub fn account_identity(&self) -> AccountIdentity {
+        AccountIdentity::from_coordinates(identity_coordinates(self))
+            .with_lineage([token_fingerprint(&self.refresh_token)])
+    }
+}
+
+/// The coordinates `OAuthConfig::account_identity` compares.
+fn identity_coordinates(config: &OAuthConfig) -> Vec<String> {
+    vec![
+        "oauth".to_owned(),
+        config.token_url.clone(),
+        config.client_id.clone(),
+        config.token_field.clone(),
+        match &config.refresh_token_path {
+            Some(path) => format!("refresh-file:{}", path.display()),
+            None => format!("refresh-token:{}", token_fingerprint(&config.refresh_token)),
+        },
+    ]
 }
 
 struct Token {
@@ -129,10 +156,13 @@ pub struct OAuthCredentialSource {
 
 impl OAuthCredentialSource {
     pub async fn start(mut config: OAuthConfig) -> Result<Self, AuthError> {
+        // Local validation, never a remote refusal: a token URL the config
+        // cannot use is `Unavailable`, which keeps a failed load fail-closed
+        // instead of scheduling retries for an answer no attempt can change.
         let uri: Uri = config
             .token_url
             .parse()
-            .map_err(|_| AuthError::RefreshFailed)?;
+            .map_err(|_| AuthError::Unavailable)?;
         if uri.authority().is_none()
             || uri.authority().is_some_and(|a| a.as_str().contains('@'))
             || !is_https_or_loopback_http(&uri)
@@ -144,25 +174,9 @@ impl OAuthCredentialSource {
                 )
             })
         {
-            return Err(AuthError::RefreshFailed);
+            return Err(AuthError::Unavailable);
         }
-        // The account a rebuild compares: the token endpoint, the client, the
-        // field the bearer is read from and the refresh token's home. The
-        // access token is deliberately absent because it changes on every
-        // exchange. A sidecar file is named by its path, since the operator
-        // replaces the login there; the token it holds joins as a fingerprint
-        // below, because a rotation stays the same login while another login
-        // dropped into the same file is a new one. Only fingerprints are kept.
-        let identity_parts = vec![
-            "oauth".to_owned(),
-            config.token_url.clone(),
-            config.client_id.clone(),
-            config.token_field.clone(),
-            match &config.refresh_token_path {
-                Some(path) => format!("refresh-file:{}", path.display()),
-                None => format!("refresh-token:{}", token_fingerprint(&config.refresh_token)),
-            },
-        ];
+        let identity_parts = identity_coordinates(&config);
         // A source owns the token its config named: for a file-backed login
         // that is the token the file held when the config was read, the
         // account's starting point. Every later token joins the lineage only
@@ -872,7 +886,7 @@ mod tests {
             config.extra_params = vec![(key.into(), "override".into())];
             assert!(matches!(
                 OAuthCredentialSource::start(config).await,
-                Err(AuthError::RefreshFailed)
+                Err(AuthError::Unavailable)
             ));
         }
         assert_eq!(endpoint.bodies.lock().await.len(), 2);
@@ -924,6 +938,34 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// A reload names the account from the config, before it signs in, so a
+    /// source that loads degraded still stands for it. The hint must describe
+    /// the login the endpoint answers for, and must not describe another
+    /// login dropped into the same file.
+    #[tokio::test]
+    async fn the_config_hint_names_the_login_a_live_source_signs_in_as() {
+        let (_server, _endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, config.refresh_token.as_str()).unwrap();
+        config.refresh_token_path = Some(path.clone());
+        let hint = config.account_identity();
+        let mut another = config.clone();
+        another.refresh_token = "another-login".into();
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+        let live = source
+            .account_identity()
+            .expect("a live source names its account");
+        assert!(
+            live.same_account(&hint),
+            "the config hint must name the account the source signed in as"
+        );
+        assert!(
+            !live.same_account(&another.account_identity()),
+            "another login in the same file must not claim this account"
+        );
     }
 
     #[tokio::test]

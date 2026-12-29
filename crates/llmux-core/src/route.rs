@@ -963,8 +963,16 @@ impl Executor {
             Some(Ok(Err(BuildError::UnsupportedConversion))) => Built::Unsupported,
             // No usable credential material: a request built on it can never
             // reach upstream, so try one refresh instead of aborting the
-            // whole request as `internal`.
-            Some(Ok(Err(BuildError::InvalidAuth))) => Built::Auth,
+            // whole request as `internal`. A source that has not signed in
+            // yet is only being started, so the machine keeps its one
+            // rotation for a later upstream refusal.
+            Some(Ok(Err(BuildError::InvalidAuth))) => Built::Auth {
+                initializing: attempt
+                    .binding
+                    .auth
+                    .as_ref()
+                    .is_some_and(|source| source.awaiting_login()),
+            },
             _ => Built::Other,
         }))
     }
