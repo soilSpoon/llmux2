@@ -607,19 +607,22 @@ fn the_steps_set_e_is_what_keeps_a_failed_producer_from_publishing() {
         mutated, failing,
         "the mutation must remove the step's errexit"
     );
-    let output = fixture.run_script(&mutated);
-    assert!(
-        !output.status.success(),
-        "the mutated step still ends non-zero, from the filter: stdout {} stderr {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let _ = fixture.run_script(&mutated);
     assert!(
         fixture.snapshot().exists(),
         "without `set -e` a failed producer must reach the publish, or the test above proves nothing"
     );
+    // The leftovers are published *and* recorded here: the tracked filter reads a
+    // partial object as empty tables, so neither stage objects to it. What the
+    // steps before them must do is never start them, and that is `set -e`.
     assert!(
-        !fixture.manifest().exists(),
-        "the record step still fails, so a manifest would mean a different path"
+        fixture.manifest().exists(),
+        "the mutated step must reach the manifest record, or the publish above came from elsewhere"
+    );
+    let published = fs::read_to_string(fixture.snapshot()).unwrap();
+    assert_ne!(
+        published,
+        EXPECTED,
+        "the published snapshot must be the failed producer's leftovers, not a good dump"
     );
 }
