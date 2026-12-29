@@ -868,6 +868,14 @@ pub struct DeploymentInventory {
     /// A fallback leg serves only when no regular leg can; it is hidden
     /// supply for a plain lookup.
     pub fallback: bool,
+    /// The custom headers this leg declares, the set the runtime
+    /// `Deployment.headers` is built from: names lowercased as `HeaderName`
+    /// normalises them, values as the configuration states them. A `env:`/`file:`
+    /// reference is kept as its reference text, so classifying a configuration
+    /// never reads a secret. The inventory guard compares this to recognise the
+    /// same supply under a new id, so a value is compared and never put in a
+    /// message.
+    pub headers: BTreeMap<String, String>,
 }
 
 impl DeploymentInventory {
@@ -1902,6 +1910,20 @@ impl RawConfig {
                     .ok_or_else(|| invalid("deployment requires base_url"))
                     .and_then(upstream_uri)?
                     .to_string();
+                // The headers this leg declares, with names lowercased as the
+                // runtime `HeaderName` normalises them. They are read where the
+                // runtime `Deployment` is built, so the inventory guard sees
+                // the same set the serving loader does. A reference
+                // (`env:`/`file:`) stays the reference text: resolving it here
+                // would make every tool that only classifies a configuration
+                // need the site's secrets, and the deploy's own inventory
+                // check must not depend on the gateway's environment. Two legs
+                // whose headers are written the same declare the same headers.
+                let headers = deployment
+                    .headers
+                    .into_iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                    .collect();
                 if deployment.shared_quota.as_deref().is_some_and(|name| {
                     !shared_quotas.contains_key(name) && !credit_pool_names.contains(name)
                 }) {
@@ -1937,6 +1959,7 @@ impl RawConfig {
                     billing: deployment.billing,
                     balance_consuming: deployment.balance_consuming,
                     fallback: deployment.fallback,
+                    headers,
                 });
             }
             inventory_models.push(ModelInventory {

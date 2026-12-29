@@ -27,15 +27,19 @@
 //! is done the entry is inert and reported, so later deploys, a rollback that
 //! re-adds the credential and a release that clears it are never refused.
 //!
-//! This guard compares identity only. It never compares a billing class: a
+//! This guard compares identity only for an id present in both files: a
 //! candidate that keeps every id and flips `free` to `billed` passes here and
-//! is refused by the billing gate, which owns that class of change.
+//! is refused by the billing gate, which owns that class of change. An absent
+//! leg is explained only by the same supply under another id or model name:
+//! the guard then compares the supply's own address, upstream model,
+//! credential, billing class and headers.
 
 use crate::Result;
 use llmux_config::{
     parked_legs::ParkedLegs, retire_credentials::RetireCredentials, ConfigInventory,
     DeploymentInventory,
 };
+use llmux_types::Billing;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -292,6 +296,51 @@ fn describe(label: &str, lost: &BTreeSet<String>) -> Option<String> {
     (!lost.is_empty()).then(|| format!("{label}: {} ({})", lost.len(), sample(lost)))
 }
 
+/// The supply a leg states: what it calls, how, and who pays. Regeneration
+/// assigns the model name and deployment id per run, so those two are not
+/// identity; two legs with the same tuple are the same supply, and a candidate
+/// that carries one under a new id or model name is a renumbering, not a
+/// removal. The tuple is the importer's own supply identity
+/// (`deployment_identity` plus the billing class in
+/// `crates/llmux-import/src/regen_guard.rs::deployment_supply_matches`), reused
+/// here so the two sides cannot drift.
+#[derive(PartialEq)]
+struct Supply<'a> {
+    base_url: &'a str,
+    upstream_model: &'a str,
+    credential: Option<&'a str>,
+    billing: Billing,
+    /// Compared, never formatted: a value may be a secret.
+    headers: &'a BTreeMap<String, String>,
+}
+
+impl<'a> Supply<'a> {
+    fn of(deployment: &'a DeploymentInventory) -> Self {
+        Self {
+            base_url: &deployment.base_url,
+            upstream_model: &deployment.upstream_model,
+            credential: deployment.credential.as_deref(),
+            billing: deployment.billing,
+            headers: &deployment.headers,
+        }
+    }
+}
+
+/// Every supply the candidate carries, across every model: a renumbered leg
+/// may also be filed under another model name.
+fn supplier(inventory: &ConfigInventory) -> Vec<Supply<'_>> {
+    inventory
+        .models
+        .iter()
+        .flat_map(|model| model.deployments.iter())
+        .map(Supply::of)
+        .collect()
+}
+
+fn supply_survives(candidate: &[Supply<'_>], live: &DeploymentInventory) -> bool {
+    candidate.iter().any(|carried| *carried == Supply::of(live))
+}
+
 /// Whether the active slot has stopped serving this leg: the earlier of its
 /// `expires_at` and `free_until` is in the past, the instant the runtime
 /// closes it at (`DeploymentInventory::effective_expiry`). An expired leg is
@@ -366,6 +415,18 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
             && !expired_ids.contains(id)
             && !retired_leg_ids.contains(id)
     });
+    // A leg the candidate files under a new id or model name is the same supply
+    // when its five fields are unchanged. Only then is the missing id a
+    // renumbering; a class, header, upstream or credential that differs is
+    // another supply and stays lost.
+    let candidate_supplies = supplier(&candidate);
+    for model in &live.models {
+        for deployment in &model.deployments {
+            if supply_survives(&candidate_supplies, deployment) {
+                lost_deployments.remove(deployment.id.as_ref());
+            }
+        }
+    }
     let mut lost_credentials = served_credentials;
     lost_credentials.retain(|id| !candidate_credentials.contains(id) && !retired.contains(id));
 
@@ -408,16 +469,20 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
         if candidate_models.contains(model.name.as_ref()) {
             continue;
         }
-        // The sweep named this model dead, every leg it had is parked, expired
-        // or on a retired credential, so the importer drops it and its legs on
-        // purpose. A model with no leg is never explained by the parked list.
+        // The sweep named this model dead, every leg it had is parked, expired,
+        // on a retired credential or carried by the candidate under another
+        // id, so the importer drops it and its legs on purpose. A model with no
+        // leg is never explained by the parked list.
         let every_leg_explained = !model.deployments.is_empty()
             && model
                 .deployments
                 .iter()
                 .zip(&parked)
                 .all(|(deployment, parked)| {
-                    *parked || expired(deployment, now) || retired_leg(deployment, &retired)
+                    *parked
+                        || expired(deployment, now)
+                        || retired_leg(deployment, &retired)
+                        || supply_survives(&candidate_supplies, deployment)
                 });
         if allowed.contains(model.name.as_ref()) || every_leg_explained {
             for deployment in &model.deployments {
@@ -445,7 +510,7 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
         return Ok(());
     }
     Err(format!(
-        "candidate drops inventory the active slot serves; a deploy may only remove a model the sweep named in dead-models.json, a leg the site parked in bin/parked-legs.toml, or a leg of a credential the site retired in bin/retire-credentials.toml, and may not remove a credential no entry retired:\n  {}",
+        "candidate drops inventory the active slot serves; a deploy may only remove a model the sweep named in dead-models.json, a leg the site parked in bin/parked-legs.toml, a leg of a credential the site retired in bin/retire-credentials.toml, or a leg the candidate already carries under another id, and may not remove a credential no entry retired:\n  {}",
         parts.join("\n  ")
     )
     .into())
@@ -628,9 +693,57 @@ mod tests {
         )
     }
 
+    /// A second credential: a leg that moved to another credential states
+    /// another supply, which the S1 controls pin.
+    const OTHER_CREDENTIAL: &str = "upstream-other";
+
+    /// Two credential rows and nothing else, so a leg can name either one.
+    fn two_credentials_head() -> String {
+        format!(
+            "[server]\nlisten = \"127.0.0.1:8090\"\n\n\
+             [[credentials]]\nkind = \"api_key\"\n\
+             id = \"{PARKED_CREDENTIAL}\"\nprovider = \"openai\"\nkey = \"test\"\n\n\
+             [[credentials]]\nkind = \"api_key\"\n\
+             id = \"{OTHER_CREDENTIAL}\"\nprovider = \"openai\"\nkey = \"test\"\n\n"
+        )
+    }
+
+    /// One model carrying the legs a candidate may renumber.
+    fn model_with_legs(name: &str, legs: &[String]) -> String {
+        let mut text = format!("[[models]]\nname = \"{name}\"\n");
+        for leg in legs {
+            text.push_str(leg);
+        }
+        text
+    }
+
+    /// One leg stating every part of its supply: address, upstream model,
+    /// credential, billing class and one custom header.
+    fn leg_of(id: &str, upstream: &str, credential: &str, billing: &str, project: &str) -> String {
+        format!(
+            "[[models.deployments]]\nid = \"{id}\"\n\
+             base_url = \"https://api.openai.com/v1\"\n\
+             upstream_model = \"{upstream}\"\n\
+             credential = \"{credential}\"\n\
+             billing = \"{billing}\"\n\
+             headers = {{ x-llmux-project = \"{project}\" }}\n"
+        )
+    }
+
+    /// The one supply these tests renumber, written under `id`.
+    fn supply_leg(id: &str) -> String {
+        leg_of(
+            id,
+            "gpt-5-mini",
+            PARKED_CREDENTIAL,
+            "free",
+            "aicode-consumers",
+        )
+    }
+
     /// The M11 shape: same model, leg and credential ids, one billing class
-    /// flipped. Item 3 compares identity only, so the guard must pass and
-    /// leave the class change to the billing gate.
+    /// flipped. A kept id is identity only, so the guard must pass and leave
+    /// the class change to the billing gate.
     #[test]
     fn the_guard_compares_identity_and_not_a_billing_class() {
         let dir = Dir::new();
@@ -643,6 +756,144 @@ mod tests {
         .unwrap();
         check(&dir.0, "a", &candidate)
             .expect("a billing flip keeps every id and is not an inventory drop");
+    }
+
+    /// Write the served file these S1 tests start from: two credentials and
+    /// one model whose single leg is the supply a candidate may renumber.
+    fn renumbered_slot(dir: &Dir) -> PathBuf {
+        let live =
+            two_credentials_head() + &model_with_legs("test-model", &[supply_leg("test-leg-1")]);
+        fs::write(dir.0.join("llmux-a.toml"), live).unwrap();
+        dir.0.join("llmux-a.toml")
+    }
+
+    /// S1: regeneration writes deployment ids as per-run positions, so a leg
+    /// the candidate files under a new id is the same supply, not a loss.
+    #[test]
+    fn a_renumbered_supply_is_not_a_loss() {
+        let dir = Dir::new();
+        renumbered_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            two_credentials_head() + &model_with_legs("test-model", &[supply_leg("test-leg-2")]),
+        )
+        .unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("the candidate carries the same supply under another id");
+    }
+
+    /// S1: the match is on the supply, not on the model name either. The real
+    /// candidate files `alibaba-e521-glm-5-2` under `vibe/zai-glm-5-2`.
+    #[test]
+    fn a_supply_carried_under_another_model_name_is_not_a_loss() {
+        let dir = Dir::new();
+        renumbered_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            two_credentials_head() + &model_with_legs("other-model", &[supply_leg("test-leg-2")]),
+        )
+        .unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("the model went but every supply it served is still in the candidate");
+    }
+
+    /// The four controls: a renumbering explains a missing id only while the
+    /// supply is unchanged. A class, a header, an upstream model or a
+    /// credential that differs is another supply, so the served supply is gone
+    /// and the guard must still refuse. Each case also proves its own
+    /// baseline, so a control cannot pass because the renumbering itself is
+    /// refused.
+    fn assert_renumbered_candidate_lost(test: &str, changed: String) {
+        let dir = Dir::new();
+        renumbered_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            two_credentials_head() + &model_with_legs("test-model", &[changed]),
+        )
+        .unwrap();
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(
+            error.contains("test-leg-1"),
+            "{test}: the lost leg must be named: {error}"
+        );
+        assert!(
+            error.contains("deployments dropped"),
+            "{test}: the refusal must be a leg loss: {error}"
+        );
+    }
+
+    /// The baseline each control needs: the same renumbering with the supply
+    /// unchanged passes, so the change below is what the guard refuses.
+    fn assert_unchanged_renumbering_passes() {
+        let dir = Dir::new();
+        renumbered_slot(&dir);
+        let candidate = dir.0.join("llmux-next.toml");
+        fs::write(
+            &candidate,
+            two_credentials_head() + &model_with_legs("test-model", &[supply_leg("test-leg-2")]),
+        )
+        .unwrap();
+        check(&dir.0, "a", &candidate).expect("the unchanged supply is carried");
+    }
+
+    #[test]
+    fn a_renumbered_supply_that_changed_its_billing_is_still_a_loss() {
+        assert_unchanged_renumbering_passes();
+        assert_renumbered_candidate_lost(
+            "billing",
+            leg_of(
+                "test-leg-2",
+                "gpt-5-mini",
+                PARKED_CREDENTIAL,
+                "billed",
+                "aicode-consumers",
+            ),
+        );
+    }
+
+    #[test]
+    fn a_renumbered_supply_that_changed_its_headers_is_still_a_loss() {
+        assert_unchanged_renumbering_passes();
+        assert_renumbered_candidate_lost(
+            "headers",
+            supply_leg("test-leg-2").replace(
+                "headers = { x-llmux-project = \"aicode-consumers\" }",
+                "headers = { x-llmux-project = \"aicode-consumers\", x-llmux-trace = \"1\" }",
+            ),
+        );
+    }
+
+    #[test]
+    fn a_renumbered_supply_that_changed_its_upstream_is_still_a_loss() {
+        assert_unchanged_renumbering_passes();
+        assert_renumbered_candidate_lost(
+            "upstream",
+            leg_of(
+                "test-leg-2",
+                "gpt-5.4-mini",
+                PARKED_CREDENTIAL,
+                "free",
+                "aicode-consumers",
+            ),
+        );
+    }
+
+    #[test]
+    fn a_renumbered_supply_that_changed_its_credential_is_still_a_loss() {
+        assert_unchanged_renumbering_passes();
+        assert_renumbered_candidate_lost(
+            "credential",
+            leg_of(
+                "test-leg-2",
+                "gpt-5-mini",
+                OTHER_CREDENTIAL,
+                "free",
+                "aicode-consumers",
+            ),
+        );
     }
 
     #[test]

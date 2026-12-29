@@ -28,6 +28,15 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// The inventory guard's decision on a served configuration and a candidate,
+/// exposed so the release evidence test can drive it on recorded bytes without
+/// a runtime or a box. It reads the same root files the deploy reads: the
+/// released declarations with their hashes and the sweep's dead-model list.
+#[doc(hidden)]
+pub fn check_inventory(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
+    inventory::check(root, slot, candidate)
+}
+
 #[derive(Clone, Copy)]
 pub enum ProbeModels<'a> {
     Free(&'a [String]),
