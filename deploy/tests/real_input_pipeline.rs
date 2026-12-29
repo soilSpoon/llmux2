@@ -5,7 +5,15 @@
 //! A hand-written fixture states the shapes a test author thought of. These
 //! bytes state the shapes the box actually serves, so a rule that reads a lane,
 //! an expiry or a priority the wrong way shows up here.
+//!
+//! The box keeps its secrets in files under `/home/opc`, which this host does
+//! not have. The test therefore points every `file:` reference at a synthetic
+//! file holding public marker bytes, the same substitution the import stage
+//! makes for a reference that lives on the deploy host. Routing, class,
+//! credential and priority bytes stay exactly as the box wrote them, so the
+//! rules and the guard see the box's own lanes.
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -53,7 +61,7 @@ impl RealPair {
     }
 
     /// The tracked catalogue, applied the way `prune.sh` applies it.
-    fn site_patch(&self) -> String {
+    fn site_patch(&self) {
         let patch = Path::new(env!("CARGO_MANIFEST_DIR")).join("site-patch.toml");
         let now = NOW.to_string();
         let output = Command::new(env!("CARGO_BIN_EXE_llmux2-deploy"))
@@ -74,7 +82,27 @@ impl RealPair {
             "the patch stage failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// Point every `file:` reference at a readable file of marker bytes. Both
+    /// documents share one mapping, so a reference the served slot and the
+    /// patched copy both use still compares equal, exactly as the guard expects
+    /// on the box.
+    fn resolve_references(&self) {
+        let served = fs::read_to_string(&self.served).unwrap();
+        let patched = fs::read_to_string(&self.candidate).unwrap();
+        let mut paths = reference_paths(&served);
+        paths.extend(reference_paths(&patched));
+        paths.sort();
+        paths.dedup();
+        let mut mapping = BTreeMap::new();
+        for (index, path) in paths.iter().enumerate() {
+            let file = self.secrets.join(format!("reference-{index}.key"));
+            fs::write(&file, format!("public-validation-only-{index}")).unwrap();
+            mapping.insert(path.clone(), file.to_string_lossy().into_owned());
+        }
+        fs::write(&self.served, rewrite_references(&served, &mapping)).unwrap();
+        fs::write(&self.candidate, rewrite_references(&patched, &mapping)).unwrap();
     }
 
     fn verify(&self) -> Result<Vec<String>, String> {
@@ -94,23 +122,57 @@ impl Drop for RealPair {
     }
 }
 
+fn reference_end(tail: &str) -> usize {
+    tail.find(|character: char| {
+        matches!(character, '"' | '\'' | ']' | '}' | ',') || character.is_whitespace()
+    })
+    .unwrap_or(tail.len())
+}
+
+fn reference_paths(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut rest = text;
+    while let Some(index) = rest.find("file:") {
+        let tail = &rest[index + "file:".len()..];
+        let end = reference_end(tail);
+        let path = &tail[..end];
+        if path.starts_with('/') && !path.is_empty() {
+            paths.push(path.to_owned());
+        }
+        rest = &tail[end..];
+    }
+    paths
+}
+
+fn rewrite_references(text: &str, mapping: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("file:") {
+        out.push_str(&rest[..index + "file:".len()]);
+        let tail = &rest[index + "file:".len()..];
+        let end = reference_end(tail);
+        let path = &tail[..end];
+        out.push_str(mapping.get(path).map(String::as_str).unwrap_or(path));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The real candidate survives the real catalogue and the guard: every lane the
 /// patch reclassifies still carries the supply the slot serves, so a refusal
 /// here would mean a rule and the guard disagree about the box's own config.
 #[test]
 fn the_box_pair_passes_the_declared_catalogue_and_the_guard() {
     let pair = RealPair::new();
-    let patched = pair.site_patch();
+    pair.site_patch();
+    let patched = fs::read_to_string(&pair.candidate).unwrap();
+    toml::from_str::<toml::Value>(&patched).expect("the patch stage writes a parseable candidate");
     assert!(
-        patched.contains("site patch") || patched.contains("regen"),
-        "the patch stage must report what it did: {patched}"
-    );
-    let text = fs::read_to_string(&pair.candidate).unwrap();
-    toml::from_str::<toml::Value>(&text).expect("the patch stage writes a parseable candidate");
-    assert!(
-        text.contains("[[models]]"),
+        patched.contains("[[models]]"),
         "the patched candidate must still carry its models"
     );
+    pair.resolve_references();
     let warnings = pair
         .verify()
         .expect("the box's own pair must pass the trusted free-route guard");

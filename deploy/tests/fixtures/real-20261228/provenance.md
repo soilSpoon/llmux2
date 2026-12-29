@@ -14,6 +14,16 @@ is secret material and is not committed, so the test runs the tracked
 `deploy/site-patch.toml` catalogue and the post-patch guard on these bytes; the
 import stage is not replayed.
 
+The box's secrets live in files under `/home/opc`, which a runner does not have,
+and `server.key_policies[].key` is one reference the import stage's marker
+substitution does not cover. The test therefore copies both documents into a
+temporary directory and points every `file:` reference there at a synthetic file
+of public marker bytes, the same substitution the import stage makes for a
+reference that lives on the deploy host. Both documents share one mapping, so a
+reference the served slot and the patched copy both use still compares equal.
+Routing, class, credential and priority bytes reach the rules unchanged; no row
+is dropped and no comparison is skipped.
+
 ## Why these files carry no secret
 
 - Every `key`, `client_keys` entry and `dashboard_key` is an `env:` or `file:`
