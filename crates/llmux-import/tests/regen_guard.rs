@@ -2557,7 +2557,7 @@ fn recovered_model_export() -> String {
 /// Which of the follow-up regressions this commit proves red first. The others
 /// return early so the run reports the focused failure; the fix commit removes
 /// this gate and runs all of them.
-const RED_FOCUS: &str = "security";
+const RED_FOCUS: &str = "order";
 
 fn focused(only: &str) -> bool {
     RED_FOCUS == "all" || RED_FOCUS == only
@@ -2782,22 +2782,23 @@ fn an_overlay_supplied_route_needs_no_alias_evidence() {
     }));
 }
 
-/// The export answers to the served model's name as an alias of `other`, and it
-/// also answers to the served aliases there. The whole model stays out, but the
-/// aliases it would have kept now name an unrestricted model, so the served key
-/// restriction would be lost if the transfer were not refused.
+/// The export answers to the served model's name as an alias of `other`, whose
+/// overlay-stated restriction matches the served copy, so the name transfer is
+/// allowed and the whole model stays out. The export also hands one served alias
+/// to `third`, which states no restriction: that spelling would be served wider
+/// than the copy the site keeps keys out of, so the transfer must be refused.
 fn all_spellings_taken_by_candidate_export() -> String {
     r#"{
         "provider_connections":[{"id":"keyed","provider":"openai","auth_type":"apikey","api_key":"synthetic-key","is_active":1}],
         "api_keys":[{"key":"synthetic-client"}],
         "combos":[
-            {"id":"other-id","name":"other","data":{"name":"other","strategy":"priority","models":["openai/other"]}}
+            {"id":"other-id","name":"other","data":{"name":"other","strategy":"priority","models":["openai/other"]}},
+            {"id":"third-id","name":"third","data":{"name":"third","strategy":"priority","models":["openai/third"]}}
         ],
         "key_value":{"modelAliases":{}},
         "model_combo_mappings":[
-            {"pattern":"glm-4.7-flash","combo_id":"other-id","enabled":1,"priority":2},
-            {"pattern":"cfp/zai-org/glm-4.7-flash","combo_id":"other-id","enabled":1,"priority":1},
-            {"pattern":"cfpd/zai-org/glm-4.7-flash","combo_id":"other-id","enabled":1,"priority":0}
+            {"pattern":"glm-4.7-flash","combo_id":"other-id","enabled":1,"priority":1},
+            {"pattern":"cfpd/zai-org/glm-4.7-flash","combo_id":"third-id","enabled":1,"priority":0}
         ]
     }"#
     .to_owned()
@@ -2814,17 +2815,28 @@ fn aliases_transferred_with_a_taken_model_name_keep_their_restriction() {
         "trusted.toml",
         &restricted_alias_taken_trusted_config(),
     );
+    let overlay = write(
+        dir.path(),
+        "site.toml",
+        r#"[server]
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[models]]
+name = "other"
+allowed_keys = ["env:TRUSTED_CLIENT_KEY"]
+"#,
+    );
     let output_path = dir.path().join("out.toml");
     let output = run_import_input(
         dir.path(),
         &all_spellings_taken_by_candidate_export(),
         &trusted,
         &output_path,
-        &[],
+        &[PathBuf::from("--overlay"), overlay],
     );
     assert!(
         !output.status.success(),
-        "handing restricted spellings to an unrestricted model must stop the run, \
+        "handing a restricted spelling to an unrestricted model must stop the run, \
          even when the served model name itself is taken"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2833,8 +2845,8 @@ fn aliases_transferred_with_a_taken_model_name_keep_their_restriction() {
         "the refusal must name the restriction: {stderr}"
     );
     assert!(
-        stderr.contains("now names model other"),
-        "the refusal must name the new owner: {stderr}"
+        stderr.contains("now names model third"),
+        "the refusal must name the owner that widened the alias: {stderr}"
     );
     assert!(
         !output_path.exists(),
