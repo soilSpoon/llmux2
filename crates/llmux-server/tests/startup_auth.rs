@@ -140,6 +140,8 @@ fn write_autoclaw_state(path: &Path, base: &str) {
 /// the same token endpoint, which refuses the disabled one's refresh token.
 fn disabled_credential_config(dir: &Path, base: &str) -> String {
     write_file(&dir.join("client"), "gateway-key");
+    write_file(&dir.join("live-refresh"), "live-refresh");
+    write_file(&dir.join("withheld-refresh"), "withheld-refresh");
     format!(
         r#"
 [server]
@@ -151,7 +153,7 @@ kind = "oauth"
 provider = "openai_compat"
 token_url = "{base}/token"
 client_id = "client-id"
-refresh_token = "live-refresh"
+refresh_token = "file:{dir}/live-refresh"
 
 [[credentials]]
 id = "withheld"
@@ -159,7 +161,7 @@ kind = "oauth"
 provider = "openai_compat"
 token_url = "{base}/token"
 client_id = "client-id"
-refresh_token = "withheld-refresh"
+refresh_token = "file:{dir}/withheld-refresh"
 disabled = true
 
 [[models]]
@@ -188,6 +190,7 @@ fn autoclaw_config(dir: &Path, base: &str, state: &Path) -> String {
     write_file(&dir.join("client"), "gateway-key");
     write_file(&dir.join("app-id"), "synthetic-app-id");
     write_file(&dir.join("app-key"), "synthetic-app-key");
+    write_file(&dir.join("healthy-key"), "healthy-key");
     format!(
         r#"
 [server]
@@ -205,7 +208,7 @@ app_key = "file:{dir}/app-key"
 id = "healthy"
 kind = "api_key"
 provider = "openai_compat"
-key = "healthy-key"
+key = "file:{dir}/healthy-key"
 
 [[models]]
 name = "glm"

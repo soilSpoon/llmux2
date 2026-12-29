@@ -33,13 +33,13 @@ use llmux_providers::nous_portal::{NousPortalConfig, NousPortalSource};
 use llmux_providers::oauth::{OAuthConfig, OAuthCredentialSource};
 use llmux_providers::{
     truncate_middle_for_format, AcpAgent, DevinAcp, DevinAcpConfig, NoAuthSource, OpenAiCompat,
-    RequestMetadata, Retrying, Starter, StaticKey, FIRST_RETRY,
+    RequestMetadata, StaticKey,
 };
 use llmux_providers::{DahlConfig, DahlCredentialSource};
 use llmux_types::{
-    provider, AcpAgentSpec, AuthError, ContextOverflow, CredentialSource, GatewayRequest,
-    GatewayResponse, InboundFormat, LegStateFile, ProviderRegistry, RequestId, SpoolStore,
-    SseEvent, TrafficClass, UpstreamError, MINIMAL_OPENAI_CHAT_COST,
+    provider, AcpAgentSpec, ContextOverflow, CredentialSource, GatewayRequest, GatewayResponse,
+    InboundFormat, LegStateFile, ProviderRegistry, RequestId, SpoolStore, SseEvent, TrafficClass,
+    UpstreamError, MINIMAL_OPENAI_CHAT_COST,
 };
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -250,29 +250,6 @@ fn static_sources(
             Ok((id, Arc::new(source) as Arc<dyn CredentialSource>))
         })
         .collect()
-}
-
-/// Wraps a dynamic credential's start so a refused remote sign-in degrades
-/// that one credential instead of aborting the build. A credential the config
-/// disables is never contacted; it signs in only when a request needs it,
-/// which is the path an admin re-enable takes.
-async fn dynamic_source<F, Fut>(
-    id: Arc<str>,
-    disabled: &std::collections::HashSet<Arc<str>>,
-    starter: F,
-) -> Result<Arc<dyn CredentialSource>, AuthError>
-where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut:
-        std::future::Future<Output = Result<Arc<dyn CredentialSource>, AuthError>> + Send + 'static,
-{
-    let start: Starter = Arc::new(move || Box::pin(starter()));
-    if disabled.contains(&id) {
-        let source: Arc<dyn CredentialSource> = Retrying::hold(id, start);
-        return Ok(source);
-    }
-    let source: Arc<dyn CredentialSource> = Retrying::start(id, start, FIRST_RETRY).await?;
-    Ok(source)
 }
 
 pub fn validate_startup(mut config: RuntimeConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -855,52 +832,28 @@ async fn build(
         oauth.refresh_token_path = credential.refresh_token_path;
         oauth.refresh_skew = credential.refresh_skew;
         oauth.request_timeout = credential.request_timeout;
-        sources.insert(
-            id.clone(),
-            dynamic_source(id, &config.credential_disabled, move || {
-                let oauth = oauth.clone();
-                async move {
-                    Ok(Arc::new(OAuthCredentialSource::start(oauth).await?)
-                        as Arc<dyn CredentialSource>)
-                }
-            })
-            .await?,
-        );
+        sources.insert(id, Arc::new(OAuthCredentialSource::start(oauth).await?));
     }
     for (id, credential) in std::mem::take(&mut config.nous) {
         let mut nous = NousPortalConfig::new(credential.state_path);
         nous.refresh_skew = credential.refresh_skew;
         nous.request_timeout = credential.request_timeout;
-        sources.insert(
-            id.clone(),
-            dynamic_source(id, &config.credential_disabled, move || {
-                let nous = nous.clone();
-                async move {
-                    Ok(Arc::new(NousPortalSource::start(nous).await?) as Arc<dyn CredentialSource>)
-                }
-            })
-            .await?,
-        );
+        sources.insert(id, Arc::new(NousPortalSource::start(nous).await?));
     }
     for (id, credential) in std::mem::take(&mut config.dahl) {
-        let dahl = DahlConfig {
-            base_url: credential.base_url,
-            fingerprint: credential.fingerprint,
-            state_path: credential.state_path,
-            allocation_tokens: credential.allocation_tokens,
-            allocate_entire_pool: credential.allocate_entire_pool,
-            request_timeout: credential.request_timeout,
-        };
         sources.insert(
-            id.clone(),
-            dynamic_source(id, &config.credential_disabled, move || {
-                let dahl = dahl.clone();
-                async move {
-                    Ok(Arc::new(DahlCredentialSource::start(dahl).await?)
-                        as Arc<dyn CredentialSource>)
-                }
-            })
-            .await?,
+            id,
+            Arc::new(
+                DahlCredentialSource::start(DahlConfig {
+                    base_url: credential.base_url,
+                    fingerprint: credential.fingerprint,
+                    state_path: credential.state_path,
+                    allocation_tokens: credential.allocation_tokens,
+                    allocate_entire_pool: credential.allocate_entire_pool,
+                    request_timeout: credential.request_timeout,
+                })
+                .await?,
+            ),
         );
     }
     for (id, credential) in std::mem::take(&mut config.autoclaw) {
@@ -911,17 +864,7 @@ async fn build(
         );
         autoclaw.refresh_skew = credential.refresh_skew;
         autoclaw.request_timeout = credential.request_timeout;
-        sources.insert(
-            id.clone(),
-            dynamic_source(id, &config.credential_disabled, move || {
-                let autoclaw = autoclaw.clone();
-                async move {
-                    Ok(Arc::new(AutoClawPortalSource::start(autoclaw).await?)
-                        as Arc<dyn CredentialSource>)
-                }
-            })
-            .await?,
-        );
+        sources.insert(id, Arc::new(AutoClawPortalSource::start(autoclaw).await?));
     }
     // acp_agent credentials name a local child process, not remote auth; the
     // executor still requires a source per referenced credential id.
