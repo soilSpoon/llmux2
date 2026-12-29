@@ -442,6 +442,106 @@ fn materialize_pair_opened_shells(
     Ok(())
 }
 
+/// A stated `allowed_keys` entry and, when this host can read it, the gateway
+/// key it names.
+///
+/// The configuration loader compares resolved values, not reference strings: a
+/// key stated as `env:NAME` in one row and as `file:PATH` in another is one key
+/// when their values match. A reference this host cannot read cannot be
+/// compared by value, and the name is then all there is to go on.
+#[derive(Clone)]
+struct StatedKey {
+    reference: String,
+    value: Option<String>,
+}
+
+/// What two stated keys say about each other.
+enum Agreement {
+    /// They name the same gateway key.
+    Same,
+    /// They name different gateway keys.
+    Different,
+    /// One cannot be read here and they are stated differently, so nothing
+    /// proves they name the same gateway key.
+    Unproven,
+}
+
+/// The gateway key a `allowed_keys` reference resolves to, or `None` when it
+/// names an `env:`/`file:` reference this host cannot read. A reference with
+/// neither prefix is the key itself.
+fn resolved_key(reference: &str) -> Option<String> {
+    if let Some(name) = reference
+        .strip_prefix("env:")
+        .filter(|name| !name.is_empty())
+    {
+        return std::env::var(name)
+            .ok()
+            .map(|value| value.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    if let Some(path) = reference
+        .strip_prefix("file:")
+        .filter(|path| !path.is_empty())
+    {
+        return std::fs::read_to_string(path)
+            .ok()
+            .map(|value| value.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    Some(reference.to_owned())
+}
+
+fn stated_key(reference: &str) -> StatedKey {
+    StatedKey {
+        reference: reference.to_owned(),
+        value: resolved_key(reference),
+    }
+}
+
+fn agreement(left: &StatedKey, right: &StatedKey) -> Agreement {
+    match (&left.value, &right.value) {
+        (Some(left), Some(right)) if left == right => Agreement::Same,
+        (Some(_), Some(_)) => Agreement::Different,
+        _ if left.reference == right.reference => Agreement::Same,
+        _ => Agreement::Unproven,
+    }
+}
+
+/// One row's stated `allowed_keys`, each reference beside the key it names when
+/// this host can read it.
+fn stated_keys(row: &Value) -> Option<Vec<StatedKey>> {
+    row.get("allowed_keys")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(stated_key)
+                .collect()
+        })
+}
+
+/// The entries of `left` whose key `right` also allows, keeping `left`'s
+/// references, and whether a comparison could not be decided on this host.
+fn keys_both_allow(left: &[StatedKey], right: &[StatedKey]) -> (Vec<StatedKey>, bool) {
+    let mut kept = Vec::new();
+    let mut unproven = false;
+    for stated in left {
+        let mut shared = false;
+        for other in right {
+            match agreement(stated, other) {
+                Agreement::Same => {
+                    shared = true;
+                    break;
+                }
+                Agreement::Different => {}
+                Agreement::Unproven => unproven = true,
+            }
+        }
+        if shared {
+            kept.push(stated.clone());
+        }
+    }
+    (kept, unproven)
+}
+
 /// The settings of an added shell that the result decides, not the source row:
 /// its aliases and its key restriction.
 ///
@@ -458,56 +558,11 @@ fn materialize_pair_opened_shells(
 /// call it nor deny a key the row that held it allowed. When the two sides allow
 /// no key in common the import stops: stating either set would widen one way and
 /// deny the other, and the pair cannot be served honestly.
-/// The value a `allowed_keys` reference resolves to, so two references that
-/// name the same gateway key compare equal.
-///
-/// The configuration loader compares resolved values, not reference strings: a
-/// key stated as `env:NAME` in one row and as `file:PATH` in another is one key
-/// when their values match. Comparing the strings instead denied a key both rows
-/// allowed, which the client saw as a 403 on the reassigned spelling. An
-/// unreadable or literal reference is compared as itself; the final validation
-/// reports that reference on its own terms.
-fn key_value(reference: &str) -> String {
-    if let Some(name) = reference
-        .strip_prefix("env:")
-        .filter(|name| !name.is_empty())
-    {
-        if let Ok(value) = std::env::var(name) {
-            return value.trim_end_matches(['\r', '\n']).to_owned();
-        }
-    } else if let Some(path) = reference
-        .strip_prefix("file:")
-        .filter(|path| !path.is_empty())
-    {
-        if let Ok(value) = std::fs::read_to_string(path) {
-            return value.trim_end_matches(['\r', '\n']).to_owned();
-        }
-    }
-    reference.to_owned()
-}
-
-/// One row's stated `allowed_keys`, each reference beside the value it resolves
-/// to.
-fn stated_keys(row: &Value) -> Option<Vec<(String, String)>> {
-    row.get("allowed_keys")
-        .and_then(Value::as_array)
-        .map(|keys| {
-            keys.iter()
-                .filter_map(Value::as_str)
-                .map(|reference| (reference.to_owned(), key_value(reference)))
-                .collect()
-        })
-}
-
-/// The entries of `left` whose value also appears in `right`, keeping `left`'s
-/// references: the set that allows exactly the keys both sets allow.
-fn keys_both_allow(left: &[(String, String)], right: &[(String, String)]) -> Vec<(String, String)> {
-    left.iter()
-        .filter(|(_, value)| right.iter().any(|(_, other)| other == value))
-        .cloned()
-        .collect()
-}
-
+/// When this host cannot read an `env:`/`file:` reference either side states,
+/// the comparison cannot decide a shared key, and the stop says so: it reports
+/// that no shared key could be proven here rather than a confirmed disjoint set.
+/// No reference and no key is printed, because a reference may be the key itself
+/// and the message reaches the importer's log.
 fn state_shell_settings(
     row: &mut Value,
     request: &str,
@@ -538,15 +593,17 @@ fn state_shell_settings(
             }
         }
     }
-    let mut owners: Option<Vec<(String, String)>> = None;
+    let mut owners: Option<Vec<StatedKey>> = None;
+    let mut unproven = false;
     for keys in owner_keys {
-        let yielding: Vec<(String, String)> = keys
-            .iter()
-            .map(|reference| (reference.clone(), key_value(reference)))
-            .collect();
+        let yielding: Vec<StatedKey> = keys.iter().map(|reference| stated_key(reference)).collect();
         owners = Some(match owners {
             None => yielding,
-            Some(previous) => keys_both_allow(&previous, &yielding),
+            Some(previous) => {
+                let (kept, undecided) = keys_both_allow(&previous, &yielding);
+                unproven |= undecided;
+                kept
+            }
         });
     }
     let Some(owners) = owners else {
@@ -554,32 +611,31 @@ fn state_shell_settings(
     };
     let own = stated_keys(row);
     let stated = match &own {
-        Some(own) => keys_both_allow(own, &owners),
+        Some(own) => {
+            let (kept, undecided) = keys_both_allow(own, &owners);
+            unproven |= undecided;
+            kept
+        }
         None => owners.clone(),
     };
     if stated.is_empty() {
-        let own_refs: Vec<&str> = own
-            .as_ref()
-            .map(|own| {
-                own.iter()
-                    .map(|(reference, _)| reference.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let owner_refs: Vec<&str> = owners
-            .iter()
-            .map(|(reference, _)| reference.as_str())
-            .collect();
+        if unproven {
+            return Err(format!(
+                "model {request}: the spelling a declared upgrade pair opens is restricted by the \
+                 row the shell copies and by the row that held it as an alias, and this host \
+                 cannot read every `env:`/`file:` key reference they state, so it cannot prove a \
+                 key the two allow; the import stops rather than widen who may call the spelling \
+                 (no reference is printed: a reference may be the key)"
+            ));
+        }
         return Err(format!(
-            "model {request}: the spelling a declared upgrade pair opens is restricted by the \
-             row the shell copies ({}) and by the row that held it as an alias ({}), and the two \
-             allow no key in common; stating either set would grant a key the other denied or \
-             deny a key the other allowed, so the import stops",
-            own_refs.join(", "),
-            owner_refs.join(", ")
+            "model {request}: the spelling a declared upgrade pair opens is restricted by the row \
+             the shell copies and by the row that held it as an alias, and the two allow no key in \
+             common; stating either set would grant a key the other denied or deny a key the other \
+             allowed, so the import stops (no reference is printed: a reference may be the key)"
         ));
     }
-    let references: Vec<String> = stated.into_iter().map(|(reference, _)| reference).collect();
+    let references: Vec<String> = stated.into_iter().map(|stated| stated.reference).collect();
     row["allowed_keys"] = json!(references);
     Ok(())
 }
@@ -610,7 +666,8 @@ fn derived_shell_row(
     if !streams {
         row["capabilities"] = json!({"stream": false});
     }
-    let mut allowed: Option<Vec<(String, String)>> = None;
+    let mut allowed: Option<Vec<StatedKey>> = None;
+    let mut unproven = false;
     let mut every_states = !supplies.is_empty();
     for supply in &supplies {
         let Some(keys) = stated_keys(supply) else {
@@ -619,21 +676,33 @@ fn derived_shell_row(
         };
         allowed = Some(match allowed {
             None => keys,
-            Some(previous) => keys_both_allow(&previous, &keys),
+            Some(previous) => {
+                let (kept, undecided) = keys_both_allow(&previous, &keys);
+                unproven |= undecided;
+                kept
+            }
         });
     }
     if every_states {
         if let Some(allowed) = allowed {
             if allowed.is_empty() {
+                if unproven {
+                    return Err(format!(
+                        "model {request}: the supply models that open it restrict it to key sets \
+                         this host cannot compare, because it cannot read every \
+                         `env:`/`file:` key reference they state, so the request row cannot \
+                         prove a shared key; the import stops rather than widen access (no \
+                         reference is printed: a reference may be the key)"
+                    ));
+                }
                 return Err(format!(
                     "model {request}: the supply models that open it restrict it to key sets \
-                     they do not share; the request row cannot honour both, so the import stops"
+                     they do not share; the request row cannot honour both, so the import stops \
+                     (no reference is printed: a reference may be the key)"
                 ));
             }
-            let references: Vec<String> = allowed
-                .into_iter()
-                .map(|(reference, _)| reference)
-                .collect();
+            let references: Vec<String> =
+                allowed.into_iter().map(|stated| stated.reference).collect();
             row["allowed_keys"] = json!(references);
         }
     }

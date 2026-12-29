@@ -1407,9 +1407,14 @@ spelling the pair takes when that row restricted `allowed_keys`. That
 restriction SHALL be compared by the gateway key each reference resolves to,
 because the loader compares resolved values, and SHALL be the set the copied row
 and the rows that held the spelling both allow. When no key is allowed by both,
-the import SHALL stop and name the two restrictions instead of stating either
-set, because stating one grants a key the other denied or denies a key the other
-allowed. A request row
+the import SHALL stop instead of stating either set, because stating one grants a
+key the other denied or denies a key the other allowed. The stop SHALL report the
+model and the reason, and SHALL NOT print any stated reference or the key it
+names, because a reference may be the key itself and the message reaches the
+importer's log. When a stated `env:`/`file:` reference cannot be read on the
+importing host and the two sets therefore cannot be compared, the stop SHALL say
+that no shared key could be proven on this host rather than report a confirmed
+mismatch, and two rows naming the same reference name the same key. A request row
 that still carries legs SHALL NOT be
 rewritten by this rule. When the supply model, or a leg the pair names, does not
 survive, the import SHALL drop the pair and the name together and report both.
@@ -1443,6 +1448,15 @@ and the supply legs it names survive the candidate
 THEN the candidate keeps the request row as a zero-leg model shell with its
 aliases and keeps the pair, and the imported result names the shell and the pair
 that opens it, so the request name still routes to the pair's supply leg.
+
+#### Scenario: The shell's key stop prints no key
+
+WHEN the shell of a pair-opened request name would state no key in common
+because the row it copies and the row that held the spelling allow disjoint sets,
+or because this host cannot read the references either side states,
+THEN the import stops with the model and the reason, states that a shared key
+could not be proven when a reference could not be read, and prints neither a
+stated reference nor the key any reference names.
 
 #### Scenario: A pair-opened request name absent from both inputs is added
 

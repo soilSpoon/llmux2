@@ -1142,3 +1142,201 @@ fn a_request_row_the_supplies_restrict_differently_stops_the_import() {
         "the import writes no candidate when it stops: {error}"
     );
 }
+
+/// Devin finding 11 (security): the refusal must not print a stated
+/// `allowed_keys` entry. Valid configuration states keys by reference, so this
+/// checks the reference names too: the refusal names the model and the reason,
+/// never the key material or the reference that locates it.
+fn single_key_overlay(key: &str, supply_deployments: &str) -> String {
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["{key}", "{BUYER_KEY}"]
+
+[[models]]
+name = "{SUPPLY}"
+allowed_keys = ["{key}"]
+
+[[models.deployments]]
+id = "{SUPPLY_LEG}"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{SUPPLY}"
+billing = "free"
+
+[[model_upgrades]]
+request = "{REQUEST}"
+supply = "{SUPPLY}"
+{supply_deployments}
+"#
+    )
+}
+
+/// A TOML list of quoted references.
+fn quoted(references: &[&str]) -> String {
+    let mut text = String::from("[");
+    for (index, reference) in references.iter().enumerate() {
+        if index > 0 {
+            text.push_str(", ");
+        }
+        text.push('"');
+        text.push_str(reference);
+        text.push('"');
+    }
+    text.push(']');
+    text
+}
+
+/// The owner row whose restriction on the leased spelling shares no key with
+/// the supply the shell copies. Its own `client_keys` admit the key it states,
+/// which the loader requires of every row.
+fn disjoint_alias_owner(key: &str) -> String {
+    let client_keys = quoted(&[BUYER_KEY, key]);
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = {client_keys}
+
+[[credentials]]
+id = "{TRUSTED_CREDENTIAL}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREE_KEY"
+
+[[models]]
+name = "muse-spark-1.1"
+aliases = ["{REQUEST}"]
+allowed_keys = ["{key}"]
+
+[[models.deployments]]
+id = "{TRUSTED_LEG}"
+credential = "{TRUSTED_CREDENTIAL}"
+upstream_model = "muse-spark-1.1"
+base_url = "https://free.example/v1"
+billing = "free"
+"#
+    )
+}
+
+fn disjoint_shell_error(supply_key: &str, owner_key: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LLMUX_TEST_BUYER_KEY", "synthetic-buyer-key");
+    std::env::set_var("LLMUX_TEST_SUPPLY_KEY", "synthetic-supply-key");
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        single_key_overlay(
+            supply_key,
+            &format!("supply_deployments = [\"{SUPPLY_LEG}\"]"),
+        ),
+    )
+    .unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, disjoint_alias_owner(owner_key)).unwrap();
+    let output = dir.path().join("out.toml");
+    let error = llmux_import::import_with_options(
+        &two_key_fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            trusted_config: Some(&trusted_path),
+            ..ImportOptions::default()
+        },
+    )
+    .err()
+    .expect("the import stops when the two restrictions share no key");
+    assert!(!output.exists(), "no candidate is written: {error}");
+    error
+}
+
+const SUPPLY_KEY: &str = "env:LLMUX_TEST_SUPPLY_KEY";
+
+#[test]
+fn a_stated_gateway_key_never_reaches_the_import_error() {
+    let error = disjoint_shell_error(SUPPLY_KEY, BUYER_KEY);
+    assert!(
+        error.contains(REQUEST),
+        "the refusal still names the spelling: {error}"
+    );
+    assert!(
+        !error.contains("LLMUX_TEST_SUPPLY_KEY")
+            && !error.contains("LLMUX_TEST_BUYER_KEY")
+            && !error.contains("synthetic-"),
+        "the refusal prints neither stated reference nor the key it names: {error}"
+    );
+}
+
+#[test]
+fn an_unreadable_reference_is_reported_as_unproven_not_as_disjoint() {
+    std::env::remove_var("LLMUX_TEST_OFFLINE_SUPPLY_KEY");
+    std::env::remove_var("LLMUX_TEST_OFFLINE_OWNER_KEY");
+    let error = disjoint_shell_error(
+        "env:LLMUX_TEST_OFFLINE_SUPPLY_KEY",
+        "env:LLMUX_TEST_OFFLINE_OWNER_KEY",
+    );
+    assert!(
+        error.contains("cannot prove"),
+        "the refusal states that this host could not prove a shared key: {error}"
+    );
+    assert!(
+        !error.contains("no key in common"),
+        "an unreadable reference is not reported as a confirmed mismatch: {error}"
+    );
+    assert!(
+        !error.contains("LLMUX_TEST_OFFLINE"),
+        "the refusal prints no reference: {error}"
+    );
+}
+
+/// Devin finding 12, control: two rows naming the same unreadable reference
+/// name the same gateway key, because the name is what identifies it. Refusing
+/// this pair would drop a key both rows really allow.
+#[test]
+fn two_rows_naming_the_same_unreadable_reference_still_share_it() {
+    const SHARED: &str = "env:LLMUX_TEST_OFFLINE_SHARED_KEY";
+    std::env::remove_var("LLMUX_TEST_OFFLINE_SHARED_KEY");
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LLMUX_TEST_BUYER_KEY", "synthetic-buyer-key");
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        single_key_overlay(SHARED, &format!("supply_deployments = [\"{SUPPLY_LEG}\"]")),
+    )
+    .unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, disjoint_alias_owner(SHARED)).unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &two_key_fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            trusted_config: Some(&trusted_path),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("the shared reference regenerates");
+
+    let text = fs::read_to_string(&output).unwrap();
+    let shell = toml::from_str::<toml::Value>(&text).expect("the result is TOML");
+    let shell = shell["models"]
+        .as_array()
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|model| model["name"].as_str() == Some(REQUEST))
+        })
+        .expect("the pair-opened name keeps a row");
+    let allowed: Vec<&str> = shell["allowed_keys"]
+        .as_array()
+        .map(|keys| keys.iter().filter_map(|key| key.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        allowed,
+        [SHARED],
+        "the shell states the shared reference: {text}"
+    );
+}
