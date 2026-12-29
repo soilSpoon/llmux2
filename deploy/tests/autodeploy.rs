@@ -1415,3 +1415,131 @@ fn pr289_arm64_release_ships_the_reload_command() {
         "autodeploy must accept and install llmux2-reload"
     );
 }
+
+/// A release whose repository no longer carries the retire declaration: the
+/// documented way a completed retirement ends. The packager omits the file, so
+/// this rebuilds the fixture's package, tarball and manifest the same way.
+fn release_without_the_retire_declaration(fixture: &Fixture) {
+    let package = fixture
+        .root
+        .join("package-src")
+        .join(format!("llmux2-{}-aarch64-linux-gnu", fixture.target));
+    fs::remove_file(package.join("retire-credentials.toml")).unwrap();
+    let tarball = fixture.root.join("release.tar.gz");
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(package.parent().unwrap())
+        .arg(format!("llmux2-{}-aarch64-linux-gnu", fixture.target))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("latest.json")).unwrap()).unwrap();
+    manifest["files"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|file| file["name"].as_str() != Some("retire-credentials.toml"));
+    manifest["tarball"]["sha256"] = json!(sha256(&tarball));
+    manifest["tarball"]["size"] = json!(fs::metadata(&tarball).unwrap().len());
+    fs::write(
+        fixture.root.join("latest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The declaration is the one optional release file: a release that has
+/// cleared the entry must validate and install, and the copy the previous
+/// release left behind must leave with the code that read it. Every other file
+/// stays required and is installed from the released bytes.
+#[test]
+fn a_release_without_the_retire_declaration_installs_and_clears_it() {
+    let fixture = Fixture::new_nondefault_root();
+    // Model the box after the completed retirement: the previous release
+    // installed the declaration and its sidecar.
+    fs::write(
+        fixture.root.join("bin/retire-credentials.toml"),
+        "schema_version = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("bin/retire-credentials.toml.sha256"),
+        "an older hash\n",
+    )
+    .unwrap();
+    release_without_the_retire_declaration(&fixture);
+    fs::write(fixture.root.join("build"), &fixture.target).unwrap();
+
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    assert!(
+        !fixture.root.join("bin/retire-credentials.toml").exists(),
+        "the installed declaration outlived the release that cleared the entry"
+    );
+    assert!(
+        !fixture
+            .root
+            .join("bin/retire-credentials.toml.sha256")
+            .exists(),
+        "the installed sidecar outlived the release that cleared the entry"
+    );
+    let package = fixture
+        .root
+        .join("package-src")
+        .join(format!("llmux2-{}-aarch64-linux-gnu", fixture.target));
+    for name in RELEASE_FILES {
+        if name == "retire-credentials.toml" {
+            continue;
+        }
+        let installed = fixture.root.join("bin").join(name);
+        assert!(installed.is_file(), "{name} must still be installed");
+        assert_eq!(
+            sha256(&installed),
+            sha256(&package.join(name)),
+            "{name} must be installed from the released bytes"
+        );
+    }
+    assert_eq!(
+        fixture.deploy_calls(),
+        "",
+        "completing the tool installation must not repeat the slot transition"
+    );
+}
+
+/// The optional rule does not weaken a release that still carries the
+/// declaration: it installs and publishes its released hash exactly as before.
+#[test]
+fn a_release_with_the_retire_declaration_still_installs_it() {
+    let fixture = Fixture::new_nondefault_root();
+    fs::write(fixture.root.join("build"), &fixture.target).unwrap();
+
+    let output = fixture.run();
+    assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
+    let package = fixture
+        .root
+        .join("package-src")
+        .join(format!("llmux2-{}-aarch64-linux-gnu", fixture.target));
+    let declaration = fixture.root.join("bin/retire-credentials.toml");
+    assert!(
+        declaration.is_file(),
+        "a release that carries the declaration must install it"
+    );
+    assert_eq!(
+        sha256(&declaration),
+        sha256(&package.join("retire-credentials.toml")),
+        "the installed declaration must be the released bytes"
+    );
+    let sidecar = fixture.root.join("bin/retire-credentials.toml.sha256");
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap().trim(),
+        sha256(&declaration),
+        "the install publishes the hash of the bytes it installed"
+    );
+    assert_eq!(
+        fixture.deploy_calls(),
+        "",
+        "completing the tool installation must not repeat the slot transition"
+    );
+}

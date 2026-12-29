@@ -54,6 +54,16 @@ const RELEASE_FILES: [&str; 15] = [
     "dump-omniroute.js",
     "refresh-export.conf",
 ];
+/// Release files a release may omit. A completed retirement ends by clearing
+/// the declaration from the repository: that release still validates and
+/// installs, and the install clears the copy the previous release left, so the
+/// retired credential's permission does not outlive the code that read it.
+const OPTIONAL_RELEASE_FILES: [&str; 1] = ["retire-credentials.toml"];
+
+fn optional_release_file(name: &str) -> bool {
+    OPTIONAL_RELEASE_FILES.contains(&name)
+}
+
 /// Release files whose released hash a run proves against a sidecar beside
 /// them: the wrapper before it runs anything, and the two lists the guard reads
 /// to decide which removals a deploy may accept.
@@ -888,6 +898,11 @@ fn stage_release(package: &Path, release_dir: &Path, manifest: &Value) -> Result
         expected.insert(name.to_owned(), sha.to_owned());
     }
     for required in RELEASE_FILES {
+        // The retire declaration is the one optional file: a release that
+        // clears the entry is the normal end of a completed retirement.
+        if optional_release_file(required) {
+            continue;
+        }
         if !expected.contains_key(required) {
             return Err(format!("manifest does not include {required}").into());
         }
@@ -1165,6 +1180,11 @@ fn release_tools_that_do_not_match(root: &Path, manifest: &Value) -> Vec<&'stati
     let mut stale = Vec::new();
     for name in RELEASE_FILES {
         let Some(expected_sha) = expected.get(name) else {
+            // A release that omits the optional declaration still has to clear
+            // the installed copy; absent from both is a complete installation.
+            if optional_release_file(name) && !root.join("bin").join(name).exists() {
+                continue;
+            }
             stale.push(name);
             continue;
         };
@@ -1250,16 +1270,20 @@ fn release_tools_staged(release_dir: &Path, manifest: &Value) -> bool {
             RELEASE_SYSTEMD_UNITS.contains(&name).then_some((name, sha))
         })
         .collect();
-    RELEASE_FILES.into_iter().all(|name| {
-        expected_tools.get(name).is_some_and(|sha| {
-            crate::file_sha256(&release_dir.join(name)).is_ok_and(|actual| actual == *sha)
+    RELEASE_FILES
+        .into_iter()
+        .all(|name| match expected_tools.get(name) {
+            Some(sha) => {
+                crate::file_sha256(&release_dir.join(name)).is_ok_and(|actual| actual == *sha)
+            }
+            None => optional_release_file(name),
         })
-    }) && RELEASE_SYSTEMD_UNITS.into_iter().all(|name| {
-        expected_systemd.get(name).is_some_and(|sha| {
-            crate::file_sha256(&release_dir.join("systemd").join(name))
-                .is_ok_and(|actual| actual == *sha)
+        && RELEASE_SYSTEMD_UNITS.into_iter().all(|name| {
+            expected_systemd.get(name).is_some_and(|sha| {
+                crate::file_sha256(&release_dir.join("systemd").join(name))
+                    .is_ok_and(|actual| actual == *sha)
+            })
         })
-    })
 }
 
 fn complete_release_tool_installation(
@@ -1292,10 +1316,26 @@ fn complete_release_tool_installation(
     }
 }
 
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
     for name in RELEASE_FILES {
         let source = release_dir.join(name);
         let destination = root.join("bin").join(name);
+        if optional_release_file(name) && !source.is_file() {
+            // The release cleared the entry: the declaration and its sidecar
+            // leave with the code that read them, so a retired credential's
+            // permission cannot outlive the release.
+            remove_if_present(&destination)?;
+            remove_if_present(&root.join("bin").join(format!("{name}.sha256")))?;
+            continue;
+        }
         fs::create_dir_all(destination.parent().unwrap())?;
         // The reviewed data file is not a program: it keeps its own mode so
         // nobody reads it as one.
@@ -1316,6 +1356,9 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
     // so the install publishes the hash of the exact bytes it just installed.
     // A local edit then disagrees with that file and the reader refuses it.
     for name in HASH_SIDECARS {
+        if optional_release_file(name) && !release_dir.join(name).is_file() {
+            continue;
+        }
         let hash = crate::file_sha256(&root.join("bin").join(name))?;
         atomic_write(
             &root.join("bin").join(format!("{name}.sha256")),
@@ -1326,6 +1369,9 @@ fn install_release_tools(root: &Path, release_dir: &Path) -> Result<()> {
     // Re-read what the install wrote: a copy that silently kept older bytes
     // must fail the installation instead of being recorded as deployed.
     for name in RELEASE_FILES {
+        if optional_release_file(name) && !release_dir.join(name).is_file() {
+            continue;
+        }
         let released = crate::file_sha256(&release_dir.join(name))?;
         let installed = crate::file_sha256(&root.join("bin").join(name))?;
         if installed != released {
@@ -1465,6 +1511,9 @@ fn validate_manifest(manifest: &Value, sha: &str) -> Result<()> {
         .as_array()
         .ok_or("latest.json lacks files")?;
     for name in RELEASE_FILES {
+        if optional_release_file(name) {
+            continue;
+        }
         if !files.iter().any(|file| file["name"].as_str() == Some(name)) {
             return Err(format!("latest.json lacks file {name}").into());
         }

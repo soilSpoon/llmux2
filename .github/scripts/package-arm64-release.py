@@ -53,6 +53,11 @@ DATA = [
     ("refresh-export.conf", "deploy/producer/refresh-export.conf"),
 ]
 
+# The retire declaration is the one optional entry: a release that clears it is
+# the normal end of a completed retirement, so its absence is not a missing build
+# input. The autodeploy removes the installed copy when a release omits it.
+OPTIONAL_DATA = {"retire-credentials.toml"}
+
 
 def run(args, **kwargs):
     return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs)
@@ -127,6 +132,8 @@ def main():
     for name, relative in DATA:
         source = Path(relative)
         if not source.is_file():
+            if name in OPTIONAL_DATA:
+                continue
             raise SystemExit(f"missing release data: {source}")
         dest = package / name
         shutil.copy2(source, dest)
