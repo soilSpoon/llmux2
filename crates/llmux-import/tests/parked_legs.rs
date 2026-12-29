@@ -298,15 +298,16 @@ fn export_of_the_parked_list(legs: &ParkedLegs) -> String {
     .to_string()
 }
 
-/// The reviewed list parks 70 supplies, the import drops all 70 from the
-/// candidate, and deleting every entry carries all 70 back. This is the
+/// The reviewed list parks 72 supplies, the import drops all 72 from the
+/// candidate, and deleting every entry carries all 72 back. This is the
 /// rollback claim on the shipped file rather than a hand-written fixture.
 #[test]
-fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
+fn the_shipped_parked_list_leaves_the_candidate_and_comes_back_when_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let legs = ParkedLegs::parse(DEPLOY_PARKED, "deploy/parked-legs.toml")
         .expect("the shipped parked list must be readable");
-    assert_eq!(legs.len(), 70, "the reviewed list parks 70 supplies");
+    let reviewed = legs.len();
+    assert_eq!(reviewed, 72, "the reviewed list parks 72 supplies");
     let mut models: Vec<&str> = legs
         .entries()
         .map(|(_, entry)| entry.model.as_str())
@@ -315,7 +316,7 @@ fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
     models.dedup();
     assert_eq!(
         models.len(),
-        70,
+        reviewed,
         "each parked entry must name its own model"
     );
     for (_, entry) in legs.entries() {
@@ -325,7 +326,14 @@ fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
             entry.deployment,
             entry.reason
         );
-        assert_eq!(entry.evidence_date, "2026-12-28");
+        // The first review fixed 2026-12-28; a later review appends its own
+        // day, never a date before the list existed.
+        assert!(
+            entry.evidence_date.as_str() >= "2026-12-28",
+            "{} must not pre-date the reviewed list: {}",
+            entry.deployment,
+            entry.evidence_date
+        );
     }
 
     let input = write(dir.path(), "export.json", &export_of_the_parked_list(&legs));
@@ -335,11 +343,8 @@ fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
     let output = accepted(&input, &parked, Some(&list_path));
     let parked_inventory = ConfigInventory::load(&parked).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("parked legs: dropped 70 deployment(s)"),
-        "{}",
-        stderr
-    );
+    let dropped_all = format!("parked legs: dropped {reviewed} deployment(s)");
+    assert!(stderr.contains(&dropped_all), "{}", stderr);
     for (_, entry) in legs.entries() {
         assert!(
             model_named(&parked_inventory, &entry.model).is_none(),
