@@ -15,6 +15,8 @@ use std::fs;
 const REQUEST: &str = "muse-spark-1.2";
 const SUPPLY: &str = "muse-spark-1.3";
 const SUPPLY_LEG: &str = "muse-13";
+const SUPPLY_B: &str = "muse-spark-1.4";
+const SUPPLY_B_LEG: &str = "muse-14";
 
 fn fixture() -> Value {
     json!({
@@ -946,5 +948,197 @@ fn a_reassigned_spelling_keeps_the_key_restriction_the_owner_had() {
         allowed,
         [BUYER_KEY],
         "the reassigned spelling keeps the owner's key restriction, not the supply's: {text}"
+    );
+}
+
+/// The gateway key an `allowed_keys` reference resolves to, so a test can assert
+/// what a client may actually call rather than which spelling the row used.
+fn resolves(reference: &str) -> String {
+    if let Some(name) = reference.strip_prefix("env:") {
+        return std::env::var(name).unwrap_or_default();
+    }
+    if let Some(path) = reference.strip_prefix("file:") {
+        return fs::read_to_string(path)
+            .unwrap_or_default()
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+    }
+    reference.to_owned()
+}
+
+/// The keys the row named `name` allows, by the values they resolve to.
+fn allowed_values(text: &str, name: &str) -> Vec<String> {
+    let document = toml::from_str::<toml::Value>(text).expect("the result is TOML");
+    let row = document["models"]
+        .as_array()
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|model| model["name"].as_str() == Some(name))
+        })
+        .expect("the row is in the result");
+    row["allowed_keys"]
+        .as_array()
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|key| key.as_str())
+                .map(resolves)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const OTHER_KEY: &str = "env:LLMUX_TEST_OTHER_KEY";
+
+/// The alias holder allowing both client keys, one by environment reference and
+/// one by the value the supply states through a file reference.
+fn both_key_alias_owner() -> String {
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["{BUYER_KEY}", "{OTHER_KEY}"]
+
+[[credentials]]
+id = "{TRUSTED_CREDENTIAL}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREE_KEY"
+
+[[models]]
+name = "muse-spark-1.1"
+aliases = ["{REQUEST}"]
+allowed_keys = ["{BUYER_KEY}", "{OTHER_KEY}"]
+
+[[models.deployments]]
+id = "{TRUSTED_LEG}"
+credential = "{TRUSTED_CREDENTIAL}"
+upstream_model = "muse-spark-1.1"
+base_url = "https://free.example/v1"
+billing = "free"
+"#
+    )
+}
+
+/// Devin finding 9: the shell's key set is compared by the gateway key each
+/// reference resolves to, because the loader compares resolved values. The same
+/// key stated as `env:NAME` by one row and as `file:PATH` by the other is one
+/// key, and dropping it denied a client that both rows allowed.
+#[test]
+fn a_key_both_rows_allow_under_different_references_stays_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LLMUX_TEST_BUYER_KEY", "synthetic-buyer-key");
+    std::env::set_var("LLMUX_TEST_OTHER_KEY", "synthetic-other-key");
+    let other_file = format!("file:{}/secrets/client-1", dir.path().display());
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        two_key_overlay(&format!("supply_deployments = [\"{SUPPLY_LEG}\"]"))
+            .replace("{key0}", BUYER_KEY)
+            .replace("{key1}", &other_file),
+    )
+    .unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, both_key_alias_owner()).unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &two_key_fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            trusted_config: Some(&trusted_path),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("the pair and the shared keys regenerate");
+
+    let text = fs::read_to_string(&output).unwrap();
+    let mut allowed = allowed_values(&text, REQUEST);
+    allowed.sort();
+    assert_eq!(
+        allowed,
+        ["synthetic-buyer-key", "synthetic-other-key"],
+        "both keys the holder allowed stay allowed however they are referenced: {text}"
+    );
+}
+
+/// Two supply models opening the same request name, each restricted to a different
+/// client key: the request row cannot honour both restrictions at once.
+fn disjoint_supplies_overlay() -> String {
+    format!(
+        r#"
+[[models]]
+name = "{SUPPLY}"
+allowed_keys = ["{{buyer}}"]
+[[models.deployments]]
+id = "{SUPPLY_LEG}"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{SUPPLY}"
+billing = "free"
+
+[[models]]
+name = "{SUPPLY_B}"
+allowed_keys = ["{{other}}"]
+[[models.deployments]]
+id = "{SUPPLY_B_LEG}"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.example/v1"
+upstream_model = "{SUPPLY_B}"
+billing = "free"
+
+[[model_upgrades]]
+request = "{REQUEST}"
+supply = "{SUPPLY}"
+supply_deployments = ["{SUPPLY_LEG}"]
+
+[[model_upgrades]]
+request = "{REQUEST}"
+supply = "{SUPPLY_B}"
+supply_deployments = ["{SUPPLY_B_LEG}"]
+"#
+    )
+}
+
+/// Devin finding 10 (security): two restrictions that allow no key in common
+/// cannot both be honoured on one request row. The old import wrote the row
+/// with no `allowed_keys` at all, which admits every client key, so a supply's
+/// restriction silently disappeared. The import now stops instead of choosing.
+#[test]
+fn a_request_row_the_supplies_restrict_differently_stops_the_import() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LLMUX_TEST_BUYER_KEY", "synthetic-buyer-key");
+    std::env::set_var("LLMUX_TEST_OTHER_KEY", "synthetic-other-key");
+    let other_file = format!("file:{}/secrets/client-1", dir.path().display());
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        disjoint_supplies_overlay()
+            .replace("{buyer}", BUYER_KEY)
+            .replace("{other}", &other_file),
+    )
+    .unwrap();
+    let output = dir.path().join("out.toml");
+    let error = llmux_import::import_with_options(
+        &two_key_fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            ..ImportOptions::default()
+        },
+    )
+    .err()
+    .expect("the import refuses a request whose supplies allow disjoint keys");
+
+    assert!(
+        error.contains(REQUEST) && error.contains("key sets they do not share"),
+        "the refusal names the spelling and the reason: {error}"
+    );
+    assert!(
+        !output.exists(),
+        "the import writes no candidate when it stops: {error}"
     );
 }

@@ -348,7 +348,7 @@ fn materialize_pair_opened_shells(
     dead: &mut HashSet<String>,
     added: &mut Vec<String>,
     warnings: &mut Vec<String>,
-) {
+) -> Result<(), String> {
     let openings = pair_openings(config);
     for opening in &openings {
         if declared.contains(&opening.request) {
@@ -415,14 +415,14 @@ fn materialize_pair_opened_shells(
             .and_then(|trusted| regen_guard::model_row(trusted, opening.request.as_str()))
         {
             Some(served) => served.clone(),
-            None => derived_shell_row(config, &opening.request, &openings),
+            None => derived_shell_row(config, &opening.request, &openings)?,
         };
         if let Some(object) = row.as_object_mut() {
             // The shell states no leg: the pair's supply legs are the routes.
             object.remove("deployments");
         }
         row["name"] = json!(opening.request);
-        state_shell_settings(&mut row, &opening.request, config, dead, &owner_keys);
+        state_shell_settings(&mut row, &opening.request, config, dead, &owner_keys)?;
         if let Some(models) = config["models"].as_array_mut() {
             models.push(row);
         }
@@ -439,6 +439,7 @@ fn materialize_pair_opened_shells(
             opening.legs.join(", ")
         ));
     }
+    Ok(())
 }
 
 /// The settings of an added shell that the result decides, not the source row:
@@ -450,19 +451,70 @@ fn materialize_pair_opened_shells(
 /// row already answers to is not added twice, so the shell cannot reintroduce a
 /// collision the loader would refuse.
 ///
-/// Keys: the shell states the narrowest restriction of the row it copies and of
-/// the rows that yielded the spelling. A spelling a gateway key was denied keeps
-/// that denial even though the pair's supply allows more, because reassigning the
-/// spelling to a pair must not widen who may call it. When the sets do not
-/// overlap the owner's set stands: the pair validation then refuses the pair, and
-/// a visible refusal is right where the denial cannot be honoured otherwise.
+/// Keys: the shell states the restriction both the row it copies and the rows
+/// that yielded the spelling allow, compared by the gateway key each reference
+/// resolves to rather than by the reference string, because the loader compares
+/// resolved values. Reassigning a spelling to a pair must neither widen who may
+/// call it nor deny a key the row that held it allowed. When the two sides allow
+/// no key in common the import stops: stating either set would widen one way and
+/// deny the other, and the pair cannot be served honestly.
+/// The value a `allowed_keys` reference resolves to, so two references that
+/// name the same gateway key compare equal.
+///
+/// The configuration loader compares resolved values, not reference strings: a
+/// key stated as `env:NAME` in one row and as `file:PATH` in another is one key
+/// when their values match. Comparing the strings instead denied a key both rows
+/// allowed, which the client saw as a 403 on the reassigned spelling. An
+/// unreadable or literal reference is compared as itself; the final validation
+/// reports that reference on its own terms.
+fn key_value(reference: &str) -> String {
+    if let Some(name) = reference
+        .strip_prefix("env:")
+        .filter(|name| !name.is_empty())
+    {
+        if let Ok(value) = std::env::var(name) {
+            return value.trim_end_matches(['\r', '\n']).to_owned();
+        }
+    } else if let Some(path) = reference
+        .strip_prefix("file:")
+        .filter(|path| !path.is_empty())
+    {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            return value.trim_end_matches(['\r', '\n']).to_owned();
+        }
+    }
+    reference.to_owned()
+}
+
+/// One row's stated `allowed_keys`, each reference beside the value it resolves
+/// to.
+fn stated_keys(row: &Value) -> Option<Vec<(String, String)>> {
+    row.get("allowed_keys")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(|reference| (reference.to_owned(), key_value(reference)))
+                .collect()
+        })
+}
+
+/// The entries of `left` whose value also appears in `right`, keeping `left`'s
+/// references: the set that allows exactly the keys both sets allow.
+fn keys_both_allow(left: &[(String, String)], right: &[(String, String)]) -> Vec<(String, String)> {
+    left.iter()
+        .filter(|(_, value)| right.iter().any(|(_, other)| other == value))
+        .cloned()
+        .collect()
+}
+
 fn state_shell_settings(
     row: &mut Value,
     request: &str,
     config: &Value,
     dead: &HashSet<String>,
     owner_keys: &[Vec<String>],
-) {
+) -> Result<(), String> {
     let occupied: HashSet<String> = array(config, "models")
         .iter()
         .flat_map(|model| {
@@ -486,41 +538,50 @@ fn state_shell_settings(
             }
         }
     }
-    let Some(first) = owner_keys.first() else {
-        return;
-    };
-    let owner: Vec<String> = owner_keys
-        .iter()
-        .skip(1)
-        .fold(first.clone(), |narrowed, next| {
-            narrowed
-                .into_iter()
-                .filter(|key| next.contains(key))
-                .collect()
-        });
-    let own: Option<Vec<String>> = row
-        .get("allowed_keys")
-        .and_then(Value::as_array)
-        .map(|keys| {
-            keys.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        });
-    let stated: Vec<String> = match own {
-        Some(own) => owner
+    let mut owners: Option<Vec<(String, String)>> = None;
+    for keys in owner_keys {
+        let yielding: Vec<(String, String)> = keys
             .iter()
-            .filter(|key| own.contains(key))
-            .cloned()
-            .collect(),
-        None => owner,
+            .map(|reference| (reference.clone(), key_value(reference)))
+            .collect();
+        owners = Some(match owners {
+            None => yielding,
+            Some(previous) => keys_both_allow(&previous, &yielding),
+        });
+    }
+    let Some(owners) = owners else {
+        return Ok(());
+    };
+    let own = stated_keys(row);
+    let stated = match &own {
+        Some(own) => keys_both_allow(own, &owners),
+        None => owners.clone(),
     };
     if stated.is_empty() {
-        // No overlap: keep the owner's denial rather than the wider supply set.
-        row["allowed_keys"] = json!(first);
-        return;
+        let own_refs: Vec<&str> = own
+            .as_ref()
+            .map(|own| {
+                own.iter()
+                    .map(|(reference, _)| reference.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let owner_refs: Vec<&str> = owners
+            .iter()
+            .map(|(reference, _)| reference.as_str())
+            .collect();
+        return Err(format!(
+            "model {request}: the spelling a declared upgrade pair opens is restricted by the \
+             row the shell copies ({}) and by the row that held it as an alias ({}), and the two \
+             allow no key in common; stating either set would grant a key the other denied or \
+             deny a key the other allowed, so the import stops",
+            own_refs.join(", "),
+            owner_refs.join(", ")
+        ));
     }
-    row["allowed_keys"] = json!(stated);
+    let references: Vec<String> = stated.into_iter().map(|(reference, _)| reference).collect();
+    row["allowed_keys"] = json!(references);
+    Ok(())
 }
 
 /// The settings a pair's validation reads, taken from the supply models that
@@ -528,7 +589,11 @@ fn state_shell_settings(
 /// a restricted supply forces a request restricted to the keys all its pairs
 /// allow. Everything else stays at the loader's defaults, which the shell states
 /// by leaving the key out.
-fn derived_shell_row(config: &Value, request: &str, openings: &[PairOpening]) -> Value {
+fn derived_shell_row(
+    config: &Value,
+    request: &str,
+    openings: &[PairOpening],
+) -> Result<Value, String> {
     let supplies: Vec<&Value> = openings
         .iter()
         .filter(|opening| opening.request == request)
@@ -545,32 +610,34 @@ fn derived_shell_row(config: &Value, request: &str, openings: &[PairOpening]) ->
     if !streams {
         row["capabilities"] = json!({"stream": false});
     }
-    let mut allowed: Option<Vec<String>> = None;
+    let mut allowed: Option<Vec<(String, String)>> = None;
     let mut every_states = !supplies.is_empty();
     for supply in &supplies {
-        let Some(keys) = supply["allowed_keys"].as_array() else {
+        let Some(keys) = stated_keys(supply) else {
             every_states = false;
             continue;
         };
-        let names: Vec<String> = keys
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
         allowed = Some(match allowed {
-            None => names,
-            Some(previous) => previous
-                .into_iter()
-                .filter(|name| names.contains(name))
-                .collect(),
+            None => keys,
+            Some(previous) => keys_both_allow(&previous, &keys),
         });
     }
     if every_states {
-        if let Some(allowed) = allowed.filter(|keys| !keys.is_empty()) {
-            row["allowed_keys"] = json!(allowed);
+        if let Some(allowed) = allowed {
+            if allowed.is_empty() {
+                return Err(format!(
+                    "model {request}: the supply models that open it restrict it to key sets \
+                     they do not share; the request row cannot honour both, so the import stops"
+                ));
+            }
+            let references: Vec<String> = allowed
+                .into_iter()
+                .map(|(reference, _)| reference)
+                .collect();
+            row["allowed_keys"] = json!(references);
         }
     }
-    row
+    Ok(row)
 }
 
 /// Decides every legless row once, after every stage that can take a leg: a row
@@ -3607,7 +3674,7 @@ pub fn import_with_options(
         &mut dead,
         &mut added_shells,
         &mut warnings,
-    );
+    )?;
     // The legless rows are decided once here, after every stage that can take
     // a leg: the pair that opened a name before the identity cleanup may have
     // lost the supply leg it named, so a shell kept at that moment is an

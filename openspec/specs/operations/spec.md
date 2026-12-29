@@ -1403,7 +1403,13 @@ that row, and otherwise the streaming support and key restrictions of the supply
 models the pair opens. That row SHALL carry only the alias ownership the result
 allows (never an alias an operator excluded, never its own name, never a spelling
 another row answers to), and SHALL carry the key restriction of the row whose
-spelling the pair takes when that row restricted `allowed_keys`. A request row
+spelling the pair takes when that row restricted `allowed_keys`. That
+restriction SHALL be compared by the gateway key each reference resolves to,
+because the loader compares resolved values, and SHALL be the set the copied row
+and the rows that held the spelling both allow. When no key is allowed by both,
+the import SHALL stop and name the two restrictions instead of stating either
+set, because stating one grants a key the other denied or denies a key the other
+allowed. A request row
 that still carries legs SHALL NOT be
 rewritten by this rule. When the supply model, or a leg the pair names, does not
 survive, the import SHALL drop the pair and the name together and report both.
