@@ -1341,6 +1341,9 @@ fn claim_spellings(owners: &mut HashMap<String, String>, model: &Value) {
 /// wrote: ids are positions, so the served copy's id may now name another supply.
 /// Its caller returns it as carried instead of appending it, which leaves the
 /// lane order the export wrote.
+// The same nine inputs the restore and the ownership pass both need: the
+// candidate set it is asked about and the four declarations that bound it.
+#[allow(clippy::too_many_arguments)]
 fn restorable_routes(
     config: &Value,
     trusted: &TrustedConfig,
