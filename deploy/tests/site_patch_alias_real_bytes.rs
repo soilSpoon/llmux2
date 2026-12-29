@@ -20,7 +20,7 @@ use llmux_config::RuntimeConfig;
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
