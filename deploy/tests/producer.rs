@@ -536,10 +536,7 @@ fn the_host_drop_in_publishes_nothing_when_the_dump_fails() {
     // A producer that exits non-zero after writing partial JSON: the drop-in
     // must keep the failed bytes out of the snapshot path, and must not leave
     // either temporary behind.
-    let failing = host_script_with(
-        &fixture.root,
-        "printf '{\"partial\":1}' > \"$raw\"; exit 7",
-    );
+    let failing = host_script_with(&fixture.root, "printf '{\"partial\":1}' > \"$raw\"; exit 7");
     let output = fixture.run_script(&failing);
     assert!(
         !output.status.success(),
