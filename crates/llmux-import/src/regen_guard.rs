@@ -312,6 +312,28 @@ fn deployment_identity_matches(current: &Value, trusted: &Value) -> bool {
         && current["fallback"].as_bool() == trusted["fallback"].as_bool()
 }
 
+/// The supply a route states: upstream model, credential and address. The class
+/// (`billing`) is left out because a declared site rule owns it: a row
+/// regeneration demoted is still the same leg, while another credential or
+/// address under the same id is another leg wearing the served id.
+fn deployment_supply_matches(current: &Value, trusted: &Value) -> bool {
+    ["upstream_model", "credential", "base_url"]
+        .iter()
+        .all(|field| current[*field] == trusted[*field])
+        && current["fallback"].as_bool() == trusted["fallback"].as_bool()
+}
+
+/// An elapsed free window is the site's declared expiry only when the row that
+/// states it is the served leg. Regeneration numbers ids by position, so a route
+/// that left the export can leave its id to another supply; the stranger's
+/// elapsed window says nothing about the served route it displaced.
+fn served_leg_holds_the_expiry(config: &Value, route: &Value) -> bool {
+    route["id"]
+        .as_str()
+        .and_then(|id| final_route_row(config, id))
+        .is_some_and(|current| deployment_supply_matches(current, route))
+}
+
 fn credential_stopped(config: &Value, deployment: &Value) -> bool {
     let Some(id) = deployment["credential"].as_str() else {
         return false;
@@ -712,10 +734,16 @@ fn restore_priority_order(
     if restored.is_empty() {
         return Ok(());
     }
+    // A row the site patch owns is not a billed row this stage may measure:
+    // regeneration left it billed only so a declared rule can restore it, and
+    // its stated priority must not pull the threshold the restored lanes are
+    // placed against.
     let Some(min_billed) = deployments
         .iter()
         .filter(|deployment| {
-            !restored.contains(deployment["id"].as_str().unwrap_or_default())
+            let id = deployment["id"].as_str().unwrap_or_default();
+            !restored.contains(id)
+                && !deferred.contains(id)
                 && deployment["billing"].as_str() != Some("free")
         })
         .filter_map(|deployment| deployment["priority"].as_i64())
@@ -1010,7 +1038,9 @@ pub(super) fn restore_free_routes(
             if parked_route(parked, &name, route, siblings)? {
                 continue;
             }
-            if credential_stopped(config, route) || deployment_expired_in_final(config, route, now)
+            if credential_stopped(config, route)
+                || (deployment_expired_in_final(config, route, now)
+                    && served_leg_holds_the_expiry(config, route))
             {
                 continue;
             }
@@ -1112,7 +1142,9 @@ pub(super) fn verify_trusted_routes(
             if parked_route(parked, &name, route, siblings)? {
                 continue;
             }
-            if credential_stopped(config, route) || deployment_expired_in_final(config, route, now)
+            if credential_stopped(config, route)
+                || (deployment_expired_in_final(config, route, now)
+                    && served_leg_holds_the_expiry(config, route))
             {
                 continue;
             }
