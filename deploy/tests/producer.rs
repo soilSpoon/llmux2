@@ -485,7 +485,7 @@ fn the_host_drop_in_replaces_the_container_step_with_the_host_dump() {
         "the drop-in must fail on any non-zero step: {text}"
     );
     let dump = text
-        .find("dump-omniroute.py")
+        .find(HOST_PRODUCER_PATH)
         .expect("the host drop-in must run the host dump");
     let filter = text
         .find("export-filter")
@@ -603,7 +603,10 @@ fn the_steps_set_e_is_what_keeps_a_failed_producer_from_publishing() {
         "(printf '{\"partial\":1}' > \"$raw\"; exit 7)",
     );
     let mutated = failing.replace("set -euo pipefail", "set -uo pipefail");
-    assert_ne!(mutated, failing, "the mutation must remove the step's errexit");
+    assert_ne!(
+        mutated, failing,
+        "the mutation must remove the step's errexit"
+    );
     let output = fixture.run_script(&mutated);
     assert!(
         !output.status.success(),
