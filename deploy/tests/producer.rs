@@ -27,11 +27,12 @@ use std::{
 
 const DUMP_SHA256: &str = "76efc7f42503a3bc4276433f231288a30de38287eba095450f4fc837f9217f3f";
 const DROP_IN_SHA256: &str = "854ad2d9e58e108a657aa74a5e86c2ff1030e4089f2d1b69b70d8f313af80242";
-const HOST_DUMP_SHA256: &str = "b73a076d7535027dbfaf7b9a8be8881a615b8513053fd86600c599f69c3ece52";
+const HOST_DUMP_SHA256: &str = "2b29defdc6a9e57fd678aad71b51eb742d46ef1ddf8f6765438c8060055ab793";
 const HOST_DROP_IN_SHA256: &str =
-    "53c7100dd8a6ff67a713c79564873958c7f6da286203e130f1b5423c9af808d2";
+    "8bf6219cf112fe970b5fb2a73065e2fc4d7b92c86b4a76baf595edb927f9a2b6";
 const HOST_DROP_IN: &str = include_str!("../producer/refresh-export-host.conf");
-const HOST_DUMP: &str = "/usr/bin/sudo -n /usr/bin/env PYTHONPATH=\"$root/vendor\" OMNIROUTE_DATA_DIR=/opt/omniroute/data /usr/bin/python3 -B \"$root/bin/dump-omniroute.py\" > \"$raw\"";
+const HOST_DUMP: &str = "/usr/bin/sudo -n /usr/local/libexec/llmux2-dump-omniroute > \"$raw\"";
+const HOST_PRODUCER_PATH: &str = "/usr/local/libexec/llmux2-dump-omniroute";
 const DROP_IN: &str = include_str!("../producer/refresh-export.conf");
 const CANDIDATE: &str = include_str!("fixtures/export-filter-candidate.json");
 const EXPECTED: &str = include_str!("fixtures/export-filter-expected.json");
@@ -454,12 +455,34 @@ fn the_host_drop_in_replaces_the_container_step_with_the_host_dump() {
         "the host drop-in must not ask the container: {text}"
     );
     assert!(
-        text.contains("OMNIROUTE_DATA_DIR"),
-        "the host dump's data directory must be named OMNIROUTE_DATA_DIR: {text}"
+        text.contains(HOST_PRODUCER_PATH),
+        "the host drop-in must run the root-owned producer wrapper: {text}"
     );
+    // The boundary: the drop-in is installed by the deploy account and runs
+    // under sudo, so every name it hands to root must be a fixed root-owned path
+    // with no caller-controlled environment and no deploy-account-writable
+    // directory. `/usr/bin/env` plus `PYTHONPATH="$root/vendor"` let opc write
+    // code that root then loads.
     assert!(
-        !text.contains("OMNROUTE"),
-        "the environment name must not be misspelled: {text}"
+        !text.contains("/usr/bin/env"),
+        "the drop-in must not hand root an environment through /usr/bin/env: {text}"
+    );
+    for forbidden in [
+        "PYTHONPATH",
+        "vendor",
+        "$root/bin/dump-omniroute.py",
+        "python3",
+        "OMNIROUTE_DATA_DIR",
+        "PRODUCER_",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "the deploy-account-owned drop-in must not name {forbidden} for root: {text}"
+        );
+    }
+    assert!(
+        text.contains("set -euo pipefail"),
+        "the drop-in must fail on any non-zero step: {text}"
     );
     let dump = text
         .find("dump-omniroute.py")
@@ -535,8 +558,13 @@ fn the_host_drop_in_publishes_nothing_when_the_dump_fails() {
     let fixture = Fixture::new();
     // A producer that exits non-zero after writing partial JSON: the drop-in
     // must keep the failed bytes out of the snapshot path, and must not leave
-    // either temporary behind.
-    let failing = host_script_with(&fixture.root, "printf '{\"partial\":1}' > \"$raw\"; exit 7");
+    // either temporary behind. The producer is a child of the step, not the step
+    // itself: `exit 7` in the outer shell would end the script whatever it does
+    // with `set -e`, so the failure is a subshell that exits non-zero.
+    let failing = host_script_with(
+        &fixture.root,
+        "(printf '{\"partial\":1}' > \"$raw\"; exit 7)",
+    );
     let output = fixture.run_script(&failing);
     assert!(
         !output.status.success(),
@@ -560,5 +588,35 @@ fn the_host_drop_in_publishes_nothing_when_the_dump_fails() {
     assert!(
         leftovers.is_empty(),
         "a failed dump left temporary files behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn the_steps_set_e_is_what_keeps_a_failed_producer_from_publishing() {
+    // The companion of the test above: the same failing producer, run with the
+    // step's `set -e` removed. The publish line is then reached with the
+    // producer's leftovers, so the refusal above rests on `set -e` and nothing
+    // else. A drop-in that loses it publishes on every failure.
+    let fixture = Fixture::new();
+    let failing = host_script_with(
+        &fixture.root,
+        "(printf '{\"partial\":1}' > \"$raw\"; exit 7)",
+    );
+    let mutated = failing.replace("set -euo pipefail", "set -uo pipefail");
+    assert_ne!(mutated, failing, "the mutation must remove the step's errexit");
+    let output = fixture.run_script(&mutated);
+    assert!(
+        !output.status.success(),
+        "the mutated step still ends non-zero, from the filter: stdout {} stderr {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fixture.snapshot().exists(),
+        "without `set -e` a failed producer must reach the publish, or the test above proves nothing"
+    );
+    assert!(
+        !fixture.manifest().exists(),
+        "the record step still fails, so a manifest would mean a different path"
     );
 }

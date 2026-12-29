@@ -2190,3 +2190,68 @@ merged.
 
 WHEN a module no longer serves a requirement
 THEN it is removed or folded into the code that replaces it.
+
+### Requirement: Host-side snapshot producer
+
+`deploy/producer/dump-omniroute.py` SHALL be the host-side replacement for the
+container dump: it SHALL open the live OmniRoute database read-only
+(`SQLITE_OPEN_READONLY`) and SHALL read the eight tables inside a single
+`BEGIN`/`COMMIT` transaction, SHALL decrypt every `enc:v1:` field — top level
+and nested inside a JSON string column — with the container's key schedule
+(`scrypt(pass, b"omniroute-field-encryption-v1", N=16384, r=8, p=1, dklen=32)`),
+and SHALL print one JSON object whose keys are exactly those eight tables.
+It SHALL print no field value, key or passphrase on either stream. A table with
+zero rows SHALL be `[]`, the same object the container dump writes, and the
+column names SHALL come from the schema rather than from a cursor whose
+`SELECT` has already completed.
+
+`deploy/producer/refresh-export-host.conf` SHALL run that producer as the drop-in
+of the prune unit before the tracked `export-filter` and `snapshot-record`
+stages, and SHALL record the manifest with `--source host-sqlite-dump`. It SHALL
+be installed and edited by the deploy account, and SHALL name the producer
+through one fixed root-owned executable path, with no `/usr/bin/env`, no
+`PYTHONPATH` assignment and no deploy-account-writable path, because the step
+runs as root while `/opt/omniroute` is not traversable by `opc`. That executable
+SHALL be owned by `root`, SHALL NOT be writable by `opc`, and SHALL be the only
+argument of the sudoers rule the site installs. The database and key
+permissions SHALL NOT be widened to make the producer run.
+
+#### Scenario: A table is empty
+
+WHEN any of the eight tables holds no row, including the repository's own import
+fixture case (`model_combo_mappings: 0`)
+THEN the producer exits 0 and writes that table as `[]`, and the snapshot, the
+filter and the manifest complete as on a full database, instead of the dump
+stopping prune with an `apsw.ExecutionCompleteError`.
+
+#### Scenario: A field fails to authenticate
+
+WHEN the derived key does not decrypt a field, or a tag does not authenticate
+THEN the producer exits non-zero with **zero bytes** on stdout, after reporting
+the `decrypt_fail` count on stderr, so a caller that redirects stdout publishes
+nothing, rather than a snapshot of ciphertext.
+
+#### Scenario: The producer fails under the drop-in
+
+WHEN the producer step ends non-zero, or another step of the drop-in fails
+THEN the step stops with `set -e` before the `mv`, so `export.snapshot.json` and
+its manifest are neither replaced nor created, and both `umask 077` temporaries
+are removed on exit. A drop-in without `set -e` publishes the failed run's
+leftovers, which the host tests reject.
+
+#### Scenario: Root loads no deploy-account code
+
+WHEN a site installs the producer
+THEN the script, the APSW vendor directory and the wrapper that exports
+`PYTHONPATH` and `OMNIROUTE_DATA_DIR` are owned by `root` and not writable by the
+deploy account, the sudoers rule holds a single fixed path with no arguments,
+and the deploy account's `~/llmux2` contributes only the snapshot, the filter,
+the manifest and the drop-in itself.
+
+#### Scenario: A root-only path is declared for prune
+
+WHEN `producer.env` (read by `prune.sh` as the deploy account) declares a
+`PRODUCER_DB` or `PRODUCER_KEY` the account cannot read
+THEN `check_producer` refuses the run before prune starts, so a site cuts over by
+removing the container's declarations from that file and keeping the root-only
+paths inside the root-owned wrapper, not by widening their permissions.

@@ -139,8 +139,13 @@ def main():
     document = {}
     counts = []
     for table in TABLES:
+        # Column names come from the schema, never from the cursor: APSW finalises
+        # a SELECT that returns no row, and `getdescription()` then raises
+        # ExecutionCompleteError. A table with zero rows is `[]`, exactly what the
+        # container dump writes, and the repository's own import fixture already
+        # carries one (`model_combo_mappings: 0`). An empty table is not a failure.
+        names = [info[1] for info in cursor.execute("PRAGMA table_info(%s)" % table)]
         cursor.execute("SELECT * FROM %s" % table)
-        names = [column[0] for column in cursor.getdescription()]
         rows = []
         for row in cursor:
             record = dict(zip(names, row))

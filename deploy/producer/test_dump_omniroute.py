@@ -66,7 +66,9 @@ def encrypt(passphrase, plaintext):
     return "enc:v1:%s:%s:%s" % (iv.hex(), sealed[:-16].hex(), sealed[-16:].hex())
 
 
-def build(path, passphrase=PASSPHRASE):
+def build(path, passphrase=PASSPHRASE, empty=()):
+    """A synthetic eight-table database. `empty` names tables left at zero rows,
+    the shape the repository's own import fixture already carries."""
     connection = sqlite3.connect(path)
     for table in TABLES:
         if table == "key_value":
@@ -77,6 +79,8 @@ def build(path, passphrase=PASSPHRASE):
             columns = "id TEXT, payload TEXT"
         connection.execute("CREATE TABLE %s (%s)" % (table, columns))
     for table in TABLES:
+        if table in empty:
+            continue
         if table == "key_value":
             value = json.dumps({"state": encrypt(passphrase, "mfa-enabled")})
             connection.execute("INSERT INTO key_value (key, value) VALUES (?, ?)", ("dashboardMfa", value))
@@ -124,6 +128,33 @@ def case_round_trip():
         assert "nested_cells=1" in result.stderr, "the nested JSON column was not exercised: %s" % result.stderr
         assert PASSPHRASE not in result.stderr, "the passphrase leaked to stderr"
         assert SECRET not in result.stderr, "a plaintext secret leaked to stderr"
+
+
+def case_empty_tables():
+    # One empty table must be the container dump's empty array, and the
+    # repository's own import fixture already carries an empty table
+    # (`model_combo_mappings: 0`).
+    with tempfile.TemporaryDirectory() as directory:
+        build(os.path.join(directory, "storage.sqlite"), empty=("model_capability_overrides",))
+        result = run(directory, {"STORAGE_ENCRYPTION_KEY": PASSPHRASE})
+        assert result.returncode == 0, "an empty table stopped the producer: %s" % result.stderr
+        observed = json.loads(result.stdout)
+        assert observed["model_capability_overrides"] == [], observed["model_capability_overrides"]
+        for table in TABLES:
+            if table != "model_capability_overrides":
+                assert observed[table] == EXPECTED[table], table
+        assert failures_in(result.stderr) == 0, result.stderr
+
+    # Every table empty: the same contract with no row anywhere to describe a
+    # single column, so no metadata may be requested from a finished cursor.
+    with tempfile.TemporaryDirectory() as directory:
+        build(os.path.join(directory, "storage.sqlite"), empty=TABLES)
+        result = run(directory, {"STORAGE_ENCRYPTION_KEY": PASSPHRASE})
+        assert result.returncode == 0, "an all-empty database stopped the producer: %s" % result.stderr
+        observed = json.loads(result.stdout)
+        assert list(observed) == list(TABLES), observed
+        assert all(observed[table] == [] for table in TABLES), observed
+        assert failures_in(result.stderr) == 0, result.stderr
 
 
 def case_wrong_key_stops_without_a_snapshot():
@@ -181,6 +212,7 @@ def case_environment_names():
 
 CASES = (
     ("round_trip", case_round_trip),
+    ("empty_tables", case_empty_tables),
     ("wrong_key", case_wrong_key_stops_without_a_snapshot),
     ("tampered_tag", case_tampered_tag_stops_without_a_snapshot),
     ("environment_names", case_environment_names),

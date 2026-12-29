@@ -572,7 +572,12 @@ then the same two tracked stages, recording `--source host-sqlite-dump`.
 The wheel is site data: its exact file name, version and sha256, the install
 step, the cutover and the rollback are in `deploy/producer/HOST.md`. The
 container pair stays released until a site cuts over, and the host pair
-starts nothing either.
+starts nothing either. The dump runs as root because the database's directory
+is not traversable by the deploy account, so the drop-in names one root-owned
+executable and nothing else, and the script, the vendored wheel and the
+wrapper live outside every directory that account can write; `HOST.md` carries
+the paths and the single sudoers rule. A table with zero rows is `[]`, as in
+the container dump, so an empty table never stops prune.
 
 Everything after the dump is tracked and shipped too: `llmux2-deploy
 export-filter` applies `export-filter.toml` to the dump (drop the self-bridge
