@@ -658,3 +658,238 @@ fn a_rebuilt_row_that_lost_a_served_header_is_refused() {
         .expect_err("a rebuilt row that lost a served header must be refused");
     assert!(refusal.contains("header x-tenant"), "{refusal}");
 }
+
+/// R5: the served slot carries a live free lane with no free window of its own.
+const SERVED_LIVE_FREE_LANE: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+aliases = ["haiku-5.5"]
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+"#;
+
+/// The candidate states an expired free row on another credential and address
+/// under the served lane's id. Regeneration numbers ids by position, so a route
+/// that left the export can leave its id to another supply; the elapsed window
+/// belongs to that stranger, not to the live lane the id named yesterday.
+const CANDIDATE_LIVE_LANE_ID_TAKEN_BY_AN_EXPIRED_STRANGER: &str = r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[credentials]]
+id = "mallory-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:MALLORY_FREE_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+aliases = ["haiku-5.5"]
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "mallory-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://mallory.example/v1"
+billing = "free"
+priority = 0
+free_until = 2020-01-01T00:00:00Z
+free_until_source = "expiration_date"
+"#;
+
+/// R6: the served slot orders two free lanes ahead of a billed sibling. The
+/// first free lane sits at priority 2 and the second at 3; the Dahl rule owns
+/// the class of the first and moves it from the candidate's 0 back to 2.
+const SERVED_ORDERED_FREE_LANES: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 2
+
+[[models.deployments]]
+id = "dahl-flash-1"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 3
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 5
+"#;
+
+/// Regeneration demoted the first free lane into a billed row at priority 0, so
+/// the importer leaves it to the declared rule; its sibling stayed free at the
+/// served priority. The deferred row is billed only until the patch runs, so it
+/// must not be the threshold the restored sibling is placed against.
+const CANDIDATE_WITH_A_DEFERRED_BILLED_LANE: &str = r#"[[credentials]]
+id = "dahl-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_FREE_KEY"
+
+[[credentials]]
+id = "dahl-paid"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:DAHL_PAID_KEY"
+
+[[models]]
+name = "dahl-flash"
+
+[[models.deployments]]
+id = "dahl-flash-0"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "billed"
+priority = 0
+
+[[models.deployments]]
+id = "dahl-flash-1"
+credential = "dahl-free"
+upstream_model = "dahl-flash"
+base_url = "https://dahl.example/v1"
+billing = "free"
+priority = 3
+
+[[models.deployments]]
+id = "dahl-paid-0"
+credential = "dahl-paid"
+upstream_model = "dahl-flash"
+base_url = "https://dahl-paid.example/v1"
+billing = "billed"
+priority = 5
+"#;
+
+/// The Dahl rule in its declared shape: class from billed to free, and the
+/// tracked priority move from the candidate's 0 to the served 2.
+const RULE_THAT_RESTORES_THE_DEFERRED_DAHL_LANE: &str = r#"schema_version = 2
+
+[[class_leg]]
+base_url = "https://dahl.example/v1"
+credential = "dahl-free"
+billing_from = "billed"
+billing_to = "free"
+priority_ids = ["dahl-flash-0"]
+priority_from = "0"
+priority_to = "2"
+"#;
+
+/// R5: an expired row on another supply can reuse a live free lane's id because
+/// regeneration numbers ids by position. The guard must match the supply before
+/// it applies the expiry exemption: the stranger's elapsed window says nothing
+/// about the served lane, so the reuse is an identity conflict, not an absence
+/// the site declared.
+#[test]
+fn an_expired_stranger_under_a_served_lane_id_is_refused() {
+    let fixture = Fixture::with(
+        SERVED_LIVE_FREE_LANE,
+        CANDIDATE_LIVE_LANE_ID_TAKEN_BY_AN_EXPIRED_STRANGER,
+    );
+    fixture.import();
+    let imported = fixture.candidate();
+    assert!(
+        imported.contains("mallory-free"),
+        "regeneration must keep the stranger row for this case: {imported}"
+    );
+    let refusal = fixture
+        .verify()
+        .expect_err("an expired row on another supply must not stand in for the served free lane");
+    assert!(
+        refusal.contains(
+            "trusted free route deepai-claude-haiku-5-5 conflicts with regenerated route identity; refusing to write regressed config"
+        ),
+        "{refusal}"
+    );
+}
+
+/// R6: the deferred row is billed only because the patch owns it. When the
+/// importer measured its temporary class as a billed competitor, it moved the
+/// free sibling ahead of it, and the rule that restores the deferred lane could
+/// not undo that move. The patched free-route order must be the served order.
+#[test]
+fn a_deferred_billed_row_does_not_reorder_the_free_lanes_the_patch_restores() {
+    let fixture = Fixture::with(
+        SERVED_ORDERED_FREE_LANES,
+        CANDIDATE_WITH_A_DEFERRED_BILLED_LANE,
+    );
+    fixture.import();
+    fixture.site_patch(RULE_THAT_RESTORES_THE_DEFERRED_DAHL_LANE);
+    let patched: toml::Value = toml::from_str(&fixture.candidate()).unwrap();
+    assert_eq!(
+        leg_billing(&patched, "dahl-flash-0"),
+        Some("free".to_owned()),
+        "the declared rule owns this leg's class"
+    );
+    assert_eq!(
+        leg_priority(&patched, "dahl-flash-0"),
+        Some(2),
+        "the declared rule moved the lane to its served priority"
+    );
+    assert_eq!(
+        leg_priority(&patched, "dahl-flash-1"),
+        Some(3),
+        "the free sibling must stay behind the restored lane: {}",
+        fixture.candidate()
+    );
+    let order: Vec<(String, Option<i64>)> = ["dahl-flash-0", "dahl-flash-1"]
+        .iter()
+        .map(|id| (id.to_string(), leg_priority(&patched, id)))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("dahl-flash-0".to_owned(), Some(2)),
+            ("dahl-flash-1".to_owned(), Some(3)),
+        ],
+        "the patched free-route order must match the served order: {}",
+        fixture.candidate()
+    );
+    fixture
+        .verify()
+        .expect("the patch restored both served free lanes in their served order");
+}
