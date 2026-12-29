@@ -23,13 +23,19 @@
 //! including a credential no entry retired, fails. Additions are always
 //! allowed.
 //!
+//! A declaration names a credential the slot serves today; once the retirement
+//! is done the entry is inert and reported, so later deploys, a rollback that
+//! re-adds the credential and a release that clears it are never refused.
+//!
 //! This guard compares identity only. It never compares a billing class: a
 //! candidate that keeps every id and flips `free` to `billed` passes here and
 //! is refused by the billing gate, which owns that class of change.
 
 use crate::Result;
-use llmux_config::{parked_legs::ParkedLegs, ConfigInventory, DeploymentInventory};
-use serde::Deserialize;
+use llmux_config::{
+    parked_legs::ParkedLegs, retire_credentials::RetireCredentials, ConfigInventory,
+    DeploymentInventory,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -194,28 +200,6 @@ fn parked_legs(root: &Path) -> Result<ParkedLegs> {
     ParkedLegs::load(&path).map_err(Into::into)
 }
 
-/// The only retire list format this build reads. A newer site file is refused
-/// here instead of being read as if it had the fields this build knows.
-const RETIRE_SCHEMA_VERSION: u64 = 1;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetireDocument {
-    schema_version: u64,
-    #[serde(default)]
-    retire: Vec<RetireEntry>,
-}
-
-/// One reviewed declaration: the credential whose whole supply leaves, why,
-/// and the day the decision was taken.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetireEntry {
-    credential: String,
-    reason: String,
-    evidence_date: String,
-}
-
 /// The credential ids the site retired in `bin/retire-credentials.toml`, the
 /// reviewed declaration the release installs with its `.sha256` beside it. One
 /// entry explains a whole supply leaving the candidate: the legs that draw on
@@ -224,57 +208,13 @@ struct RetireEntry {
 /// missing file explains nothing, exactly as before the file existed; a file
 /// that is present is read only when it matches the released hash, because the
 /// guard decides what a deploy may remove from the bytes the release wrote.
-fn retire_credentials(root: &Path) -> Result<BTreeSet<String>> {
+fn retire_credentials(root: &Path) -> Result<RetireCredentials> {
     let path = root.join("bin/retire-credentials.toml");
     if !path.is_file() {
-        return Ok(BTreeSet::new());
+        return Ok(RetireCredentials::default());
     }
     verify_released_hash(&path, "retire-credentials")?;
-    let label = path.display().to_string();
-    let text =
-        fs::read_to_string(&path).map_err(|error| format!("cannot read {label}: {error}"))?;
-    let document: RetireDocument = toml::from_str(&text)
-        .map_err(|error| format!("{label} is not a retire-credentials TOML document: {error}"))?;
-    if document.schema_version != RETIRE_SCHEMA_VERSION {
-        return Err(format!(
-            "{label} declares schema_version {}, but this build reads {RETIRE_SCHEMA_VERSION}",
-            document.schema_version
-        )
-        .into());
-    }
-    let mut retired = BTreeSet::new();
-    for entry in document.retire {
-        let name = if entry.credential.trim().is_empty() {
-            "(no credential)".to_owned()
-        } else {
-            entry.credential.clone()
-        };
-        for (field, value) in [
-            ("credential", &entry.credential),
-            ("reason", &entry.reason),
-            ("evidence_date", &entry.evidence_date),
-        ] {
-            if value.trim().is_empty() {
-                return Err(format!(
-                    "{label}: retired entry {name} has an empty `{field}`; an entry must name the credential it retires and why"
-                )
-                .into());
-            }
-        }
-        if entry.credential.contains('*') {
-            return Err(format!(
-                "{label}: retired entry {name} carries a wildcard in `credential`; a retired credential is one id, not a pattern"
-            )
-            .into());
-        }
-        if !retired.insert(entry.credential) {
-            return Err(format!(
-                "{label} retires credential {name} twice; one entry must own each credential"
-            )
-            .into());
-        }
-    }
-    Ok(retired)
+    RetireCredentials::load(&path).map_err(Into::into)
 }
 
 /// Prove the list is the released file before the guard trusts what it
@@ -313,7 +253,7 @@ fn verify_released_hash(path: &Path, label: &str) -> Result<()> {
 /// Whether the site retired the credential this leg draws on. The declaration
 /// covers the leg itself and, through the model rule below, a model left with
 /// no leg once every one of them is retired.
-fn retired_leg(deployment: &DeploymentInventory, retired: &BTreeSet<String>) -> bool {
+fn retired_leg(deployment: &DeploymentInventory, retired: &RetireCredentials) -> bool {
     deployment
         .credential
         .as_deref()
@@ -373,16 +313,17 @@ pub(crate) fn check(root: &Path, slot: &str, candidate: &Path) -> Result<()> {
     let retired = retire_credentials(root)?;
     let now = SystemTime::now();
 
-    // A declaration must name supply the slot serves today: a stale or
-    // misspelled entry explains nothing, and must not sit there waiting to
-    // widen a removal after the next regeneration.
+    // A declaration explains only removals of supply the slot serves today. A
+    // credential the slot no longer serves is a completed retirement: it
+    // explains nothing, it must not block any later deploy or rollback, and it
+    // must not sit there waiting to authorize a removal it never reviewed.
+    // Report it, then carry on.
     let served_credentials = credential_ids(&live);
-    for credential in &retired {
+    for credential in retired.credentials() {
         if !served_credentials.contains(credential) {
-            return Err(format!(
-                "bin/retire-credentials.toml declares a credential the active slot {slot} does not serve: {credential}; a retired credential must be one the slot serves today"
-            )
-            .into());
+            eprintln!(
+                "llmux2-deploy: bin/retire-credentials.toml declares a credential the active slot {slot} no longer serves: {credential}; the completed retirement is inert"
+            );
         }
     }
 
@@ -1392,21 +1333,34 @@ mod tests {
         );
     }
 
-    /// T3: a declaration for a credential the slot does not serve is a typo
-    /// that must stop the run, not a license to remove anything later.
+    /// T3: a declaration for a credential the slot does not serve is inert. It
+    /// names no supply the slot serves today, explains nothing, and therefore
+    /// refuses the removal of the first credential exactly as an absent
+    /// declaration would: the typo is reported, not obeyed.
     #[test]
-    fn a_declaration_for_a_credential_the_slot_does_not_serve_stops_the_guard() {
+    fn an_unserved_declaration_is_inert_and_explains_no_removal() {
         let dir = Dir::new();
         fs::write(dir.0.join("llmux-a.toml"), two_credentials()).unwrap();
         write_retired(&dir, &retirement("no-such-credential"));
         let candidate = dir.0.join("llmux-next.toml");
         fs::write(&candidate, two_credentials()).unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("nothing was removed, so the inert entry stops nothing");
+
+        // The typo must not become permission for the removal it meant to name:
+        // the declared name is what explains supply, and it names none.
+        fs::write(
+            &candidate,
+            drop_credential(&two_credentials(), "retired-cred"),
+        )
+        .unwrap();
         let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        assert!(error.contains("credentials dropped"), "{error}");
+        assert!(error.contains("retired-cred"), "{error}");
         assert!(
-            error.contains("declares a credential the active slot a does not serve"),
-            "{error}"
+            !error.contains("does not serve"),
+            "a completed or mistyped entry must not stop the run itself: {error}"
         );
-        assert!(error.contains("no-such-credential"), "{error}");
     }
 
     /// T4: the declaration is released data. No hash, an edit after the release
@@ -1474,5 +1428,63 @@ mod tests {
         write_retired(&dir, &released_declaration());
         fs::write(&candidate, fs::read_to_string(&live).unwrap()).unwrap();
         check(&dir.0, "a", &candidate).expect("nothing was removed");
+    }
+
+    /// T6: the retirement already happened. The slot serves the catalog the
+    /// declaration produced and the next deploy removes nothing, so the
+    /// declaration must not stop it. Before this rule the guard refused every
+    /// later deploy, every autodeploy and every rollback by calling the
+    /// completed entry a credential the slot does not serve.
+    #[test]
+    fn a_completed_retirement_carries_the_next_deploy() {
+        let dir = Dir::new();
+        let (live, candidate) = retired_pair(&dir);
+        let after = fs::read_to_string(&candidate).unwrap();
+        fs::write(&live, &after).unwrap();
+        write_retired(&dir, &released_declaration());
+        check(&dir.0, "a", &candidate).expect("a completed retirement is inert");
+    }
+
+    /// T7: rollback re-adds the credential by installing the reviewed file
+    /// without its entry. Additions are always allowed, and the declaration of
+    /// a credential the slot no longer serves explains nothing.
+    #[test]
+    fn a_completed_retirement_carries_a_rollback_that_readds_the_credential() {
+        let dir = Dir::new();
+        let (live, candidate) = retired_pair(&dir);
+        fs::write(&live, fs::read_to_string(&candidate).unwrap()).unwrap();
+        write_retired(&dir, &released_declaration());
+        fs::write(&candidate, real_serving_slot()).unwrap();
+        check(&dir.0, "a", &candidate)
+            .expect("a rollback that re-adds the credential is an addition, not a removal");
+    }
+
+    /// T8: the release that clears the entry installs no declaration at all.
+    /// The absence is no retirement, and the completed catalog deploys.
+    #[test]
+    fn a_release_without_the_declaration_carries_the_next_deploy() {
+        let dir = Dir::new();
+        let (live, candidate) = retired_pair(&dir);
+        fs::write(&live, fs::read_to_string(&candidate).unwrap()).unwrap();
+        check(&dir.0, "a", &candidate).expect("no declaration means no retirement");
+        assert!(!dir.0.join("bin/retire-credentials.toml").exists());
+    }
+
+    /// T9: inertness must not widen what a declaration explains. A typo names
+    /// a credential the slot does not serve, so the removal of the supply it
+    /// meant to name is still refused with the legs and models it would drop.
+    #[test]
+    fn a_typo_in_the_declaration_still_refuses_the_removal() {
+        let dir = Dir::new();
+        let (_, candidate) = retired_pair(&dir);
+        write_retired(&dir, &retirement("omniroute-fallbak"));
+        let error = check(&dir.0, "a", &candidate).unwrap_err().to_string();
+        println!("T9 refusal:\n{error}");
+        assert!(error.contains("312"), "{error}");
+        assert!(error.contains("13"), "{error}");
+        assert!(
+            !error.contains("does not serve"),
+            "the intended removal must still be refused, not the run stopped: {error}"
+        );
     }
 }

@@ -3,6 +3,7 @@
 mod gemini_supply;
 mod model_identity;
 pub mod parked_legs;
+pub mod retire_credentials;
 
 use model_identity::{eco_upstream_identity_exception, is_eco_upstream_model};
 
