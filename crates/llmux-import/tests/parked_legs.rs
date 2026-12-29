@@ -26,6 +26,15 @@ const ONE_MODEL_EXPORT: &str = r#"{
 }"#;
 
 fn import(input: &Path, output: &Path, parked: Option<&Path>) -> Output {
+    import_with_overlay(input, output, parked, None)
+}
+
+fn import_with_overlay(
+    input: &Path,
+    output: &Path,
+    parked: Option<&Path>,
+    overlay: Option<&Path>,
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_llmux-import"));
     command
         .arg("--input")
@@ -35,17 +44,29 @@ fn import(input: &Path, output: &Path, parked: Option<&Path>) -> Output {
     if let Some(parked) = parked {
         command.arg("--parked-legs").arg(parked);
     }
+    if let Some(overlay) = overlay {
+        command.arg("--overlay").arg(overlay);
+    }
     command.output().unwrap()
 }
 
-fn accepted(input: &Path, output: &Path, parked: Option<&Path>) -> Output {
-    let result = import(input, output, parked);
+fn accepted_with_overlay(
+    input: &Path,
+    output: &Path,
+    parked: Option<&Path>,
+    overlay: Option<&Path>,
+) -> Output {
+    let result = import_with_overlay(input, output, parked, overlay);
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
     result
+}
+
+fn accepted(input: &Path, output: &Path, parked: Option<&Path>) -> Output {
+    accepted_with_overlay(input, output, parked, None)
 }
 
 fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
@@ -239,20 +260,19 @@ fn two_entries_for_one_supply_stop_the_import() {
 /// file keeps the evidence and the list from drifting apart.
 const DEPLOY_PARKED: &str = include_str!("../../../deploy/parked-legs.toml");
 
-/// One export carrying every parked supply, plus one model that stays served
-/// so the candidate is not an empty catalog. The parked entries name the
-/// model and the credential; the export derives each credential from the
-/// connection id, so the connection ids are the credential ids without their
-/// `upstream-` prefix.
+/// One export carrying every parked supply the export can build, plus one model
+/// that stays served so the candidate is not an empty catalog. An export
+/// derives each credential from the connection id, so it can only carry a
+/// credential named `upstream-{connection}`; a parked entry on a hand-named
+/// site credential reaches the candidate through the overlay instead.
 fn export_of_the_parked_list(legs: &ParkedLegs) -> String {
     let mut connections: Vec<String> = Vec::new();
     let mut combos = Vec::new();
     for (_, entry) in legs.entries() {
-        let connection = entry
-            .credential
-            .strip_prefix("upstream-")
-            .unwrap_or(&entry.credential)
-            .to_owned();
+        let Some(connection) = entry.credential.strip_prefix("upstream-") else {
+            continue;
+        };
+        let connection = connection.to_owned();
         if !connections.contains(&connection) {
             connections.push(connection.clone());
         }
@@ -298,15 +318,49 @@ fn export_of_the_parked_list(legs: &ParkedLegs) -> String {
     .to_string()
 }
 
-/// The reviewed list parks 70 supplies, the import drops all 70 from the
-/// candidate, and deleting every entry carries all 70 back. This is the
+/// The overlay a regeneration merges before the drop carries the parked
+/// supplies the export cannot build: a site credential (`freemodel`) is named
+/// by hand in site.toml, not derived from a connection id, so its legs reach
+/// the candidate through `--overlay` exactly as they do on the box.
+fn overlay_of_the_parked_list(legs: &ParkedLegs, dir: &Path) -> Option<PathBuf> {
+    let mut text = String::new();
+    let mut credentials: Vec<&str> = Vec::new();
+    for (_, entry) in legs.entries() {
+        if entry.credential.starts_with("upstream-") {
+            continue;
+        }
+        if !credentials.contains(&entry.credential.as_str()) {
+            credentials.push(entry.credential.as_str());
+        }
+        text.push_str(&format!(
+            "\n[[models]]\nname = \"{}\"\n\n[[models.deployments]]\nid = \"{}\"\ncredential = \"{}\"\nbase_url = \"https://site.example/v1\"\nbilling = \"free\"\nupstream_model = \"{}\"\n",
+            entry.model, entry.deployment, entry.credential, entry.model
+        ));
+    }
+    if credentials.is_empty() {
+        return None;
+    }
+    for (index, credential) in credentials.iter().enumerate() {
+        let key = dir.join(format!("overlay-{index}.key"));
+        fs::write(&key, "synthetic-overlay-key").unwrap();
+        text.push_str(&format!(
+            "\n[[credentials]]\nid = \"{credential}\"\nkind = \"api_key\"\nprovider = \"openai_compat\"\nkey = \"file:{}\"\n",
+            key.display()
+        ));
+    }
+    Some(write(dir, "overlay.toml", &text))
+}
+
+/// The reviewed list parks 72 supplies, the import drops all 72 from the
+/// candidate, and deleting every entry carries all 72 back. This is the
 /// rollback claim on the shipped file rather than a hand-written fixture.
 #[test]
-fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
+fn the_shipped_parked_list_leaves_the_candidate_and_comes_back_when_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let legs = ParkedLegs::parse(DEPLOY_PARKED, "deploy/parked-legs.toml")
         .expect("the shipped parked list must be readable");
-    assert_eq!(legs.len(), 70, "the reviewed list parks 70 supplies");
+    let reviewed = legs.len();
+    assert_eq!(reviewed, 72, "the reviewed list parks 72 supplies");
     let mut models: Vec<&str> = legs
         .entries()
         .map(|(_, entry)| entry.model.as_str())
@@ -315,7 +369,7 @@ fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
     models.dedup();
     assert_eq!(
         models.len(),
-        70,
+        reviewed,
         "each parked entry must name its own model"
     );
     for (_, entry) in legs.entries() {
@@ -325,21 +379,26 @@ fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
             entry.deployment,
             entry.reason
         );
-        assert_eq!(entry.evidence_date, "2026-12-28");
+        // The first review fixed 2026-12-28; a later review appends its own
+        // day, never a date before the list existed.
+        assert!(
+            entry.evidence_date.as_str() >= "2026-12-28",
+            "{} must not pre-date the reviewed list: {}",
+            entry.deployment,
+            entry.evidence_date
+        );
     }
 
     let input = write(dir.path(), "export.json", &export_of_the_parked_list(&legs));
+    let overlay = overlay_of_the_parked_list(&legs, dir.path());
     let list_path = write(dir.path(), "parked-legs.toml", DEPLOY_PARKED);
 
     let parked = dir.path().join("parked.toml");
-    let output = accepted(&input, &parked, Some(&list_path));
+    let output = accepted_with_overlay(&input, &parked, Some(&list_path), overlay.as_deref());
     let parked_inventory = ConfigInventory::load(&parked).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("parked legs: dropped 70 deployment(s)"),
-        "{}",
-        stderr
-    );
+    let dropped_all = format!("parked legs: dropped {reviewed} deployment(s)");
+    assert!(stderr.contains(&dropped_all), "{}", stderr);
     for (_, entry) in legs.entries() {
         assert!(
             model_named(&parked_inventory, &entry.model).is_none(),
@@ -355,7 +414,7 @@ fn the_shipped_seventy_leave_the_candidate_and_come_back_when_deleted() {
     // The rollback is the deletion of the entries and nothing else.
     write(dir.path(), "parked-legs.toml", "schema_version = 1\n");
     let restored = dir.path().join("restored.toml");
-    accepted(&input, &restored, Some(&list_path));
+    accepted_with_overlay(&input, &restored, Some(&list_path), overlay.as_deref());
     let restored_inventory = ConfigInventory::load(&restored).unwrap();
     for (_, entry) in legs.entries() {
         assert!(
