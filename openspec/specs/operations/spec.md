@@ -1376,6 +1376,38 @@ THEN the guard accepts that absence and reports the legs it left out, and still
 refuses the candidate when that credential's row is gone with no declaration
 naming it.
 
+### Requirement: Site-patch alias additions share the model spelling space
+
+The tracked regeneration rules SHALL apply the declared alias additions
+(`[alias_add]` and `[alias_any]`) only after every model drop, leg filter and
+alias collapse the run performs. The stage SHALL then judge each declared
+spelling against the names and aliases of every model the run keeps and SHALL
+visit the declared targets in model-name order, so document order never decides
+the result. A declared spelling another surviving model already answers to
+SHALL NOT be written: the target model keeps its other aliases, the stage
+warns with the spelling, the target model and the owning model, and the run
+SHALL NOT fail. A spelling freed because its owner was dropped by
+`remove_models` or lost its last leg SHALL be available to the declared target.
+A declared spelling the alias filter or `remove_aliases` rejects SHALL still be
+collapsed away after the addition, so the filter keeps deciding which aliases
+survive. The runtime's global name-and-alias uniqueness check SHALL stay in
+force: the stage removes the collision instead of relaxing the check.
+
+#### Scenario: A declared alias another model owns is skipped
+
+WHEN a site-patch `[alias_add]` or `[alias_any]` entry names a spelling that
+another model the run keeps answers to as its name or alias
+THEN the target model keeps its existing aliases without that spelling, the
+stage warns with the spelling, the target and the owner, and the run succeeds
+with a configuration whose names and aliases are still globally unique.
+
+#### Scenario: A spelling the run frees is available
+
+WHEN the model that owned a declared spelling is dropped by `remove_models` or
+loses its last leg
+THEN the declared target receives the spelling, and the same result is
+produced when the candidate lists the surviving models in the opposite order.
+
 ### Requirement: Parked legs
 
 A leg the site keeps served but takes out of regeneration SHALL be declared as

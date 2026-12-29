@@ -433,6 +433,237 @@ fn the_pinned_clock_decides_a_declared_lane_expiry() {
     }
 }
 
+#[test]
+fn a_declared_alias_another_model_owns_is_skipped_with_a_warning() {
+    // A declared spelling that a surviving model already answers to as its
+    // name or as an alias is not written. The target keeps every spelling no
+    // other model owns, and the run succeeds with a warning naming the
+    // spelling, the target and the owner: a duplicate alias is a skipped
+    // declaration, never a rejection and never a deleted rule.
+    let fixture = Fixture::new();
+    fs::write(
+        &fixture.config,
+        r#"
+[[models]]
+name = "owner-by-name"
+
+[[models]]
+aliases = ["owner-alias"]
+name = "owner-by-alias"
+
+[[models]]
+aliases = ["mine"]
+name = "target-add"
+
+[[models]]
+name = "target-any"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &fixture.patch,
+        r#"
+schema_version = 2
+
+[alias_add]
+target-add = ["owner-by-name", "owner-alias", "free"]
+
+[alias_any]
+target-any = ["owner-by-name", "any-free"]
+"#,
+    )
+    .unwrap();
+
+    let output = fixture.run(NOW);
+    let stdout = succeeded(&output);
+    assert!(stdout.contains("regen:"), "no summary line: {stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        "alias \"owner-by-name\" is not added to target-add: owner-by-name already owns that spelling",
+        "alias \"owner-alias\" is not added to target-add: owner-by-alias already owns that spelling",
+        "alias \"owner-by-name\" is not added to target-any: owner-by-name already owns that spelling",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "missing warning {expected:?} in {stderr}"
+        );
+    }
+
+    let written = document(&fixture.config_text());
+    assert_eq!(
+        aliases_of(&written, "target-add"),
+        vec!["mine".to_owned(), "free".to_owned()],
+        "the target aliases are not the ones no other model owns"
+    );
+    assert_eq!(
+        aliases_of(&written, "target-any"),
+        vec!["any-free".to_owned()],
+        "[alias_any] did not keep the free spelling"
+    );
+    assert_eq!(
+        aliases_of(&written, "owner-by-alias"),
+        vec!["owner-alias".to_owned()],
+        "the owner lost a spelling"
+    );
+}
+
+/// The declared alias edits run last, against the models the whole run keeps.
+/// A spelling `remove_models` frees is available; one another surviving model
+/// answers to is not; and one `remove_aliases` drops is not written either,
+/// because the alias filter still runs after an addition. The same candidate
+/// in reverse model order must produce the same aliases and the same warnings,
+/// so document order never decides which target keeps a shared spelling.
+#[test]
+fn the_alias_spelling_verdict_does_not_depend_on_model_order() {
+    let blocks = [
+        r#"
+[[models]]
+aliases = ["freed-by-drop"]
+name = "owner-dropped"
+"#,
+        r#"
+[[models]]
+aliases = ["dropped-everywhere"]
+name = "owner-filtered"
+"#,
+        r#"
+[[models]]
+name = "taken-by-name"
+"#,
+        r#"
+[[models]]
+aliases = ["taken-by-alias"]
+name = "owner-alias"
+"#,
+        r#"
+[[models]]
+aliases = ["mine"]
+name = "recipient"
+"#,
+        r#"
+[[models]]
+name = "recipient-any"
+"#,
+    ];
+    let patch = r#"
+schema_version = 2
+
+remove_models = ["owner-dropped"]
+remove_aliases = ["dropped-everywhere"]
+
+[alias_filter]
+factory_prefix = "factory/"
+suffixes = []
+
+[alias_add]
+recipient = ["freed-by-drop", "dropped-everywhere", "taken-by-name", "taken-by-alias", "shared-free"]
+
+[alias_any]
+recipient-any = ["shared-free", "taken-by-name", "any-only"]
+"#;
+
+    let mut runs = Vec::new();
+    for order in [blocks, {
+        let mut reversed = blocks;
+        reversed.reverse();
+        reversed
+    }] {
+        let fixture = Fixture::new();
+        fs::write(&fixture.config, order.concat()).unwrap();
+        fs::write(&fixture.patch, patch).unwrap();
+        let output = fixture.run(NOW);
+        let stdout = succeeded(&output);
+        assert!(stdout.contains("regen:"), "no summary line: {stdout}");
+        runs.push((fixture, output));
+    }
+
+    let mut verdicts = Vec::new();
+    for (fixture, output) in &runs {
+        let written = document(&fixture.config_text());
+        let mut aliases: Vec<(String, Vec<String>)> = written["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| {
+                let name = model["name"].as_str().unwrap().to_owned();
+                let mut list = aliases_of(&written, &name);
+                list.sort();
+                (name, list)
+            })
+            .collect();
+        aliases.sort();
+        let warnings: Vec<String> = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|line| line.contains(" is not added to "))
+            .map(str::to_owned)
+            .collect();
+        verdicts.push((aliases, warnings));
+    }
+    assert_eq!(
+        verdicts[0], verdicts[1],
+        "the alias result depends on model order"
+    );
+
+    let (aliases, warnings) = &verdicts[0];
+    let of = |name: &str| {
+        aliases
+            .iter()
+            .find(|(model, _)| model == name)
+            .map(|(_, list)| list.clone())
+            .unwrap_or_else(|| panic!("{name} is missing"))
+    };
+    assert_eq!(
+        of("recipient"),
+        vec![
+            "freed-by-drop".to_owned(),
+            "mine".to_owned(),
+            "shared-free".to_owned(),
+        ],
+        "a spelling the run frees is not available to the declared target, or a spelling another model owns was written"
+    );
+    assert_eq!(
+        of("recipient-any"),
+        vec!["any-only".to_owned()],
+        "the second target took a spelling another target got first"
+    );
+    assert!(
+        of("owner-filtered").is_empty(),
+        "the collapse did not free the spelling before the ownership table"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|line| line.contains("dropped-everywhere")),
+        "a spelling `remove_aliases` drops was still judged as owned: {warnings:?}"
+    );
+    for expected in [
+        "recipient: taken-by-name already owns that spelling",
+        "recipient: owner-alias already owns that spelling",
+        "recipient-any: taken-by-name already owns that spelling",
+        "recipient-any: recipient already owns that spelling",
+    ] {
+        assert!(
+            warnings.iter().any(|line| line.contains(expected)),
+            "missing warning {expected:?} in {warnings:?}"
+        );
+    }
+}
+
+fn aliases_of(document: &toml::Value, model_name: &str) -> Vec<String> {
+    document["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["name"].as_str() == Some(model_name))
+        .unwrap_or_else(|| panic!("{model_name} is missing"))
+        .get("aliases")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|alias| alias.as_str().map(str::to_owned))
+        .collect()
+}
+
 /// The text of a TOML datetime: a rewritten file carries a stamp as a bare
 /// datetime value, not as a string.
 fn datetime_text(value: &toml::Value) -> Option<String> {

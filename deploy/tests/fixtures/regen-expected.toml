@@ -988,9 +988,6 @@ priority = 0
 upstream_model = "glm-5.3"
 [[models]]
 name = "vibe/zai-glm-5-3"
-aliases = [
-    "glm-5.3",
-]
 
 [[models.deployments]]
 base_url = "https://api.apinex.bond/v1"
