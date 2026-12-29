@@ -564,6 +564,16 @@ snapshot with a looser mode. Whether the dump can run stays site-local: it
 needs that container, that database and that key, and this repository
 neither starts nor reads them.
 
+**A site whose container cannot be asked uses the host producer instead.**
+`deploy/producer/dump-omniroute.py` reads the same database on the host
+through a vendored APSW wheel and decrypts the same `enc:v1:` fields, and
+`deploy/producer/refresh-export-host.conf` is the drop-in that runs it and
+then the same two tracked stages, recording `--source host-sqlite-dump`.
+The wheel is site data: its exact file name, version and sha256, the install
+step, the cutover and the rollback are in `deploy/producer/HOST.md`. The
+container pair stays released until a site cuts over, and the host pair
+starts nothing either.
+
 Everything after the dump is tracked and shipped too: `llmux2-deploy
 export-filter` applies `export-filter.toml` to the dump (drop the self-bridge
 node and connection, copy the approved Dahl key from the site's secret file,

@@ -22,7 +22,7 @@ const DEFAULT_REPO: &str = "soilSpoon/llmux2";
 const DEFAULT_TAG: &str = "main-autodeploy";
 const REQUIRED_CHECKS: [&str; 4] = ["check", "coverage", "advisories", "tlc"];
 const EXPECTED_WORKFLOW: &str = ".github/workflows/deploy-release.yml";
-const RELEASE_FILES: [&str; 14] = [
+const RELEASE_FILES: [&str; 16] = [
     "llmux-server",
     "llmux-import",
     "llmux2-deploy",
@@ -49,6 +49,12 @@ const RELEASE_FILES: [&str; 14] = [
     // drop-in a site installs on its own prune unit. Nothing starts them.
     "dump-omniroute.js",
     "refresh-export.conf",
+    // The same producer read on the host, for a site whose container cannot be
+    // asked: reads the database with the vendored APSW wheel named in
+    // producer/HOST.md, and its drop-in records the host source. Nothing starts
+    // them, and the container pair above stays until a site cuts over.
+    "dump-omniroute.py",
+    "refresh-export-host.conf",
 ];
 /// Release files whose released hash a run proves against a sidecar beside
 /// them: the wrapper before it runs anything, and the list it reads to decide

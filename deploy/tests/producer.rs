@@ -27,6 +27,10 @@ use std::{
 
 const DUMP_SHA256: &str = "76efc7f42503a3bc4276433f231288a30de38287eba095450f4fc837f9217f3f";
 const DROP_IN_SHA256: &str = "854ad2d9e58e108a657aa74a5e86c2ff1030e4089f2d1b69b70d8f313af80242";
+const HOST_DUMP_SHA256: &str = "ef1b5646f10f0b0b28ea6e8ebd945c06307c491a221186a9e1217ed43075255c";
+const HOST_DROP_IN_SHA256: &str = "53c7100dd8a6ff67a713c79564873958c7f6da286203e130f1b5423c9af808d2";
+const HOST_DROP_IN: &str = include_str!("../producer/refresh-export-host.conf");
+const HOST_DUMP: &str = "/usr/bin/sudo -n /usr/bin/env PYTHONPATH=\"$root/vendor\" OMNIROUTE_DATA_DIR=/opt/omniroute/data /usr/bin/python3 -B \"$root/bin/dump-omniroute.py\" > \"$raw\"";
 const DROP_IN: &str = include_str!("../producer/refresh-export.conf");
 const CANDIDATE: &str = include_str!("fixtures/export-filter-candidate.json");
 const EXPECTED: &str = include_str!("fixtures/export-filter-expected.json");
@@ -143,6 +147,59 @@ fn script(root: &Path) -> String {
     script
 }
 
+/// The host drop-in's own bytes: the slot read, the host dump, the tracked
+/// filter and the manifest record. The dump is replaced with a copy of the
+/// fixture, so the test proves the wiring and the source name, not python.
+fn host_script(root: &Path) -> String {
+    let line = HOST_DROP_IN
+        .lines()
+        .find(|line| line.starts_with("ExecStartPre="))
+        .expect("the host drop-in must carry one ExecStartPre");
+    let body = &line["ExecStartPre=".len()..];
+    let open = body.find('\'').expect("the ExecStartPre command is quoted");
+    let close = body.rfind('\'').expect("the ExecStartPre command is quoted");
+    let inner = &body[open + 1..close];
+    assert!(
+        !inner.contains('\''),
+        "the payload cannot carry a single quote inside the unit's single-quoted command: {inner}"
+    );
+    let payload = unit_unescape(inner).replace("$$", "$");
+    assert!(
+        !payload.contains("$$"),
+        "the unit's dollar escaping must be pairs: {payload}"
+    );
+    assert_eq!(
+        payload.matches(BOX_ROOT).count(),
+        1,
+        "the host drop-in must name the box site root once: {payload}"
+    );
+    assert_eq!(
+        payload.matches(HOST_DUMP).count(),
+        1,
+        "the host drop-in must run the host dump once: {payload}"
+    );
+    assert!(
+        !payload.contains("podman"),
+        "the host drop-in must not ask the container: {payload}"
+    );
+    let script = payload
+        .replace(BOX_ROOT, &format!("root={}", root.display()))
+        .replace(HOST_DUMP, "/bin/cp -- \"$DUMP_FIXTURE\" \"$raw\"");
+    // The unit's absolute `mv` is the box's; a test host may keep it in /bin.
+    let mv = if Path::new("/usr/bin/mv").exists() {
+        "/usr/bin/mv"
+    } else {
+        "/bin/mv"
+    };
+    let script = script.replace("/usr/bin/mv", mv);
+    assert_eq!(
+        script.matches("snapshot-record --export \"$root/export.snapshot.json\" --active \"$active\" --source host-sqlite-dump").count(),
+        1,
+        "the host drop-in must record the host producer's source: {script}"
+    );
+    script
+}
+
 struct Fixture {
     root: PathBuf,
     dump: PathBuf,
@@ -180,15 +237,19 @@ impl Fixture {
         Self { root, dump }
     }
 
-    fn run(&self) -> std::process::Output {
+    fn run_script(&self, body: &str) -> std::process::Output {
         Command::new("/bin/bash")
             .arg("-c")
-            .arg(script(&self.root))
+            .arg(body)
             .env("LLMUX2_OPS_ROOT", &self.root)
             .env("HOME", &self.root)
             .env("DUMP_FIXTURE", &self.dump)
             .output()
             .unwrap()
+    }
+
+    fn run(&self) -> std::process::Output {
+        self.run_script(&script(&self.root))
     }
 
     fn snapshot(&self) -> PathBuf {
@@ -358,5 +419,105 @@ fn the_drop_in_refuses_before_the_dump_when_the_slot_is_unreadable() {
     assert!(
         !fixture.snapshot().exists(),
         "a refused step must publish nothing"
+    );
+}
+
+#[test]
+fn the_host_dump_is_the_reviewed_producer() {
+    assert_eq!(sha256(&path("dump-omniroute.py")), HOST_DUMP_SHA256);
+}
+
+#[test]
+fn the_host_drop_in_replaces_the_container_step_with_the_host_dump() {
+    let drop_in = path("refresh-export-host.conf");
+    assert_eq!(sha256(&drop_in), HOST_DROP_IN_SHA256);
+    let text = fs::read_to_string(&drop_in).unwrap();
+    assert!(
+        !text.contains("\\\""),
+        "systemd unescapes a backslash before the shell sees the line: {text}"
+    );
+    assert!(
+        text.contains("umask 077"),
+        "the host drop-in must publish the snapshot as a private file: {text}"
+    );
+    assert!(
+        !text.contains("podman"),
+        "the host drop-in must not ask the container: {text}"
+    );
+    assert!(
+        text.contains("OMNIROUTE_DATA_DIR"),
+        "the host dump's data directory must be named OMNIROUTE_DATA_DIR: {text}"
+    );
+    assert!(
+        !text.contains("OMNROUTE"),
+        "the environment name must not be misspelled: {text}"
+    );
+    let dump = text
+        .find("dump-omniroute.py")
+        .expect("the host drop-in must run the host dump");
+    let filter = text
+        .find("export-filter")
+        .expect("the host drop-in must run the tracked filter");
+    let record = text
+        .find("snapshot-record")
+        .expect("the host drop-in must record the manifest");
+    assert!(
+        dump < filter && filter < record,
+        "the host drop-in must run dump, then filter, then manifest record: {text}"
+    );
+    assert!(
+        text.contains("--source host-sqlite-dump"),
+        "the host drop-in must name the host producer as its source: {text}"
+    );
+    assert!(
+        !text.contains("/export.json"),
+        "the host drop-in must not retain a raw dump under the reserved name: {text}"
+    );
+}
+
+#[test]
+fn the_host_drop_in_publishes_the_snapshot_from_the_host_dump() {
+    let fixture = Fixture::new();
+    let output = fixture.run_script(&host_script(&fixture.root));
+    assert!(
+        output.status.success(),
+        "the host drop-in failed: stdout {} stderr {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot = fixture.snapshot();
+    let manifest = fixture.manifest();
+    assert!(snapshot.is_file(), "no snapshot beside the fixture");
+    assert!(manifest.is_file(), "no manifest beside the snapshot");
+    assert_eq!(
+        fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "the snapshot holds decrypted keys and must stay private"
+    );
+    let observed: Value = serde_json::from_str(&fs::read_to_string(&snapshot).unwrap()).unwrap();
+    let expected: Value = serde_json::from_str(EXPECTED).unwrap();
+    assert_eq!(
+        observed, expected,
+        "the filtered snapshot must be the tracked filter's output"
+    );
+    let manifest: Value = serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        manifest["source"], "host-sqlite-dump",
+        "the host drop-in must not claim the container producer"
+    );
+    assert_eq!(manifest["models"], serde_json::json!(["served-model"]));
+    assert_eq!(manifest["deployments"], serde_json::json!(["served-leg"]));
+    let leftovers: Vec<String> = fs::read_dir(&fixture.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".export"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the host drop-in left temporary files behind: {leftovers:?}"
+    );
+    assert!(
+        !fixture.root.join("export.json").exists(),
+        "the host drop-in must not retain a raw dump under the reserved name"
     );
 }
