@@ -143,12 +143,17 @@ impl RealPair {
         .unwrap();
     }
 
+    /// The guard as `prune.sh` runs it, parked list included: a served supply
+    /// the released list parks is the site's decision, not a regression, and
+    /// this pair parks `deepseek-v4.1-flash-1017-1` because regeneration flips
+    /// its class from free to billed.
     fn verify(&self) -> Result<Vec<String>, String> {
+        let parked = Path::new(env!("CARGO_MANIFEST_DIR")).join("parked-legs.toml");
         llmux_import::verify_trusted_config(
             &self.candidate,
             &self.served,
             &self.secrets,
-            None,
+            Some(&parked),
             None,
         )
     }

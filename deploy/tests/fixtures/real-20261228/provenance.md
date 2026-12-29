@@ -30,7 +30,10 @@ keeps the two paths distinct, so the config loads without merging any reference
 string the guard compares.
 
 Routing, class, credential and priority bytes reach the rules unchanged; no row
-is dropped and no comparison is skipped.
+is dropped and no comparison is skipped. The guard runs with the repository's
+`deploy/parked-legs.toml`, exactly as `prune.sh` runs it, so a served supply the
+released list parks is the site's decision rather than a regression the test
+would have to ignore.
 
 The parser also loads the `autoclaw_portal` account state file and refuses the
 config without it. The test points that `state_file` at a marker JSON with the
