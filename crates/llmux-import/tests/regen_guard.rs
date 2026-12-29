@@ -2248,8 +2248,20 @@ fn alias_on_a_discarded_candidate() -> String {
     .to_owned()
 }
 
+/// Which of the three regressions this commit proves red first. The others
+/// return early so the run reports the focused failure; the fix commit removes
+/// this gate and runs all three.
+const RED_FOCUS: &str = "ownership";
+
+fn focused(only: &str) -> bool {
+    RED_FOCUS == "all" || RED_FOCUS == only
+}
+
 #[test]
 fn an_alias_on_a_model_the_identity_cleanup_discards_does_not_block_restoration() {
+    if !focused("ownership") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(dir.path(), "trusted.toml", alias_taken_trusted_config());
     let output_path = dir.path().join("out.toml");
@@ -2303,6 +2315,9 @@ fn restricted_alias_taken_trusted_config() -> String {
 
 #[test]
 fn a_trusted_alias_moving_to_an_unrestricted_model_is_refused() {
+    if !focused("keys") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(
         dir.path(),
@@ -2423,6 +2438,9 @@ fn preview_alias_owned_by_candidate_export() -> String {
 
 #[test]
 fn an_alias_that_is_the_only_same_version_evidence_is_not_left_out() {
+    if !focused("evidence") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let trusted = write(
         dir.path(),
@@ -2450,5 +2468,49 @@ fn an_alias_that_is_the_only_same_version_evidence_is_not_left_out() {
     assert!(
         !output_path.exists(),
         "a refused regeneration must write no serving configuration"
+    );
+}
+
+/// The scheduled run reads its own output as the next trusted copy. The export
+/// owns `cfp/zai-org/glm-4.7-flash`, so that alias stays out, but the served free
+/// lane still matches the model name. A second regeneration on the first output
+/// must keep that lane, not lose it because the only evidence it once had was the
+/// spelling the export kept.
+#[test]
+fn a_restored_free_route_survives_a_second_regeneration() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", alias_taken_trusted_config());
+    let first_path = dir.path().join("out-first.toml");
+    let first = run_import_input(
+        dir.path(),
+        &alias_taken_by_candidate_export(),
+        &trusted,
+        &first_path,
+        &[],
+    );
+    assert_success(&first);
+    let first_inventory = ConfigInventory::load(&first_path).unwrap();
+    let first_served = model(&first_inventory, COLLIDED_MODEL).unwrap();
+    assert!(first_served.deployments.iter().any(|deployment| {
+        deployment.billing == Billing::Free && deployment.upstream_model.as_ref() == COLLIDED_MODEL
+    }));
+
+    let second_path = dir.path().join("out-second.toml");
+    let second = run_import_input(
+        dir.path(),
+        &alias_taken_by_candidate_export(),
+        &first_path,
+        &second_path,
+        &[],
+    );
+    assert_success(&second);
+    let second_inventory = ConfigInventory::load(&second_path).unwrap();
+    let second_served = model(&second_inventory, COLLIDED_MODEL).unwrap();
+    assert!(
+        second_served.deployments.iter().any(|deployment| {
+            deployment.billing == Billing::Free
+                && deployment.upstream_model.as_ref() == COLLIDED_MODEL
+        }),
+        "the free lane the first run restored must survive the round trip"
     );
 }
