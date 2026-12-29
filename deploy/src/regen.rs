@@ -13,13 +13,25 @@
 //! 2. per model: drop listed models, keep `factory/*` out of the catch-all,
 //!    namespace bare numes upstreams, strip freellmapi claude legs, strip
 //!    expired upstreams, strip dead legs, enforce the Claude identity, insert
-//!    declared legs, apply field corrections, demote morph legs, add aliases,
-//!    collapse suffixed aliases;
+//!    declared legs, apply field corrections, demote morph legs, collapse
+//!    suffixed aliases;
 //! 3. whole document: insert declared credential/credit-pool/shared-quota
 //!    rows, converge fail-closed allowlists, disable approved credentials,
 //!    bind shared-quota families, class and park legs, run the row cleanup;
 //! 4. key policy, exact-name deny and catch-all exclusion;
-//! 5. lane expiries, then the vibe credential/class restore and second lane.
+//! 5. lane expiries, then the vibe credential/class restore and second lane;
+//! 6. declared alias additions, last, against the spellings every model the
+//!    run keeps still answers to, in model-name order.
+//!
+//! Alias additions run last because the spelling space they join is what
+//! survivals leave: a model dropped by the drop-list or expired out of its
+//! legs, an alias collapsed by the suffix rule and an alias listed in
+//! `remove_aliases` all free their spelling first. A declared alias another
+//! surviving model still answers to is not written; the stage warns with the
+//! spelling, the target model and the owner, and keeps the model's other
+//! aliases. Model-name order, not document order, decides which of two
+//! declarations keeps a spelling, so an importer that reorders the candidate
+//! produces the same document.
 //!
 //! A rule input that cannot be read is a failure, never a silent skip: a
 //! missing declaration, an unparseable expiry, or a declared block that
@@ -374,14 +386,13 @@ fn regenerate(text: &str, rules: &Rules, now: u64) -> Result<(Value, Counts, Vec
     let mut document: Value =
         toml::from_str(text).map_err(|error| format!("candidate is not valid TOML: {error}"))?;
     let mut counts = Counts::default();
-    let mut warnings: Vec<String> = run(&mut document, rules, now, &mut counts)?
-        .into_iter()
-        .map(|id| {
-            format!(
-                "WARN lane-expiries: {id} is declared but not in the candidate (regenerated supply may have dropped it)"
-            )
-        })
-        .collect();
+    let mut warnings: Vec<String> = Vec::new();
+    let missing = run(&mut document, rules, now, &mut counts, &mut warnings)?;
+    warnings.extend(missing.into_iter().map(|id| {
+        format!(
+            "WARN lane-expiries: {id} is declared but not in the candidate (regenerated supply may have dropped it)"
+        )
+    }));
     // The helper removed whole `[[models.deployments]]` blocks, so a model
     // that lost its last leg ended with no `deployments` key at all. A re-emit
     // would keep an empty array; drop it so the parsed document matches.
@@ -407,7 +418,13 @@ fn prune_empty_deployment_lists(document: &mut Value) {
     }
 }
 
-fn run(document: &mut Value, rules: &Rules, now: u64, counts: &mut Counts) -> Result<Vec<String>> {
+fn run(
+    document: &mut Value,
+    rules: &Rules,
+    now: u64,
+    counts: &mut Counts,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<String>> {
     // 1. Model shells the importer omitted.
     for shell in &rules.model_shell {
         if models(document)
@@ -562,13 +579,8 @@ fn run(document: &mut Value, rules: &Rules, now: u64, counts: &mut Counts) -> Re
                         demote_morph(model, &demotion.host_marker, counts);
                     }
 
-                    // (h)/(h2) alias additions.
-                    if let Some(aliases) = rules.alias_add.get(&model_name) {
-                        add_aliases(model, aliases, false, counts);
-                    }
-                    if let Some(aliases) = rules.alias_any.get(&model_name) {
-                        add_aliases(model, aliases, true, counts);
-                    }
+                    // (h)/(h2) alias additions are applied after the whole
+                    // run, against the spellings the surviving models keep.
 
                     // (d) suffixed and factory alias collapse.
                     if let Some(filter) = &rules.alias_filter {
@@ -625,6 +637,9 @@ fn run(document: &mut Value, rules: &Rules, now: u64, counts: &mut Counts) -> Re
             vibe_lane2(document, vibe, lane2, counts);
         }
     }
+
+    // 6. Declared alias additions, against the spellings that survived 1-5.
+    apply_alias_rules(document, rules, counts, warnings)?;
     Ok(missing)
 }
 
@@ -1069,36 +1084,150 @@ fn demote_morph(model: &mut Value, marker: &str, counts: &mut Counts) {
     counts.fields += 1;
 }
 
-fn add_aliases(model: &mut Value, wanted: &[String], create: bool, counts: &mut Counts) {
+/// Every spelling one model answers to: its name, then its string aliases.
+fn spellings(model: &Value) -> Vec<String> {
+    std::iter::once(name(model))
+        .flatten()
+        .map(str::to_owned)
+        .chain(
+            model
+                .get("aliases")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|alias| alias.as_str().map(str::to_owned)),
+        )
+        .collect()
+}
+
+/// Apply `[alias_add]` and `[alias_any]` last, against the model spellings the
+/// run keeps. Ownership is built in model-name order so a pre-existing
+/// duplicate resolves to the same owner on every run, and every target is
+/// visited in that order: document order never decides a spelling. The stage
+/// re-runs the alias collapse after an addition, so a spelling the filter
+/// rejects does not block a later target that legitimately wants it.
+fn apply_alias_rules(
+    document: &mut Value,
+    rules: &Rules,
+    counts: &mut Counts,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let mut survivors: Vec<String> = models(document)
+        .into_iter()
+        .flatten()
+        .filter_map(|model| name(model).map(str::to_owned))
+        .collect();
+    survivors.sort_unstable();
+    let mut owned: BTreeMap<String, String> = BTreeMap::new();
+    for model_name in &survivors {
+        let Some(model) = models(document).and_then(|list| {
+            list.iter()
+                .find(|model| name(model) == Some(model_name.as_str()))
+        }) else {
+            continue;
+        };
+        for spelling in spellings(model) {
+            owned.entry(spelling).or_insert_with(|| model_name.clone());
+        }
+    }
+
+    let targets: BTreeSet<String> = rules
+        .alias_add
+        .keys()
+        .chain(rules.alias_any.keys())
+        .cloned()
+        .collect();
+    for model_name in targets {
+        let Some(index) = models(document).and_then(|list| {
+            list.iter()
+                .position(|model| name(model) == Some(model_name.as_str()))
+        }) else {
+            // The run dropped the model the rule named.
+            continue;
+        };
+        let mut added: Vec<String> = Vec::new();
+        {
+            let target = models_mut(document)?;
+            let model = &mut target[index];
+            if let Some(wanted) = rules.alias_add.get(&model_name) {
+                added.extend(add_aliases(
+                    model,
+                    &model_name,
+                    wanted,
+                    false,
+                    &owned,
+                    counts,
+                    warnings,
+                ));
+            }
+            if let Some(wanted) = rules.alias_any.get(&model_name) {
+                added.extend(add_aliases(
+                    model,
+                    &model_name,
+                    wanted,
+                    true,
+                    &owned,
+                    counts,
+                    warnings,
+                ));
+            }
+            if let Some(filter) = &rules.alias_filter {
+                collapse_aliases(model, &model_name, filter, &rules.remove_aliases, counts);
+            }
+            // A spelling the collapse just removed is free for a later target.
+            let carried: BTreeSet<String> = spellings(model).into_iter().collect();
+            for spelling in added {
+                if carried.contains(&spelling) {
+                    owned.insert(spelling, model_name.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_aliases(
+    model: &mut Value,
+    model_name: &str,
+    wanted: &[String],
+    create: bool,
+    owned: &BTreeMap<String, String>,
+    counts: &mut Counts,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
     let Some(map) = model.as_table_mut() else {
-        return;
+        return Vec::new();
     };
     let existing = map.get("aliases").and_then(Value::as_array).cloned();
-    match existing {
-        Some(items) => {
-            let current: Vec<String> = items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect();
-            let add: Vec<String> = wanted
-                .iter()
-                .filter(|alias| !current.iter().any(|have| have == *alias))
-                .cloned()
-                .collect();
-            if add.is_empty() {
-                return;
-            }
-            let mut merged = current;
-            merged.extend(add);
-            map.insert("aliases".into(), Value::Array(string_array(&merged)));
-            counts.aliases += 1;
-        }
-        None if create => {
-            map.insert("aliases".into(), Value::Array(string_array(wanted)));
-            counts.aliases += 1;
-        }
-        None => {}
+    if existing.is_none() && !create {
+        return Vec::new();
     }
+    let mut current: Vec<String> = existing
+        .as_ref()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    let mut added: Vec<String> = Vec::new();
+    for alias in wanted {
+        if current.iter().any(|have| have == alias) {
+            continue;
+        }
+        if let Some(owner) = owned.get(alias.as_str()) {
+            warnings.push(format!(
+                "WARN site-patch: alias {alias:?} is not added to {model_name}: {owner} already owns that spelling"
+            ));
+            continue;
+        }
+        current.push(alias.clone());
+        added.push(alias.clone());
+    }
+    if added.is_empty() {
+        return Vec::new();
+    }
+    map.insert("aliases".into(), Value::Array(string_array(&current)));
+    counts.aliases += 1;
+    added
 }
 
 fn suffixes(value: &str, set: &[String]) -> Vec<String> {
