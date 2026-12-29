@@ -2251,7 +2251,7 @@ fn alias_on_a_discarded_candidate() -> String {
 /// Which of the three regressions this commit proves red first. The others
 /// return early so the run reports the focused failure; the fix commit removes
 /// this gate and runs all three.
-const RED_FOCUS: &str = "ownership";
+const RED_FOCUS: &str = "evidence";
 
 fn focused(only: &str) -> bool {
     RED_FOCUS == "all" || RED_FOCUS == only
