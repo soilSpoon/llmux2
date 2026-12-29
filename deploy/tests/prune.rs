@@ -1211,7 +1211,11 @@ fn the_shipped_host_producer_is_not_an_untracked_hook() {
     let fixture = Fixture::new();
     let dir = fixture.dir();
     fs::create_dir_all(dir.join("bin/vendor")).unwrap();
-    fs::write(dir.join("bin/dump-omniroute.py"), b"#!/usr/bin/env python3\n").unwrap();
+    fs::write(
+        dir.join("bin/dump-omniroute.py"),
+        b"#!/usr/bin/env python3\n",
+    )
+    .unwrap();
     fs::write(dir.join("bin/refresh-export-host.conf"), b"[Service]\n").unwrap();
     fs::write(
         dir.join("bin/vendor/apsw-3.51.0.0-cp39-cp39-manylinux_2_28_aarch64.whl"),
@@ -1239,7 +1243,11 @@ fn a_top_level_python_helper_is_still_refused_beside_the_host_producer() {
     let fixture = Fixture::new();
     let dir = fixture.dir();
     fs::create_dir_all(dir.join("bin/vendor")).unwrap();
-    fs::write(dir.join("bin/dump-omniroute.py"), b"#!/usr/bin/env python3\n").unwrap();
+    fs::write(
+        dir.join("bin/dump-omniroute.py"),
+        b"#!/usr/bin/env python3\n",
+    )
+    .unwrap();
     fs::write(dir.join("post-deploy.py"), b"print('local helper')\n").unwrap();
     fixture.import_stub();
     fixture.deploy_stub();

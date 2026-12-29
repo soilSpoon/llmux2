@@ -151,16 +151,19 @@ def main():
         counts.append("%s=%d" % (table, len(rows)))
     cursor.execute("COMMIT")
     connection.close()
-    sys.stdout.write(json.dumps(document, separators=(",", ":"), ensure_ascii=False))
     sys.stderr.write(
         "rows: %s decrypt_ok=%d decrypt_fail=%d nested_cells=%d key_from=%s\n"
         % (" ".join(counts), cipher.ok, cipher.failed, cipher.nested_cells, source)
     )
+    # The check precedes the write. A caller that redirects stdout publishes
+    # whatever arrives before the process exits, so a wrong key or a tampered
+    # tag must leave stdout empty instead of handing ciphertext to the filter.
     if cipher.failed:
         raise SystemExit(
             "dump-omniroute: %d encrypted field(s) did not authenticate; the derived key is wrong "
             "and the snapshot must not be written" % cipher.failed
         )
+    sys.stdout.write(json.dumps(document, separators=(",", ":"), ensure_ascii=False))
 
 
 if __name__ == "__main__":

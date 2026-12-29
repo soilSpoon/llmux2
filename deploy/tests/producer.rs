@@ -27,8 +27,9 @@ use std::{
 
 const DUMP_SHA256: &str = "76efc7f42503a3bc4276433f231288a30de38287eba095450f4fc837f9217f3f";
 const DROP_IN_SHA256: &str = "854ad2d9e58e108a657aa74a5e86c2ff1030e4089f2d1b69b70d8f313af80242";
-const HOST_DUMP_SHA256: &str = "ef1b5646f10f0b0b28ea6e8ebd945c06307c491a221186a9e1217ed43075255c";
-const HOST_DROP_IN_SHA256: &str = "53c7100dd8a6ff67a713c79564873958c7f6da286203e130f1b5423c9af808d2";
+const HOST_DUMP_SHA256: &str = "b73a076d7535027dbfaf7b9a8be8881a615b8513053fd86600c599f69c3ece52";
+const HOST_DROP_IN_SHA256: &str =
+    "53c7100dd8a6ff67a713c79564873958c7f6da286203e130f1b5423c9af808d2";
 const HOST_DROP_IN: &str = include_str!("../producer/refresh-export-host.conf");
 const HOST_DUMP: &str = "/usr/bin/sudo -n /usr/bin/env PYTHONPATH=\"$root/vendor\" OMNIROUTE_DATA_DIR=/opt/omniroute/data /usr/bin/python3 -B \"$root/bin/dump-omniroute.py\" > \"$raw\"";
 const DROP_IN: &str = include_str!("../producer/refresh-export.conf");
@@ -151,13 +152,21 @@ fn script(root: &Path) -> String {
 /// filter and the manifest record. The dump is replaced with a copy of the
 /// fixture, so the test proves the wiring and the source name, not python.
 fn host_script(root: &Path) -> String {
+    host_script_with(root, "/bin/cp -- \"$DUMP_FIXTURE\" \"$raw\"")
+}
+
+/// The same line with the host dump replaced by whatever the test needs the
+/// producer step to do, so a failing producer can be proven to stop the step.
+fn host_script_with(root: &Path, dump: &str) -> String {
     let line = HOST_DROP_IN
         .lines()
         .find(|line| line.starts_with("ExecStartPre="))
         .expect("the host drop-in must carry one ExecStartPre");
     let body = &line["ExecStartPre=".len()..];
     let open = body.find('\'').expect("the ExecStartPre command is quoted");
-    let close = body.rfind('\'').expect("the ExecStartPre command is quoted");
+    let close = body
+        .rfind('\'')
+        .expect("the ExecStartPre command is quoted");
     let inner = &body[open + 1..close];
     assert!(
         !inner.contains('\''),
@@ -184,7 +193,7 @@ fn host_script(root: &Path) -> String {
     );
     let script = payload
         .replace(BOX_ROOT, &format!("root={}", root.display()))
-        .replace(HOST_DUMP, "/bin/cp -- \"$DUMP_FIXTURE\" \"$raw\"");
+        .replace(HOST_DUMP, dump);
     // The unit's absolute `mv` is the box's; a test host may keep it in /bin.
     let mv = if Path::new("/usr/bin/mv").exists() {
         "/usr/bin/mv"
@@ -519,5 +528,40 @@ fn the_host_drop_in_publishes_the_snapshot_from_the_host_dump() {
     assert!(
         !fixture.root.join("export.json").exists(),
         "the host drop-in must not retain a raw dump under the reserved name"
+    );
+}
+#[test]
+fn the_host_drop_in_publishes_nothing_when_the_dump_fails() {
+    let fixture = Fixture::new();
+    // A producer that exits non-zero after writing partial JSON: the drop-in
+    // must keep the failed bytes out of the snapshot path, and must not leave
+    // either temporary behind.
+    let failing = host_script_with(
+        &fixture.root,
+        "printf '{\"partial\":1}' > \"$raw\"; exit 7",
+    );
+    let output = fixture.run_script(&failing);
+    assert!(
+        !output.status.success(),
+        "a failing dump must stop the step: stdout {} stderr {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !fixture.snapshot().exists(),
+        "a failed dump published a snapshot"
+    );
+    assert!(
+        !fixture.manifest().exists(),
+        "a failed dump recorded a manifest"
+    );
+    let leftovers: Vec<String> = fs::read_dir(&fixture.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".export"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a failed dump left temporary files behind: {leftovers:?}"
     );
 }
