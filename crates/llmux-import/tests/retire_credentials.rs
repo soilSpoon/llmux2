@@ -328,3 +328,153 @@ base_url = "https://paid.example/v1"
         String::from_utf8_lossy(&refused.stderr)
     );
 }
+
+/// The round-2 fixture, with the upstream header the served route states: the
+/// header is the thing a retained route must keep when the retirement leaves
+/// its absence tolerance in place.
+fn trusted_with_headers() -> String {
+    format!("{TRUSTED}\n[models.deployments.headers]\nx-deepai-session = \"env:TRUSTED_DEEPAI_SESSION\"\n")
+}
+
+/// The leg the input still carries under the retired credential: the same
+/// supply the trusted config serves, one header short.
+const RETAINED_LEG: &str = r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+"#;
+
+/// The same retained leg, with a header value the served route does not state.
+const RETAINED_LEG_WITH_STALE_HEADER: &str = r#"[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "deepai-claude-haiku-5-5"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+
+[models.deployments.headers]
+x-deepai-session = "env:STALE_DEEPAI_SESSION"
+"#;
+
+fn served_header(config: &Path, id: &str, header: &str) -> Option<String> {
+    let document: toml::Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    document["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .find(|deployment| deployment["id"].as_str() == Some(id))
+        .and_then(|deployment| deployment.get("headers"))
+        .and_then(|headers| headers.get(header))
+        .and_then(|value| value.as_str())
+        .map(str::to_owned)
+}
+
+/// A retirement stops restoring an absent route; it does not stop repairing a
+/// route the input still carries. The candidate keeps that leg on the normal
+/// path, so its missing upstream header is completed from the served route.
+#[test]
+fn a_retained_retired_route_keeps_its_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_with_headers());
+    let overlay = write(dir.path(), "site.toml", RETAINED_LEG);
+
+    // Control: without the declaration the same input completes the header, so
+    // the declared run below fails only because of the retirement skip.
+    let plain = dir.path().join("plain.toml");
+    let mut plain_extra = vec![PathBuf::from("--overlay"), overlay.clone()];
+    let output = run_import(dir.path(), &trusted, &plain, &plain_extra);
+    assert_success(&output);
+    assert_eq!(
+        served_header(&plain, "deepai-claude-haiku-5-5", "x-deepai-session").as_deref(),
+        Some("env:TRUSTED_DEEPAI_SESSION"),
+        "the header path itself must work without a declaration"
+    );
+
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let retained = dir.path().join("retained.toml");
+    plain_extra.extend(retired_args(&retired_path));
+    let output = run_import(dir.path(), &trusted, &retained, &plain_extra);
+    assert_success(&output);
+    assert_eq!(
+        served_header(&retained, "deepai-claude-haiku-5-5", "x-deepai-session").as_deref(),
+        Some("env:TRUSTED_DEEPAI_SESSION"),
+        "a retained route under the retired credential lost its completed header: {}",
+        fs::read_to_string(&retained).unwrap()
+    );
+}
+
+/// The post-patch guard still protects a route the input carries: its header is
+/// compared with the served one even when the credential is retired, so a
+/// mismatched header cannot ride through on the retirement tolerance.
+#[test]
+fn verify_trusted_still_protects_a_retained_retired_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", &trusted_with_headers());
+    let overlay = write(dir.path(), "site.toml", RETAINED_LEG_WITH_STALE_HEADER);
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let candidate = dir.path().join("out.toml");
+    let mut extra = retired_args(&retired_path);
+    extra.insert(0, PathBuf::from("--overlay"));
+    extra.insert(1, overlay);
+    let output = run_import(dir.path(), &trusted, &candidate, &extra);
+    assert_success(&output);
+
+    // Control: with no declaration the same candidate is refused, so the
+    // declared run below must be refused for the same header, not for another
+    // reason.
+    let undeclared = run_verify(dir.path(), &trusted, &candidate, &[]);
+    let error = String::from_utf8_lossy(&undeclared.stderr);
+    assert!(
+        !undeclared.status.success(),
+        "a stale header passed the guard without a declaration: {error}"
+    );
+    assert!(
+        error.contains("header x-deepai-session conflicts"),
+        "the control refusal must be the header check: {error}"
+    );
+
+    let declared = run_verify(
+        dir.path(),
+        &trusted,
+        &candidate,
+        &retired_args(&retired_path),
+    );
+    let error = String::from_utf8_lossy(&declared.stderr);
+    assert!(
+        !declared.status.success(),
+        "a retained route under the retired credential skipped the header check: {error}"
+    );
+    assert!(
+        error.contains("header x-deepai-session conflicts"),
+        "the declared refusal must name the header, not another check: {error}"
+    );
+}

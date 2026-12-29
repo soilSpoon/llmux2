@@ -344,6 +344,19 @@ fn served_leg_holds_the_expiry(config: &Value, route: &Value) -> bool {
         .is_some_and(|current| deployment_supply_matches(current, route))
 }
 
+/// The candidate leg that still carries this trusted route's supply: the same
+/// upstream model, credential and address under that model. An id is not
+/// enough — a leg that left the export can leave its id to another supply.
+fn route_still_carried(config: &Value, model: &str, route: &Value) -> bool {
+    config["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model_row| model_row["name"].as_str() == Some(model))
+        .flat_map(|model_row| model_row["deployments"].as_array().into_iter().flatten())
+        .any(|deployment| deployment_supply_matches(deployment, route))
+}
+
 fn credential_stopped(config: &Value, deployment: &Value) -> bool {
     let Some(id) = deployment["credential"].as_str() else {
         return false;
@@ -1109,9 +1122,13 @@ pub(super) fn restore_free_routes(
                 continue;
             }
             // A completed retirement: the input no longer carries this route
-            // under the retired credential, so its absence is the decision,
-            // not supply regeneration lost.
-            if credential.is_some_and(|id| retired.contains(id)) {
+            // under the retired credential, so its absence is the decision, not
+            // supply the regeneration lost. A route the input still carries
+            // keeps the normal path, so its missing headers are completed and
+            // its identity and headers are still verified.
+            if credential.is_some_and(|id| retired.contains(id))
+                && !route_still_carried(config, &name, route)
+            {
                 continue;
             }
             if credential_stopped(config, route)
@@ -1221,9 +1238,13 @@ pub(super) fn verify_trusted_routes(
                 continue;
             }
             // A completed retirement: the input no longer carries this route
-            // under the retired credential, so its absence is the decision,
-            // not supply regeneration lost.
-            if credential.is_some_and(|id| retired.contains(id)) {
+            // under the retired credential, so its absence is the decision, not
+            // supply the regeneration lost. A route the input still carries
+            // keeps the normal path, so its missing headers are completed and
+            // its identity and headers are still verified.
+            if credential.is_some_and(|id| retired.contains(id))
+                && !route_still_carried(config, &name, route)
+            {
                 continue;
             }
             if credential_stopped(config, route)
