@@ -1391,22 +1391,33 @@ The candidate SHALL keep a request name the active slot serves only through a
 `[[model_upgrades]]` pair, not leave it out: regeneration SHALL keep that request
 row in place as the zero-leg model shell the loader allows beside an explicit
 pair, with its aliases, whenever the pair's supply model and the supply legs it
-names survive in the candidate, and SHALL keep the pair that opens it. A request
-row that still carries legs SHALL NOT be rewritten by this rule. When the supply
-model, or a leg the pair names, does not survive, the import SHALL drop the pair
-and the name together and report both.
+names survive in the candidate, and SHALL keep the pair that opens it. That
+decision SHALL be taken once, after every stage that can drop a leg, because a
+pair the identity cleanup emptied cannot answer the shell's name either. A
+request row that still carries legs SHALL NOT be rewritten by this rule. When the
+supply model, or a leg the pair names, does not survive, the import SHALL drop
+the pair and the name together and report both.
 
 The deploy inventory guard SHALL read the active slot's `model_upgrades` and
 SHALL refuse a candidate that loses a request name such a pair opens. It SHALL
 accept that absence only when the candidate carries the same request and supply
-pair and the pair still opens the name there: a named supply leg keeps its id,
-states the same base URL, upstream model, credential, adapter, billing class and
-header values as the served leg, is not past its effective expiry and is not on
-a credential the candidate starts disabled; a pair that names no leg needs one
-such serving leg on the candidate's supply model. A named supply leg whose only
-change is its base address SHALL NOT open the name, so that loss stays refused.
-This rule explains a name and SHALL NOT explain away the legs or credentials the
-existing supply comparison already judges.
+pair and the pair still opens the name there, compared against the legs the
+active slot actually serves: a named supply leg keeps its id, states the same
+base URL, upstream model, credential, adapter, billing class and header values
+as the served leg, is not past its effective expiry and is not on a credential
+the candidate starts disabled. A leg the slot no longer serves, because it
+expired, sits on a credential it starts disabled or on a retired credential,
+SHALL NOT be compared: regeneration leaves it out, so it can neither explain nor
+refuse the deploy. When the pair names several such legs, one that survives and
+keeps the served supply SHALL explain the name, and when the slot serves no leg
+through the pair, the pair SHALL NOT be read as that name's supply. A pair that
+names no leg opens its supply model's whole list and needs one candidate leg
+there whose supply is the same base URL, upstream model, credential, adapter,
+billing class and header values as a leg the slot serves through that model; any
+routable leg SHALL NOT be enough. A named supply leg whose only change is its
+base address SHALL NOT open the name, so that loss stays refused. This rule
+explains a name and SHALL NOT explain away the legs or credentials the existing
+supply comparison already judges.
 
 #### Scenario: A request name an upgrade pair opens is kept
 
@@ -1429,6 +1440,35 @@ WHEN the candidate carries the pair's named supply leg under the same id but
 states a different base URL
 THEN the pair no longer opens the request name and the deploy inventory guard
 refuses the candidate and names it.
+
+#### Scenario: A leg the slot stopped serving is not compared
+
+WHEN the pair names several supply legs and one of them is past its effective
+expiry in the active slot
+THEN a candidate identical to the active slot is accepted, and the expiry is
+reported rather than weighed against the pair.
+
+#### Scenario: One surviving served leg still explains the name
+
+WHEN the candidate drops the pair and one of the supply legs it named, and the
+other named leg the slot served survives under the same supply
+THEN the guard refuses the candidate and names the request name the pair opened
+and the removed pair.
+
+#### Scenario: A pair that names no leg needs the supply, not just a leg
+
+WHEN the pair names no supply leg and the candidate keeps the pair while the only
+leg on its supply model states another base URL
+THEN the pair no longer opens the request name and the guard refuses the
+candidate and names it.
+
+#### Scenario: A shell whose pair lost its supply leg leaves with the pair
+
+WHEN parking takes a request name's last leg and the identity cleanup then drops
+the pair's supply leg
+THEN the candidate drops the pair and the request row together, reports the
+skipped pair, and passes validation instead of leaving a row with no leg and no
+pair.
 
 ### Requirement: Site-patch alias additions share the model spelling space
 
