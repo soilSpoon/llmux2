@@ -1322,6 +1322,60 @@ in the dead-route exclusion list, or the regenerated config explicitly
 disables or expires every restored path
 THEN regeneration proceeds without making that model available again.
 
+### Requirement: Deploy inventory guard supply comparison
+
+The deploy inventory guard SHALL refuse a candidate that drops a model,
+deployment or credential the active slot serves, except a model the sweep named
+dead, a leg the site parked, a leg on a credential the site retired, a leg past
+its effective expiry, a leg on a credential the active slot starts disabled, or
+a leg the candidate still carries under another deployment id or another model
+name.
+
+A served leg the candidate no longer carries under its own id SHALL count as a
+removal only when no leg anywhere in the candidate states the same supply: the
+same base URL, upstream model, credential, billing class and custom header
+values, compared byte for byte and never printed into a message. A leg whose
+supply survives under a new id or model name SHALL NOT be a lost deployment,
+and SHALL count as explained for the model it left, so a regeneration that
+renumbers ids or refiles a supply under another model name is not a removal. A
+different billing class, header value, upstream model or credential SHALL be a
+different supply, so the missing leg stays refused and the identity the served
+copy stated is never hidden. The guard SHALL NOT compare the billing class of a
+leg whose id the candidate keeps: a class change there is the billing gate's to
+judge.
+
+A leg that draws on a credential the active slot starts disabled SHALL NOT
+count as supply the slot serves, because routing skips every leg of a disabled
+credential; the guard SHALL report how many legs it left out that way, as it
+does for expired legs. A disabled credential's own row SHALL still be refused
+when the candidate drops it unless a retirement declaration explains it. The
+count of legs that still serve a credential under a model, which a parked entry
+without `upstream_model` must narrow, SHALL keep counting expired legs out and
+SHALL keep counting a disabled leg in: this rule changes what the guard treats
+as served supply, not what a parked entry may take.
+
+#### Scenario: A renumbered supply is not a removal
+
+WHEN the candidate drops a served leg's id but carries a leg with the same
+base URL, upstream model, credential, billing class and headers under another
+id, or under another model name
+THEN the guard accepts the candidate, counts that leg as explained for its model,
+and reports no lost deployment.
+
+#### Scenario: A changed supply identity is still a removal
+
+WHEN the candidate carries a leg under another id but states a different billing
+class, header value, upstream model or credential
+THEN the guard refuses the candidate and names the missing leg.
+
+#### Scenario: A disabled credential's legs are not serving
+
+WHEN the active slot starts a credential disabled and the candidate leaves out
+its legs
+THEN the guard accepts that absence and reports the legs it left out, and still
+refuses the candidate when that credential's row is gone with no declaration
+naming it.
+
 ### Requirement: Parked legs
 
 A leg the site keeps served but takes out of regeneration SHALL be declared as
