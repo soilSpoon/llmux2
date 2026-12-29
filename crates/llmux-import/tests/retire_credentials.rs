@@ -478,3 +478,165 @@ fn verify_trusted_still_protects_a_retained_retired_route() {
         "the declared refusal must name the header, not another check: {error}"
     );
 }
+
+/// A served copy states one id per route, but regeneration numbers ids by
+/// position: an export that gains a lane in front moves the trusted supply to
+/// the next id, and the id the served copy states now names another supply. The
+/// retired route the input still carries must be completed and judged under the
+/// id the candidate states, and the lanes around it keep the order the export
+/// wrote.
+const TRUSTED_RENUMBERED: &str = r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["env:TRUSTED_CLIENT_KEY"]
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+aliases = ["haiku-5.5"]
+
+[[models.deployments]]
+id = "claude-haiku-5.5-0"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 0
+
+[models.deployments.headers]
+x-deepai-session = "env:TRUSTED_DEEPAI_SESSION"
+"#;
+
+/// What the new export states: a billed lane now takes the id the served copy
+/// gave the trusted free route, so the free route moved to the next id with its
+/// header still missing.
+const OVERLAY_RENUMBERED: &str = r#"[[credentials]]
+id = "paid-credential"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_PAID_KEY"
+
+[[credentials]]
+id = "deepai-free"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_DEEPAI_KEY"
+
+[[models]]
+name = "claude-haiku-5.5"
+
+[[models.deployments]]
+id = "claude-haiku-5.5-0"
+credential = "paid-credential"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://paid.example/v1"
+priority = 0
+
+[[models.deployments]]
+id = "claude-haiku-5.5-1"
+credential = "deepai-free"
+upstream_model = "claude-haiku-5-5"
+base_url = "https://deepai.example/v1"
+billing = "free"
+priority = 1
+"#;
+
+fn carried_id(config: &Path, base_url: &str) -> Option<String> {
+    let document: toml::Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    document["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .find(|deployment| deployment["base_url"].as_str() == Some(base_url))
+        .and_then(|deployment| deployment["id"].as_str())
+        .map(str::to_owned)
+}
+
+fn route_priority_order(config: &Path, model_name: &str) -> Vec<String> {
+    let document: toml::Value = toml::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    let mut lanes: Vec<(i64, String)> = document["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["name"].as_str() == Some(model_name))
+        .flat_map(|model| model["deployments"].as_array().into_iter().flatten())
+        .map(|deployment| {
+            (
+                deployment["priority"].as_integer().unwrap_or_default(),
+                deployment["id"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    lanes.sort_by_key(|(priority, _)| *priority);
+    lanes.into_iter().map(|(_, id)| id).collect()
+}
+
+/// A route the input still carries under the retired credential is repaired
+/// where it stands. Regeneration numbers ids by position, so the id the served
+/// copy states may now name another supply: the header and the post-patch
+/// comparison must follow the supply to the id the candidate states, and the
+/// route must not be pushed through the priority repair that restores absent
+/// lanes into the served order.
+#[test]
+fn a_retired_route_under_a_new_id_keeps_its_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = write(dir.path(), "trusted.toml", TRUSTED_RENUMBERED);
+    let overlay = write(dir.path(), "site.toml", OVERLAY_RENUMBERED);
+    let retired_path = write(
+        dir.path(),
+        "retire-credentials.toml",
+        &declaration("deepai-free"),
+    );
+    let candidate = dir.path().join("out.toml");
+    let mut extra = retired_args(&retired_path);
+    extra.insert(0, PathBuf::from("--overlay"));
+    extra.insert(1, overlay);
+    let output = run_import(dir.path(), &trusted, &candidate, &extra);
+    assert_success(&output);
+
+    // The retired supply stays under the id the new export wrote.
+    assert_eq!(
+        carried_id(&candidate, "https://deepai.example/v1").as_deref(),
+        Some("claude-haiku-5.5-1"),
+        "the retired supply must keep the regenerated id: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    // Its served header is completed on that row, not on the rows the served
+    // id named on a different export.
+    assert_eq!(
+        served_header(&candidate, "claude-haiku-5.5-1", "x-deepai-session").as_deref(),
+        Some("env:TRUSTED_DEEPAI_SESSION"),
+        "a retained route under the retired credential lost its completed header: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    assert_eq!(
+        served_header(&candidate, "claude-haiku-5.5-0", "x-deepai-session"),
+        None,
+        "the served header landed on another supply wearing the old id: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+    // The post-patch guard compares the same supply, so the candidate ships.
+    let verified = run_verify(
+        dir.path(),
+        &trusted,
+        &candidate,
+        &retired_args(&retired_path),
+    );
+    assert_success(&verified);
+    // The lanes keep the order the export wrote: the repair completes a header,
+    // it does not place the route by the served copy's priority.
+    assert_eq!(
+        route_priority_order(&candidate, "claude-haiku-5.5"),
+        vec![
+            "claude-haiku-5.5-0".to_owned(),
+            "claude-haiku-5.5-1".to_owned()
+        ],
+        "the repair shook the regenerated lane order: {}",
+        fs::read_to_string(&candidate).unwrap()
+    );
+}
