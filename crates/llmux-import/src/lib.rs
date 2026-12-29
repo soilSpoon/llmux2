@@ -364,11 +364,25 @@ fn materialize_pair_opened_shells(
         // existing canonical models, not aliases"), and the site's declared pair
         // is this name's only statement. So the pair's canonical spelling wins
         // and the alias the restore brought back yields: the served owner keeps
-        // its row and its route, but not the spelling the pair declares.
+        // its row and its route, but not the spelling the pair declares. The
+        // owner's key restriction travels with the spelling instead of being
+        // left behind: a spelling a key was denied must not come back wider on
+        // a row synthesized for a pair.
         let mut yielded: Vec<String> = Vec::new();
+        let mut owner_keys: Vec<Vec<String>> = Vec::new();
         if let Some(models) = config["models"].as_array_mut() {
             for model in models.iter_mut() {
                 let name = string(model, "name").to_owned();
+                let restricted: Option<Vec<String>> = model
+                    .get("allowed_keys")
+                    .and_then(Value::as_array)
+                    .map(|keys| {
+                        keys.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|keys| !keys.is_empty());
                 let mut emptied = false;
                 if let Some(aliases) = model.get_mut("aliases").and_then(Value::as_array_mut) {
                     let before = aliases.len();
@@ -376,6 +390,9 @@ fn materialize_pair_opened_shells(
                     emptied = aliases.is_empty();
                     if aliases.len() != before && !yielded.contains(&name) {
                         yielded.push(name);
+                        if let Some(keys) = restricted {
+                            owner_keys.push(keys);
+                        }
                     }
                 }
                 if emptied {
@@ -388,7 +405,8 @@ fn materialize_pair_opened_shells(
         if !yielded.is_empty() {
             warnings.push(format!(
                 "model {}: the spelling a declared upgrade pair opens as its request; \
-                 dropped from {} where the restore had stated it as an alias",
+                 dropped from {} where the restore had stated it as an alias, \
+                 carrying that row's key restriction onto the added row",
                 opening.request,
                 yielded.join(", ")
             ));
@@ -404,6 +422,7 @@ fn materialize_pair_opened_shells(
             object.remove("deployments");
         }
         row["name"] = json!(opening.request);
+        state_shell_settings(&mut row, &opening.request, config, dead, &owner_keys);
         if let Some(models) = config["models"].as_array_mut() {
             models.push(row);
         }
@@ -420,6 +439,88 @@ fn materialize_pair_opened_shells(
             opening.legs.join(", ")
         ));
     }
+}
+
+/// The settings of an added shell that the result decides, not the source row:
+/// its aliases and its key restriction.
+///
+/// Aliases: a spelling the operator excluded (`dead`, which carries
+/// `--exclude-models` and the approved drops) never returns on a synthesized
+/// row, the row's own name is not restated as an alias, and a spelling another
+/// row already answers to is not added twice, so the shell cannot reintroduce a
+/// collision the loader would refuse.
+///
+/// Keys: the shell states the narrowest restriction of the row it copies and of
+/// the rows that yielded the spelling. A spelling a gateway key was denied keeps
+/// that denial even though the pair's supply allows more, because reassigning the
+/// spelling to a pair must not widen who may call it. When the sets do not
+/// overlap the owner's set stands: the pair validation then refuses the pair, and
+/// a visible refusal is right where the denial cannot be honoured otherwise.
+fn state_shell_settings(
+    row: &mut Value,
+    request: &str,
+    config: &Value,
+    dead: &HashSet<String>,
+    owner_keys: &[Vec<String>],
+) {
+    let occupied: HashSet<String> = array(config, "models")
+        .iter()
+        .flat_map(|model| {
+            std::iter::once(string(model, "name").to_owned()).chain(
+                array(model, "aliases")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            )
+        })
+        .collect();
+    if let Some(aliases) = row.get_mut("aliases").and_then(Value::as_array_mut) {
+        aliases.retain(|alias| {
+            alias.as_str().is_some_and(|alias| {
+                alias != request && !dead.contains(alias) && !occupied.contains(alias)
+            })
+        });
+        if aliases.is_empty() {
+            if let Some(object) = row.as_object_mut() {
+                object.remove("aliases");
+            }
+        }
+    }
+    let Some(first) = owner_keys.first() else {
+        return;
+    };
+    let owner: Vec<String> = owner_keys
+        .iter()
+        .skip(1)
+        .fold(first.clone(), |narrowed, next| {
+            narrowed
+                .into_iter()
+                .filter(|key| next.contains(key))
+                .collect()
+        });
+    let own: Option<Vec<String>> = row
+        .get("allowed_keys")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let stated: Vec<String> = match own {
+        Some(own) => owner
+            .iter()
+            .filter(|key| own.contains(key))
+            .cloned()
+            .collect(),
+        None => owner,
+    };
+    if stated.is_empty() {
+        // No overlap: keep the owner's denial rather than the wider supply set.
+        row["allowed_keys"] = json!(first);
+        return;
+    }
+    row["allowed_keys"] = json!(stated);
 }
 
 /// The settings a pair's validation reads, taken from the supply models that

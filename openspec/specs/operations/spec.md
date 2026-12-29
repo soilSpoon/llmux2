@@ -1400,7 +1400,11 @@ identity cleanup emptied cannot answer the shell's name either. The added row
 SHALL state the settings the pair validation reads, not the loader's defaults:
 the served copy's aliases and capabilities when the trusted configuration states
 that row, and otherwise the streaming support and key restrictions of the supply
-models the pair opens. A request row that still carries legs SHALL NOT be
+models the pair opens. That row SHALL carry only the alias ownership the result
+allows (never an alias an operator excluded, never its own name, never a spelling
+another row answers to), and SHALL carry the key restriction of the row whose
+spelling the pair takes when that row restricted `allowed_keys`. A request row
+that still carries legs SHALL NOT be
 rewritten by this rule. When the supply model, or a leg the pair names, does not
 survive, the import SHALL drop the pair and the name together and report both.
 
@@ -1465,6 +1469,21 @@ THEN the import drops that alias from the owner, keeps the owner's row and its
 free routes, adds the request row as the legless shell the pair opens, and keeps
 the pair, because the loader refuses a pair whose request is an alias and the
 site's declared pair is the name's only statement.
+
+#### Scenario: An added shell keeps only the alias ownership the result allows
+
+WHEN the shell copies the served row's aliases
+THEN the import drops an alias the operator excluded, the row's own name, and any
+spelling another row already answers to, so a synthesized row cannot reintroduce
+an excluded or duplicate spelling.
+
+#### Scenario: An added shell keeps the key restriction of the spelling it takes
+
+WHEN a pair claims a spelling whose owner row restricts `allowed_keys`, and the
+pair's supply allows a wider key set
+THEN the added row states the intersection of the two sets, so a gateway key the
+spelling was denied stays denied, and the pair is refused rather than served wider
+when the sets do not overlap.
 
 #### Scenario: A pair-opened request name that disappears is refused
 

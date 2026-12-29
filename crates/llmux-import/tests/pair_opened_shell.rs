@@ -434,7 +434,7 @@ fn trusted_copy() -> String {
     format!(
         r#"[server]
 listen = "127.0.0.1:8090"
-client_keys = ["env:TRUSTED_CLIENT_KEY"]
+client_keys = ["{BUYER_KEY}"]
 
 [[credentials]]
 id = "{TRUSTED_CREDENTIAL}"
@@ -540,7 +540,7 @@ fn nonstreaming_trusted_copy() -> String {
     format!(
         r#"[server]
 listen = "127.0.0.1:8090"
-client_keys = ["env:TRUSTED_CLIENT_KEY"]
+client_keys = ["{BUYER_KEY}"]
 
 [[credentials]]
 id = "{TRUSTED_CREDENTIAL}"
@@ -675,7 +675,7 @@ fn alias_owner_copy() -> String {
     format!(
         r#"[server]
 listen = "127.0.0.1:8090"
-client_keys = ["env:TRUSTED_CLIENT_KEY"]
+client_keys = ["{BUYER_KEY}"]
 
 [[credentials]]
 id = "{TRUSTED_CREDENTIAL}"
@@ -748,5 +748,203 @@ fn a_restored_alias_yields_the_spelling_a_declared_pair_opens() {
     assert!(
         pair_kept(&inventory),
         "the pair still opens the name: {text}"
+    );
+}
+
+/// The served copy's request row, carried only as an alias holder: no leg, one
+/// alias the operator excluded and one it did not.
+fn aliased_trusted_copy() -> String {
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["{BUYER_KEY}"]
+
+[[credentials]]
+id = "{TRUSTED_CREDENTIAL}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREE_KEY"
+
+[[models]]
+name = "{REQUEST}"
+aliases = ["muse-latest", "{REQUEST}-curated"]
+
+[[models.deployments]]
+id = "{TRUSTED_LEG}"
+credential = "{TRUSTED_CREDENTIAL}"
+upstream_model = "{REQUEST}"
+base_url = "https://paid.example/v1"
+billing = "billed"
+"#
+    )
+}
+
+/// Devin finding 7: an alias the operator excluded must not come back on a
+/// row the import synthesizes. The final alias cleanup only runs when a model
+/// was removed, so the shell has to filter its copied aliases itself.
+#[test]
+fn an_excluded_spelling_does_not_return_on_the_added_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        supply_only_overlay(&format!("supply_deployments = [\"{SUPPLY_LEG}\"]")),
+    )
+    .unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, aliased_trusted_copy()).unwrap();
+    let excluded = dir.path().join("excluded.json");
+    fs::write(&excluded, r#"["muse-latest"]"#).unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            trusted_config: Some(&trusted_path),
+            exclude_models: Some(&excluded),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("the shell and the pair regenerate");
+
+    let text = fs::read_to_string(&output).unwrap();
+    let inventory = ConfigInventory::parse(&text).expect("the result loads");
+    let request = model(&inventory, REQUEST).expect("the pair keeps its shell");
+    assert!(
+        !request
+            .aliases
+            .iter()
+            .any(|alias| alias.as_ref() == "muse-latest"),
+        "the excluded spelling stays out of the added shell: {text}"
+    );
+    assert!(
+        request
+            .aliases
+            .iter()
+            .any(|alias| alias.as_ref() == "muse-spark-1.2-curated"),
+        "the aliases the operator kept stay: {text}"
+    );
+}
+
+/// One active client key for the buyer the owner row restricts, one for everyone
+/// else: the pair's supply allows both.
+fn two_key_fixture() -> Value {
+    json!({
+        "provider_connections":[{"id":"keyed","provider":"openai","auth_type":"apikey","api_key":"synthetic-key","is_active":1}],
+        "api_keys":[{"key":"synthetic-buyer-key"},{"key":"synthetic-other-key"}],
+        "combos":[{"id":"combo-id","name":"canonical","data":{"name":"canonical","models":["openai/test"]}}],
+        "key_value":{"modelAliases":{}},
+        "model_combo_mappings":[]
+    })
+}
+
+/// The owner row with the buyer-only restriction on the spelling it leases to
+/// the pair, and a free route so the restore states it.
+const BUYER_KEY: &str = "env:LLMUX_TEST_BUYER_KEY";
+
+fn restricted_alias_owner() -> String {
+    format!(
+        r#"[server]
+listen = "127.0.0.1:8090"
+client_keys = ["{BUYER_KEY}"]
+
+[[credentials]]
+id = "{TRUSTED_CREDENTIAL}"
+kind = "api_key"
+provider = "openai_compat"
+key = "env:TRUSTED_FREE_KEY"
+
+[[models]]
+name = "muse-spark-1.1"
+aliases = ["{REQUEST}"]
+allowed_keys = ["{BUYER_KEY}"]
+
+[[models.deployments]]
+id = "{TRUSTED_LEG}"
+credential = "{TRUSTED_CREDENTIAL}"
+upstream_model = "muse-spark-1.1"
+base_url = "https://free.example/v1"
+billing = "free"
+"#
+    )
+}
+
+/// The overlay: the supply row allowing both client keys the import emits, and
+/// the pair that leases the restricted spelling.
+fn two_key_overlay(supply_deployments: &str) -> String {
+    format!(
+        r#"
+[[models]]
+name = "{SUPPLY}"
+allowed_keys = ["{{key0}}", "{{key1}}"]
+
+[[models.deployments]]
+id = "{SUPPLY_LEG}"
+auth = "none"
+provider = "openai_compat"
+base_url = "https://example.com/v1"
+upstream_model = "{SUPPLY}"
+billing = "free"
+
+[[model_upgrades]]
+request = "{REQUEST}"
+supply = "{SUPPLY}"
+{supply_deployments}
+"#
+    )
+}
+
+/// Devin finding 8 (security): a pair that claims a restricted spelling must not
+/// hand it to the supply's wider key set. The shell states the intersection of
+/// the supply's keys and the owner's, so a gateway key that was denied stays
+/// denied.
+#[test]
+fn a_reassigned_spelling_keeps_the_key_restriction_the_owner_had() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LLMUX_TEST_BUYER_KEY", "synthetic-buyer-key");
+    let key1 = format!("file:{}/secrets/client-1", dir.path().display());
+    let path = dir.path().join("site.toml");
+    fs::write(
+        &path,
+        two_key_overlay(&format!("supply_deployments = [\"{SUPPLY_LEG}\"]"))
+            .replace("{key0}", BUYER_KEY)
+            .replace("{key1}", &key1),
+    )
+    .unwrap();
+    let trusted_path = dir.path().join("trusted.toml");
+    fs::write(&trusted_path, restricted_alias_owner()).unwrap();
+    let output = dir.path().join("out.toml");
+    llmux_import::import_with_options(
+        &two_key_fixture().to_string(),
+        &output,
+        None,
+        &ImportOptions {
+            overlay: Some(&path),
+            trusted_config: Some(&trusted_path),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("the restricted spelling and the pair regenerate");
+
+    let text = fs::read_to_string(&output).unwrap();
+    let document = toml::from_str::<toml::Value>(&text).expect("the result is TOML");
+    let shell = document["models"]
+        .as_array()
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|model| model["name"].as_str() == Some(REQUEST))
+        })
+        .expect("the pair-opened name keeps a row");
+    let allowed: Vec<&str> = shell["allowed_keys"]
+        .as_array()
+        .map(|keys| keys.iter().filter_map(|key| key.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        allowed,
+        [BUYER_KEY],
+        "the reassigned spelling keeps the owner's key restriction, not the supply's: {text}"
     );
 }
