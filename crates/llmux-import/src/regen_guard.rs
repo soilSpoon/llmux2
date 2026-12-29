@@ -305,22 +305,30 @@ fn raw_free_eligible(
     }
 }
 
+/// `fallback` is `#[serde(default)]` on `RawDeployment`, so a row that omits the
+/// field runs as `false`. Comparing the raw JSON reads an omitted field as no
+/// value, which makes one supply look like two; the value that decides at
+/// runtime is the effective one.
+fn fallback_of(deployment: &Value) -> bool {
+    deployment["fallback"].as_bool().unwrap_or(false)
+}
+
 fn deployment_identity_matches(current: &Value, trusted: &Value) -> bool {
     ["upstream_model", "credential", "base_url", "billing"]
         .iter()
         .all(|field| current[*field] == trusted[*field])
-        && current["fallback"].as_bool() == trusted["fallback"].as_bool()
+        && fallback_of(current) == fallback_of(trusted)
 }
 
-/// The supply a route states: upstream model, credential and address. The class
-/// (`billing`) is left out because a declared site rule owns it: a row
-/// regeneration demoted is still the same leg, while another credential or
-/// address under the same id is another leg wearing the served id.
+/// The supply a route states: upstream model, credential, address and effective
+/// fallback. The class (`billing`) is left out because a declared site rule
+/// owns it: a row regeneration demoted is still the same leg, while another
+/// credential or address under the same id is another leg wearing the served id.
 fn deployment_supply_matches(current: &Value, trusted: &Value) -> bool {
     ["upstream_model", "credential", "base_url"]
         .iter()
         .all(|field| current[*field] == trusted[*field])
-        && current["fallback"].as_bool() == trusted["fallback"].as_bool()
+        && fallback_of(current) == fallback_of(trusted)
 }
 
 /// An elapsed free window is the site's declared expiry only when the row that
@@ -718,6 +726,15 @@ fn state_missing_allowed_keys_on_model(config: &mut Value, raw_model: &Value, na
     state_missing_allowed_keys(model, raw_model);
 }
 
+/// Places the lanes this stage restored in the order the served slot states.
+///
+/// The served order is the comparison base, not the numbered positions
+/// regeneration wrote. A row the site patch owns (`deferred`) is billed only
+/// until a declared rule restores its class, so it competes as a free lane at the
+/// priority the served copy states; its own priority is never rewritten here
+/// (a declared class rule owns it), and only a `restored` row moves. The restored
+/// lanes go in front of both the billed rows and the deferred lanes, so no later
+/// rule can put a restored lane behind a lane the served order places after it.
 fn restore_priority_order(
     deployments: &mut [Value],
     routes: &[Value],
@@ -734,10 +751,26 @@ fn restore_priority_order(
     if restored.is_empty() {
         return Ok(());
     }
-    // A row the site patch owns is not a billed row this stage may measure:
-    // regeneration left it billed only so a declared rule can restore it, and
-    // its stated priority must not pull the threshold the restored lanes are
-    // placed against.
+    // The priority a lane holds once the patch had its say: a restored lane keeps
+    // the number regeneration wrote for it, a deferred lane lands where the
+    // declared rule and the served copy put it.
+    let patched_priority = |id: &str| {
+        if deferred.contains(id) {
+            routes
+                .iter()
+                .find(|route| route["id"].as_str() == Some(id))
+                .and_then(|route| route["priority"].as_i64())
+        } else {
+            deployments
+                .iter()
+                .find(|deployment| deployment["id"].as_str() == Some(id))
+                .and_then(|deployment| deployment["priority"].as_i64())
+        }
+    };
+    // The rows the patch leaves billed. A row the site patch owns is not one of
+    // them: regeneration left it billed only so a declared rule can restore it,
+    // and its numbered position must not pull the threshold below the lanes
+    // this stage restores.
     let Some(min_billed) = deployments
         .iter()
         .filter(|deployment| {
@@ -751,6 +784,42 @@ fn restore_priority_order(
     else {
         return Ok(());
     };
+    // The free lanes the served order knows, each with the priority the slot
+    // states and the priority it holds after the patch. Sorting both by the
+    // served copy's lane order shows whether the copy already serves them there.
+    let lanes: Vec<(&str, i64, i64)> = routes
+        .iter()
+        .filter_map(|route| {
+            let id = route["id"].as_str()?;
+            let served = route["priority"].as_i64()?;
+            Some((id, served, patched_priority(id)?))
+        })
+        .collect();
+    let mut served_order = lanes.clone();
+    served_order.sort_by_key(|(_, served, _)| *served);
+    let mut patched_order = lanes;
+    patched_order.sort_by_key(|(_, _, patched)| *patched);
+    let served_lanes: Vec<&str> = served_order.iter().map(|(id, _, _)| *id).collect();
+    let patched_lanes: Vec<&str> = patched_order.iter().map(|(id, _, _)| *id).collect();
+    // A restored lane that already sits ahead of the billed rows and in the
+    // served order needs no rewrite: the copy serves what the trusted slot
+    // states, so a declared priority rule still sees the numbers it declares.
+    let restored_ahead = patched_order
+        .iter()
+        .filter(|(id, _, _)| restored.contains(*id))
+        .all(|(_, _, patched)| *patched < min_billed);
+    if served_lanes == patched_lanes && restored_ahead {
+        return Ok(());
+    }
+    // The lanes go in front of every competitor: the rows the patch leaves
+    // billed, and the deferred rows the patch makes free at the priority the
+    // served slot states.
+    let deferred_floor = patched_order
+        .iter()
+        .filter(|(id, _, _)| deferred.contains(*id))
+        .map(|(_, _, patched)| *patched)
+        .min();
+    let floor = deferred_floor.map_or(min_billed, |floor| floor.min(min_billed));
     let mut groups: Vec<i64> = routes
         .iter()
         .filter(|route| route["id"].as_str().is_some_and(|id| restored.contains(id)))
@@ -758,10 +827,7 @@ fn restore_priority_order(
         .collect();
     groups.sort_unstable();
     groups.dedup();
-    if groups.last().is_some_and(|max_free| *max_free < min_billed) {
-        return Ok(());
-    }
-    let base = min_billed
+    let base = floor
         .checked_sub(groups.len() as i64)
         .ok_or_else(|| "could not place trusted free routes ahead of billed routes".to_owned())?;
     for route in routes {
