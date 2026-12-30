@@ -21,6 +21,7 @@ mod openai_responses;
 pub mod opencode;
 pub mod release_bundle;
 mod responses;
+pub mod retry;
 mod sse;
 mod truncate;
 pub mod version_lane;
@@ -41,6 +42,7 @@ pub use llmux_types::{parse_devin_models, DevinModel};
 pub use openai_compat::{OpenAiCompat, RequestMetadata, StaticKey};
 pub use openai_responses::OpenAiResponses;
 pub use opencode::OpenCode;
+pub use retry::{Retrying, Starter, FIRST_RETRY, MAX_RETRY};
 pub use truncate::{truncate_middle, truncate_middle_for_format, Truncated};
 pub use xai::Xai;
 

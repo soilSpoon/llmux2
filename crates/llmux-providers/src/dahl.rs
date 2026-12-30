@@ -24,6 +24,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[derive(Clone)]
 pub struct DahlConfig {
     pub base_url: String,
     pub fingerprint: Arc<str>,
@@ -31,6 +32,20 @@ pub struct DahlConfig {
     pub allocation_tokens: Option<u64>,
     pub allocate_entire_pool: bool,
     pub request_timeout: Duration,
+}
+
+impl DahlConfig {
+    /// The state file and the device fingerprint name the Dahl account; the
+    /// key recorded inside the file rotates. Both are known before any
+    /// sign-in, so a source that loads degraded still carries the account's
+    /// spend.
+    pub fn account_identity(&self) -> AccountIdentity {
+        AccountIdentity::from_coordinates([
+            "dahl".to_owned(),
+            self.state_path.display().to_string(),
+            self.fingerprint.to_string(),
+        ])
+    }
 }
 
 /// The local state file. `key_id`/`token`/`owned` describe the current key
@@ -105,18 +120,19 @@ pub struct DahlCredentialSource {
 
 impl DahlCredentialSource {
     pub async fn start(config: DahlConfig) -> Result<Self, AuthError> {
+        // Local validation is `Unavailable`: no retry can fix these.
         if config.request_timeout.is_zero() {
-            return Err(AuthError::RefreshFailed);
+            return Err(AuthError::Unavailable);
         }
         let uri: Uri = config
             .base_url
             .parse()
-            .map_err(|_| AuthError::RefreshFailed)?;
+            .map_err(|_| AuthError::Unavailable)?;
         if uri.authority().is_none()
             || uri.authority().is_some_and(|a| a.as_str().contains('@'))
             || !is_https_or_loopback_http(&uri)
         {
-            return Err(AuthError::RefreshFailed);
+            return Err(AuthError::Unavailable);
         }
         let state = DahlState::load(&config.state_path).map_err(|_| AuthError::Unavailable)?;
         let initial = state
@@ -148,14 +164,8 @@ impl CredentialSource for DahlCredentialSource {
             .ok_or(AuthError::Unavailable)
     }
 
-    /// The state file and the device fingerprint name the Dahl account; the
-    /// key recorded inside the file rotates.
     fn account_identity(&self) -> Option<AccountIdentity> {
-        Some(AccountIdentity::from_coordinates([
-            "dahl".to_owned(),
-            self.inner.config.state_path.display().to_string(),
-            self.inner.config.fingerprint.to_string(),
-        ]))
+        Some(self.inner.config.account_identity())
     }
 
     async fn refresh(&self) -> Result<(), AuthError> {
@@ -922,7 +932,7 @@ mod tests {
         ] {
             assert!(matches!(
                 DahlCredentialSource::start(base(url, timeout)).await,
-                Err(AuthError::RefreshFailed)
+                Err(AuthError::Unavailable)
             ));
         }
         for contents in ["not json", r#"{"key_id":0,"token":"x","owned":true}"#] {

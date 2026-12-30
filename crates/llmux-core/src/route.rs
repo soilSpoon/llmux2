@@ -963,8 +963,16 @@ impl Executor {
             Some(Ok(Err(BuildError::UnsupportedConversion))) => Built::Unsupported,
             // No usable credential material: a request built on it can never
             // reach upstream, so try one refresh instead of aborting the
-            // whole request as `internal`.
-            Some(Ok(Err(BuildError::InvalidAuth))) => Built::Auth,
+            // whole request as `internal`. A source that has not signed in
+            // yet is only being started, so the machine keeps its one
+            // rotation for a later upstream refusal.
+            Some(Ok(Err(BuildError::InvalidAuth))) => Built::Auth {
+                initializing: attempt
+                    .binding
+                    .auth
+                    .as_ref()
+                    .is_some_and(|source| source.awaiting_login()),
+            },
             _ => Built::Other,
         }))
     }
@@ -1185,17 +1193,29 @@ impl Executor {
                     .leg_expiry(attempt.dep)
                     .is_none_or(|end| SystemTime::now() < end)
                 {
-                    // The credential is closed by a park recorded in the leg
-                    // state file, not by the in-memory flag alone: a redeploy
-                    // starts with it still parked, and a re-check ends the
-                    // park. A config-disabled credential gets no park.
-                    if attempt.dep.credential.is_empty() {
-                        // A nameless leg shares the empty credential id with
-                        // every other nameless leg, whatever its upstream:
-                        // the park is its own alone, and names no credential.
-                        self.park_auth_leg(attempt.dep);
-                    } else {
-                        self.park_credential_auth(&attempt.dep.credential);
+                    // A source still waiting for its sign-in to land has not
+                    // been refused by the upstream: its legs fail over, and
+                    // the next request's refresh can heal it. Parking it would
+                    // make it wait out a re-check instead.
+                    //
+                    // A refused credential is closed by a park recorded in the
+                    // leg state file, not by the in-memory flag alone: a
+                    // redeploy starts with it still parked, and a re-check ends
+                    // the park. A config-disabled credential gets no park.
+                    let refused = !attempt
+                        .binding
+                        .auth
+                        .as_ref()
+                        .is_some_and(|source| source.awaiting_login());
+                    if refused {
+                        if attempt.dep.credential.is_empty() {
+                            // A nameless leg shares the empty credential id with
+                            // every other nameless leg, whatever its upstream:
+                            // the park is its own alone, and names no credential.
+                            self.park_auth_leg(attempt.dep);
+                        } else {
+                            self.park_credential_auth(&attempt.dep.credential);
+                        }
                     }
                 }
                 // A credential that cannot be built or refreshed makes the

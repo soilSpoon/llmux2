@@ -1195,11 +1195,61 @@ admin credential surface SHALL report the live flag and whether the config
 requests the disabled state; the admin API MAY still re-enable a
 config-disabled credential until the next reload restores the flag.
 
+A config-disabled dynamic credential SHALL NOT be contacted at load: its
+credential source SHALL make no call to the token or refresh endpoint while
+the disable stands, and SHALL report no material until a request or an admin
+re-enable needs it. Starting the source would otherwise spend a remote
+refresh, and a refused one, on a credential that can never serve.
+
 #### Scenario: Disabled credential survives reload
 
 WHEN a credential carries `disabled = true` and the config reloads
 THEN the credential stays disabled and its deployments never serve traffic,
 while the admin list reports the config-sourced state.
+
+#### Scenario: Disabled dynamic credential is not contacted
+
+WHEN the config disables an `oauth`, `nous_portal`, `dahl`, or
+`autoclaw_portal` credential
+THEN loading the config makes zero calls to its token or refresh endpoint.
+
+### Requirement: Dynamic credential sign-in isolation
+
+A dynamic credential's remote sign-in SHALL never take the gateway down. When
+an enabled `oauth`, `nous_portal`, `dahl`, or `autoclaw_portal` credential
+cannot sign in at load, the gateway SHALL still start: that credential loads
+with no material, its deployments fail over as unavailable, and no request is
+sent unauthenticated. The credential SHALL be retried with bounded pressure —
+one serialized start attempt per request that needs it, plus a background
+task whose delay starts at 1 second and doubles to a 60 second cap, and whose
+retries stop when a reload replaces the source.
+
+A failed attempt on a credential that has not signed in yet SHALL NOT park it,
+so a returned login heals it on the next request; a credential that signed in
+and was later refused SHALL still park. A structural failure — an empty
+`app_id` or `app_key`, an invalid `token_url` or `base_url`, a zero timeout, or
+a missing or unparseable state file — SHALL remain fail-closed and SHALL NOT be
+opened by this isolation. A credential that signs in at load still fails the
+load; a config-disabled credential reports its structural failure when it is
+first asked to serve, and still sends nothing unauthenticated.
+
+#### Scenario: Logged-out account at restart
+
+WHEN the gateway starts and one dynamic credential's refresh endpoint answers
+a logged-out refusal
+THEN the gateway starts, the other legs serve, that credential's legs answer
+as unavailable, and the upstream sees no unauthenticated request.
+
+#### Scenario: Login returns
+
+WHEN the account signs in again after starting degraded
+THEN the next request signs the credential in and its leg serves without a
+reload or an admin action.
+
+#### Scenario: Structural failure stays fatal
+
+WHEN an enabled dynamic credential's state file is missing or unparseable
+THEN the config load fails and the gateway does not start.
 
 ### Requirement: Excluded providers and practices
 
@@ -1295,12 +1345,20 @@ the same advisory lock and holding a bounded window of token fingerprints only
 (never a token), mode 0600. A changed token joins the lineage only when those
 edges walk back to a token this source owns; a chain that ends outside the
 lineage, an absent, unreadable, over-long or unrecognized sidecar, or a build
-that predates it proves nothing and starts fresh. The sidecar is best effort:
+that predates it proves nothing and starts fresh. A sidecar that is not a
+regular file is never read, and its open is non-blocking and read-only, so a
+build that reads the lineage cannot stall on a fifo or a socket at that path
+and a sidecar a peer left readable but not writable still proves the chain.
+The sidecar is best effort:
 a destination that cannot be replaced costs only the proof, never the rotated
 token, and an issuer that echoes the token it was given records no edge. A reload carries a leg's spent allowance
 only when the lineages share a token, so the gateway's own rotation and a
 peer's rotation of the shared login both keep their spent daily window, while a
-token the operator drops in from another sign-in starts fresh. Re-signing in as
+token the operator drops in from another sign-in starts fresh. A build whose
+config reads a token the gateway previously rotated — a reload refused the
+bearer right after the exchange saved that rotation — names the same lineage
+from those recorded edges, so it carries the spent window instead of refilling
+it. Re-signing in as
 the same account at the same path may start fresh (an over-start), and a
 provider whose tokens carry no account claim is still named by this lineage
 rather than by an unverified claim. Tokens are kept as fingerprints only,

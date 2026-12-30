@@ -1572,6 +1572,178 @@ refresh_token = "file:{}"
     );
 }
 
+/// FIX6 C: a reload whose exchange is refused publishes a degraded source
+/// instead of aborting the reload. The config still names the same login, so
+/// the rebuilt executor carries its spent daily window; when the exchange
+/// recovers inside that window, the login must not be handed a fresh
+/// allowance.
+#[tokio::test]
+async fn a_refused_reload_exchange_keeps_the_spent_daily_window_after_recovery() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    env();
+    let catalog = catalog_server(fix4_payload()).await;
+    let (_upstream, upstream_server) = fix4_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("refresh");
+    std::fs::write(&token_path, "account-a").unwrap();
+    // The endpoint refuses the exchange while the switch is set, as a
+    // provider does during an outage, and rotates otherwise.
+    let refuse = Arc::new(AtomicBool::new(false));
+    let issued = Arc::new(AtomicUsize::new(0));
+    let token_refuse = Arc::clone(&refuse);
+    let token_issued = Arc::clone(&issued);
+    let token_server = TestServer::start(Router::new().route(
+        "/token",
+        post(move |_body: String| {
+            let refuse = Arc::clone(&token_refuse);
+            let issued = Arc::clone(&token_issued);
+            async move {
+                if refuse.load(Ordering::Relaxed) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": "invalid_grant"})),
+                    )
+                        .into_response();
+                }
+                let index = issued.fetch_add(1, Ordering::Relaxed);
+                Json(json!({
+                    "access_token": format!("access-{index}"),
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": format!("rotated-{}", index + 1),
+                }))
+                .into_response()
+            }
+        }),
+    ))
+    .await
+    .unwrap();
+    let credentials = format!(
+        r#"[[credentials]]
+id = "orca-oauth"
+kind = "oauth"
+provider = "openai_compat"
+token_url = "{}/token"
+client_id = "fix4-client"
+refresh_token = "file:{}"
+"#,
+        token_server.url(),
+        token_path.display()
+    );
+    let gateway = format!("{}/v1", upstream_server.url());
+    let config = fix4_config(&catalog.url, &gateway, &credentials, "orca-oauth");
+    let server = start_app(&config, dir.path()).await;
+    let http = client();
+    let name = orca_names("orcarouter")[0].clone();
+    let uncapped = orca_names("orcarouter")[1].clone();
+    until_models(&http, &server.url(), |names| {
+        names.iter().any(|seen| seen == &name)
+    })
+    .await;
+
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(chat_status(&http, &server, &name).await, StatusCode::OK);
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the stated daily allowance of two must be spent"
+    );
+    let spent_file = std::fs::read_to_string(&token_path).unwrap();
+
+    // The reload's exchange is refused: the gateway must apply it with the
+    // credential degraded, not fail the reload.
+    refuse.store(true, Ordering::Relaxed);
+    fix4_reload(&http, &server).await;
+    assert_eq!(
+        std::fs::read_to_string(&token_path).unwrap(),
+        spent_file,
+        "a refused exchange rotates nothing"
+    );
+
+    // The endpoint recovers. The background retry exchanges the same login
+    // and writes its rotation into the sidecar, so the file proves it.
+    refuse.store(false, Ordering::Relaxed);
+    let mut recovered = false;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if std::fs::read_to_string(&token_path).unwrap() != spent_file {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "the background retry must exchange the login again within its backoff"
+    );
+
+    assert_eq!(
+        chat_status(&http, &server, &uncapped).await,
+        StatusCode::OK,
+        "the recovered login serves its uncapped lane"
+    );
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a degraded reload that recovers must not refill a spent daily window"
+    );
+
+    // A peer sharing the login rotates it once more and leaves the sidecar
+    // readable but not writable to this gateway, as a file rewritten by
+    // another process is. This build's token is long lived, so it never
+    // exchanges the peer's token: the chain is the only proof that the
+    // rotation descends from the login it already knows, and the reload must
+    // carry the spent window instead of refilling it.
+    let fingerprint = |token: &str| -> String {
+        use sha2::{Digest, Sha256};
+        format!(
+            "sha256:{}",
+            Sha256::digest(token.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )
+    };
+    let mut side = token_path.as_os_str().to_owned();
+    side.push(".lineage");
+    let sidecar = std::path::PathBuf::from(side);
+    let recorded = std::fs::read_to_string(&sidecar).unwrap();
+    let ours = std::fs::read_to_string(&token_path).unwrap();
+    let newest = recorded
+        .lines()
+        .last()
+        .unwrap()
+        .split_once(' ')
+        .unwrap()
+        .1
+        .to_string();
+    assert_eq!(
+        newest,
+        fingerprint(&ours),
+        "the sidecar must name the token the recovered login holds"
+    );
+    let peer = "rotated-peer";
+    std::fs::write(&token_path, peer).unwrap();
+    std::fs::write(
+        &sidecar,
+        format!("{recorded}{newest} {}\n", fingerprint(peer)),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&sidecar).unwrap().permissions();
+        permissions.set_mode(0o400);
+        std::fs::set_permissions(&sidecar, permissions).unwrap();
+    }
+    fix4_reload(&http, &server).await;
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a sidecar this gateway can read but not write still proves the peer rotation"
+    );
+}
+
 /// FIX7: the operator signs in as ANOTHER account and replaces the sidecar
 /// while the running build is still alive, so that build's own refresh loop
 /// reads and exchanges the new token BEFORE the reload. Only a token the

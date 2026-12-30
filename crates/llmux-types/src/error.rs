@@ -163,6 +163,10 @@ pub enum BuildError {
 
 #[derive(Clone, Copy, Debug, Error)]
 pub enum AuthError {
+    /// This source cannot produce material for a reason that is not a remote
+    /// refusal: unusable local state, or a value the config or state file holds
+    /// that no attempt can fix. A load that reaches this stays fail-closed; a
+    /// remote refusal is `RefreshFailed` instead and may be retried.
     #[error("credential is unavailable")]
     Unavailable,
     #[error("credential refresh failed")]

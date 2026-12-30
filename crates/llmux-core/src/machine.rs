@@ -26,8 +26,13 @@ pub(crate) enum Phase {
 pub(crate) enum Built {
     Unsupported,
     /// The build failed because the credential has no usable material; one
-    /// refresh may recover it before the candidate is given up.
-    Auth,
+    /// refresh may recover it before the candidate is given up. `initializing`
+    /// says the source has not signed in yet, so the refresh only starts it
+    /// and does not spend that one re-read: a credential held until its first
+    /// request still owes its rotation to an upstream refusal.
+    Auth {
+        initializing: bool,
+    },
     Other,
 }
 
@@ -177,14 +182,16 @@ impl State {
             P::Build => match event {
                 E::Built(Built::Unsupported) => Effect::Incompatible,
                 // No usable credential material: one refresh may recover it
-                // before the candidate is given up.
-                E::Built(Built::Auth) if !self.credential_refreshed => {
-                    self.credential_refreshed = true;
+                // before the candidate is given up. A source that has not
+                // signed in yet spends no allowance here: starting it is not
+                // a re-read, so an upstream refusal still buys one rotation.
+                E::Built(Built::Auth { initializing }) if !self.credential_refreshed => {
+                    self.credential_refreshed = !initializing;
                     self.refresh_for_build = true;
                     self.refresh_for_version = false;
                     self.go(P::Refresh, Effect::Refresh)
                 }
-                E::Built(Built::Auth) => Effect::Apply {
+                E::Built(Built::Auth { .. }) => Effect::Apply {
                     outcome: Outcome::AuthFatal,
                     stop_groups: false,
                 },
@@ -388,19 +395,30 @@ mod tests {
             ),
             (
                 at(P::Build, 0, false),
-                E::Built(Built::Auth),
+                E::Built(Built::Auth {
+                    initializing: false,
+                }),
                 F::Refresh,
                 P::Refresh,
                 0,
             ),
             (
                 at(P::Build, 0, true),
-                E::Built(Built::Auth),
+                E::Built(Built::Auth {
+                    initializing: false,
+                }),
                 F::Apply {
                     outcome: Outcome::AuthFatal,
                     stop_groups: false,
                 },
                 P::Build,
+                0,
+            ),
+            (
+                at(P::Build, 0, false),
+                E::Built(Built::Auth { initializing: true }),
+                F::Refresh,
+                P::Refresh,
                 0,
             ),
             (
@@ -657,6 +675,40 @@ mod tests {
                 "{before:?} on {event:?}"
             );
         }
+    }
+
+    /// A credential the config held back has no material when its first
+    /// request builds. The refresh that follows only starts it, so it must
+    /// not spend the candidate's one re-read: the upstream's refusal of the
+    /// loaded key still buys one rotation.
+    #[test]
+    fn a_lazy_start_does_not_spend_the_one_rotation() {
+        let mut state = State::new(3);
+        state.step(E::Eligible);
+        state.step(E::Admit { permit: true });
+        assert_eq!(
+            state.step(E::Built(Built::Auth { initializing: true })),
+            F::Refresh
+        );
+        assert!(
+            !state.credential_refreshed,
+            "starting the source is not a re-read"
+        );
+        assert!(state.refresh_for_build);
+        // The start landed. The request builds on the saved key and the
+        // upstream refuses it as refreshable.
+        assert_eq!(state.step(E::Refreshed(true)), F::Build);
+        assert!(!state.credential_refreshed);
+        state.step(E::Built(Built::Other));
+        assert_eq!(state.step(E::Gate { permit: true }), F::Send);
+        assert_eq!(
+            state.step(E::Result(Outcome::Refreshable { can_refresh: true })),
+            F::Refresh
+        );
+        assert!(
+            state.credential_refreshed,
+            "the refusal now spends the one re-read"
+        );
     }
 
     #[test]

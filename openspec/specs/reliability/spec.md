@@ -744,6 +744,13 @@ WHEN a new build is deployed
 THEN in-flight requests finish and new requests keep being served without an
 outage window.
 
+#### Scenario: One credential cannot sign in
+
+WHEN a dynamic credential's remote sign-in is refused at start
+THEN the gateway still starts and serves its other legs, and that
+credential's legs fail over as unavailable; the detail is the `providers`
+capability's "Dynamic credential sign-in isolation" requirement.
+
 ### Requirement: Stability under load
 
 The gateway SHALL stay stable under high request volume with minimal

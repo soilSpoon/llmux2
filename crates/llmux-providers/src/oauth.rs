@@ -33,6 +33,7 @@ const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PROVENANCE_EDGES: usize = 32;
 
 /// Secrets are intentionally not Debug. No endpoint response is included in errors.
+#[derive(Clone)]
 pub struct OAuthConfig {
     pub token_url: String,
     pub client_id: String,
@@ -65,6 +66,68 @@ impl OAuthConfig {
             request_timeout: Duration::from_secs(30),
         }
     }
+
+    /// The account a rebuild compares, named without signing in: the token
+    /// endpoint, the client, the field the bearer is read from, the refresh
+    /// token's home and the fingerprint of the token this config read. The
+    /// access token is deliberately absent because it changes on every
+    /// exchange. A sidecar file is named by its path, since the operator
+    /// replaces the login there; the token it holds joins as a fingerprint,
+    /// because a rotation stays the same login while another login dropped
+    /// into the same file is a new one. Only fingerprints are kept.
+    pub fn account_identity(&self) -> AccountIdentity {
+        AccountIdentity::from_coordinates(identity_coordinates(self))
+            .with_lineage(recorded_lineage(self))
+    }
+}
+
+/// The tokens this login provably owned when the config was read: the token it
+/// holds and every rotation the gateway recorded on the way to it. A reload
+/// whose exchange rotated the file and was then refused the bearer leaves no
+/// live source behind, so this chain is what still names the login it rotated;
+/// without it the next build would read the rotated token as a fresh account
+/// and hand it a new daily window. The walk follows only edges this gateway
+/// wrote under the token file's lock, so a login the operator dropped into the
+/// file starts at its own fingerprint with nothing behind it.
+fn recorded_lineage(config: &OAuthConfig) -> Vec<String> {
+    let fingerprint = token_fingerprint(&config.refresh_token);
+    let edges = match config.refresh_token_path {
+        Some(ref path) => read_provenance(path),
+        None => Vec::new(),
+    };
+    let mut lineage = proven_chain(&fingerprint, &edges);
+    lineage.push(fingerprint);
+    lineage
+}
+
+/// The recorded predecessors of `token`, oldest first and bounded by the edge
+/// window, so a chain that lost its root stops instead of running forever.
+fn proven_chain(token: &str, edges: &[(String, String)]) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut probe = token;
+    for _ in 0..edges.len() {
+        let Some((previous, _)) = edges.iter().rev().find(|(_, next)| next == probe) else {
+            break;
+        };
+        chain.push(previous.clone());
+        probe = previous;
+    }
+    chain.reverse();
+    chain
+}
+
+/// The coordinates `OAuthConfig::account_identity` compares.
+fn identity_coordinates(config: &OAuthConfig) -> Vec<String> {
+    vec![
+        "oauth".to_owned(),
+        config.token_url.clone(),
+        config.client_id.clone(),
+        config.token_field.clone(),
+        match &config.refresh_token_path {
+            Some(path) => format!("refresh-file:{}", path.display()),
+            None => format!("refresh-token:{}", token_fingerprint(&config.refresh_token)),
+        },
+    ]
 }
 
 struct Token {
@@ -128,10 +191,13 @@ pub struct OAuthCredentialSource {
 
 impl OAuthCredentialSource {
     pub async fn start(mut config: OAuthConfig) -> Result<Self, AuthError> {
+        // Local validation, never a remote refusal: a token URL the config
+        // cannot use is `Unavailable`, which keeps a failed load fail-closed
+        // instead of scheduling retries for an answer no attempt can change.
         let uri: Uri = config
             .token_url
             .parse()
-            .map_err(|_| AuthError::RefreshFailed)?;
+            .map_err(|_| AuthError::Unavailable)?;
         if uri.authority().is_none()
             || uri.authority().is_some_and(|a| a.as_str().contains('@'))
             || !is_https_or_loopback_http(&uri)
@@ -143,33 +209,19 @@ impl OAuthCredentialSource {
                 )
             })
         {
-            return Err(AuthError::RefreshFailed);
+            return Err(AuthError::Unavailable);
         }
-        // The account a rebuild compares: the token endpoint, the client, the
-        // field the bearer is read from and the refresh token's home. The
-        // access token is deliberately absent because it changes on every
-        // exchange. A sidecar file is named by its path, since the operator
-        // replaces the login there; the token it holds joins as a fingerprint
-        // below, because a rotation stays the same login while another login
-        // dropped into the same file is a new one. Only fingerprints are kept.
-        let identity_parts = vec![
-            "oauth".to_owned(),
-            config.token_url.clone(),
-            config.client_id.clone(),
-            config.token_field.clone(),
-            match &config.refresh_token_path {
-                Some(path) => format!("refresh-file:{}", path.display()),
-                None => format!("refresh-token:{}", token_fingerprint(&config.refresh_token)),
-            },
-        ];
-        // A source owns the token its config named: for a file-backed login
-        // that is the token the file held when the config was read, the
-        // account's starting point. Every later token joins the lineage only
-        // when the endpoint issued it for a token this source already owned
-        // (see `refresh_once`), so a login another sign-in dropped into the
-        // same file is never claimed, however many times a running build reads
-        // it.
-        let lineage = ArcSwap::from_pointee(vec![token_fingerprint(&config.refresh_token)]);
+        let identity_parts = identity_coordinates(&config);
+        // A source owns the token its config named and the rotations the
+        // gateway recorded on the way to it: for a file-backed login that is
+        // the account's starting point, including a rotation a refused
+        // exchange already wrote before it gave up. The chain is what names the
+        // login to the build that does recover, so its spent window carries
+        // instead of refilling. Every later token joins the lineage only when
+        // the endpoint issued it for a token this source already owned (see
+        // `refresh_once`), so a login another sign-in dropped into the same file
+        // is never claimed, however many times a running build reads it.
+        let lineage = ArcSwap::from_pointee(recorded_lineage(&config));
         let refresh_token = std::mem::take(&mut config.refresh_token);
         let last_disk_token = config
             .refresh_token_path
@@ -579,20 +631,46 @@ enum Provenance {
 
 fn inspect_provenance(path: &Path) -> Provenance {
     let sidecar = provenance_path(path);
-    let mut raw = String::new();
-    match fs::File::open(&sidecar) {
+    // The sidecar is optional proof, and any file may sit at its path: a
+    // credential can point a secret beside the token. Only a regular file is
+    // proof. A fifo or a socket has no writer here, and a plain open waits for
+    // one with no deadline to rescue the build that reads the lineage on its
+    // own thread, so the type is checked before the open and the open itself is
+    // non-blocking: a path swapped for a fifo after the check still returns at
+    // once, and the handle's own type is checked before a byte is read. The
+    // open is read-only because a peer may leave the sidecar readable but not
+    // writable, and that proof still has to carry the login's spent window.
+    match fs::metadata(&sidecar) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Provenance::Absent,
         Err(_) => return Provenance::Foreign,
-        Ok(file) => {
-            if file
-                .take((MAX_PROVENANCE_EDGES * 160 + 1) as u64)
-                .read_to_string(&mut raw)
-                .is_err()
-                || raw.len() > MAX_PROVENANCE_EDGES * 160
-            {
-                return Provenance::Foreign;
-            }
-        }
+        Ok(metadata) if !metadata.is_file() => return Provenance::Foreign,
+        Ok(_) => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(&sidecar) else {
+        return Provenance::Foreign;
+    };
+    if !file
+        .metadata()
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Provenance::Foreign;
+    }
+    let mut raw = String::new();
+    if file
+        .take((MAX_PROVENANCE_EDGES * 160 + 1) as u64)
+        .read_to_string(&mut raw)
+        .is_err()
+        || raw.len() > MAX_PROVENANCE_EDGES * 160
+    {
+        return Provenance::Foreign;
     }
     let mut edges = Vec::new();
     for line in raw.lines() {
@@ -871,7 +949,7 @@ mod tests {
             config.extra_params = vec![(key.into(), "override".into())];
             assert!(matches!(
                 OAuthCredentialSource::start(config).await,
-                Err(AuthError::RefreshFailed)
+                Err(AuthError::Unavailable)
             ));
         }
         assert_eq!(endpoint.bodies.lock().await.len(), 2);
@@ -923,6 +1001,118 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// A reload names the account from the config, before it signs in, so a
+    /// source that loads degraded still stands for it. The hint must describe
+    /// the login the endpoint answers for, and must not describe another
+    /// login dropped into the same file.
+    #[tokio::test]
+    async fn the_config_hint_names_the_login_a_live_source_signs_in_as() {
+        let (_server, _endpoint, mut config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, config.refresh_token.as_str()).unwrap();
+        config.refresh_token_path = Some(path.clone());
+        let hint = config.account_identity();
+        let mut another = config.clone();
+        another.refresh_token = "another-login".into();
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+        let live = source
+            .account_identity()
+            .expect("a live source names its account");
+        assert!(
+            live.same_account(&hint),
+            "the config hint must name the account the source signed in as"
+        );
+        assert!(
+            !live.same_account(&another.account_identity()),
+            "another login in the same file must not claim this account"
+        );
+    }
+
+    /// An exchange that rotated the file and was then refused the bearer leaves
+    /// no live source behind: only the config the next build reads. That config
+    /// must still name the login it rotated, or the refused reload hands the
+    /// same account a new daily window once the endpoint recovers.
+    #[tokio::test]
+    async fn a_refused_start_still_names_the_login_it_rotated() {
+        let (_server, endpoint, config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, config.refresh_token.as_str()).unwrap();
+        let before = {
+            let mut config = config.clone();
+            config.refresh_token_path = Some(path.clone());
+            config.account_identity()
+        };
+        // The endpoint rotates the login, then refuses the bearer it issued.
+        endpoint.mode.store(6, Ordering::Relaxed);
+        let mut refused = config.clone();
+        refused.refresh_token_path = Some(path.clone());
+        assert!(matches!(
+            OAuthCredentialSource::start(refused).await,
+            Err(AuthError::RefreshFailed)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "rejected-rotated",
+            "the rotation must have landed in the file before the bearer was read"
+        );
+        // The next build reads the rotated file, as the config loader does.
+        let mut after = config.clone();
+        after.refresh_token = "rejected-rotated".into();
+        after.refresh_token_path = Some(path.clone());
+        assert!(
+            before.same_account(&after.account_identity()),
+            "a refused exchange still names the login it rotated"
+        );
+        // Only recorded rotations carry. A login dropped into the same file
+        // proves no chain back to this one and must start fresh.
+        std::fs::write(&path, "another-login").unwrap();
+        let mut replacement = config.clone();
+        replacement.refresh_token = "another-login".into();
+        replacement.refresh_token_path = Some(path.clone());
+        assert!(
+            !before.same_account(&replacement.account_identity()),
+            "a replacement login at the same file must not claim this account"
+        );
+    }
+
+    /// The build that recovers reads the file the refused exchange wrote. A
+    /// reload compares against the *live* source when the sign-in lands, so this
+    /// one must name the login behind the rotated token too, or the previous
+    /// build's degraded identity and the recovered one share nothing and the
+    /// account is handed a fresh daily window.
+    #[tokio::test]
+    async fn a_source_started_from_a_rotated_file_still_names_the_login_behind_it() {
+        let (_server, endpoint, config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, config.refresh_token.as_str()).unwrap();
+        let before = {
+            let mut config = config.clone();
+            config.refresh_token_path = Some(path.clone());
+            config.account_identity()
+        };
+        endpoint.mode.store(6, Ordering::Relaxed);
+        let mut refused = config.clone();
+        refused.refresh_token_path = Some(path.clone());
+        assert!(matches!(
+            OAuthCredentialSource::start(refused).await,
+            Err(AuthError::RefreshFailed)
+        ));
+        // The endpoint recovers and the next build signs in with the token the
+        // refused exchange was handed.
+        endpoint.mode.store(0, Ordering::Relaxed);
+        let mut recovered = config.clone();
+        recovered.refresh_token = std::fs::read_to_string(&path).unwrap();
+        recovered.refresh_token_path = Some(path.clone());
+        let source = OAuthCredentialSource::start(recovered).await.unwrap();
+        assert!(
+            before.same_account(&source.account_identity().unwrap()),
+            "a recovered build must name the login the refused one named"
+        );
     }
 
     #[tokio::test]
@@ -1075,6 +1265,78 @@ mod tests {
             "a read is still in flight, so another read must not start: {second:?}"
         );
         assert_eq!(endpoint.bodies.lock().await.len(), 1);
+    }
+
+    /// A build reads the lineage sidecar on the caller's thread, where no
+    /// deadline can reach it, so a fifo there must read as "no proof" instead of
+    /// blocking startup. The credential may also be one the config disables.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stalled_lineage_sidecar_does_not_block_a_build() {
+        let (_server, _endpoint, config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, config.refresh_token.as_str()).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(path.with_extension("lineage"))
+            .status()
+            .unwrap()
+            .success());
+        let mut config = config;
+        config.refresh_token_path = Some(path);
+        let probe = config.clone();
+        // The read runs on a blocking worker only so a hang shows up as a
+        // timeout here instead of wedging the whole test process.
+        let blocked = tokio::task::spawn_blocking(move || probe.account_identity());
+        let hint = tokio::time::timeout(Duration::from_secs(2), blocked)
+            .await
+            .expect("reading a stalled lineage must not block")
+            .unwrap();
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+        assert!(
+            hint.same_account(&source.account_identity().unwrap()),
+            "an unreadable sidecar leaves the login the token names"
+        );
+    }
+
+    /// A peer that rotates a shared login can leave the lineage sidecar
+    /// readable without write access. That proof must still name the login, or
+    /// a reload drops the connection to the previous token and the same
+    /// account is handed a fresh daily window.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_lineage_sidecar_keeps_the_chain_and_still_appends() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        fs::write(&path, "current").unwrap();
+        let old = token_fingerprint("old");
+        let current = token_fingerprint("current");
+        append_provenance(&path, &old, &current).unwrap();
+        let sidecar = provenance_path(&path);
+        let mut permissions = fs::metadata(&sidecar).unwrap().permissions();
+        permissions.set_mode(0o400);
+        fs::set_permissions(&sidecar, permissions).unwrap();
+
+        let mut config = OAuthConfig::new(
+            "https://example.test/token".into(),
+            "client".into(),
+            "current".into(),
+        );
+        config.refresh_token_path = Some(path.clone());
+        assert_eq!(
+            recorded_lineage(&config),
+            vec![old, current.clone()],
+            "a sidecar the gateway can read but not write must still prove the chain"
+        );
+
+        // The directory is still ours, so the next rotation atomically replaces
+        // the read-only sidecar instead of losing its proof.
+        append_provenance(&path, &current, &token_fingerprint("next")).unwrap();
+        let edges = read_provenance(&path);
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[1].0, current);
     }
 
     #[tokio::test]
@@ -1285,6 +1547,9 @@ mod tests {
                 Err(AuthError::RefreshFailed)
             ));
         }
+        // A URL the config cannot use is local, not a remote refusal: it
+        // reports `Unavailable`, so a load stays fail-closed instead of
+        // retrying an answer no attempt can change.
         let config = OAuthConfig::new(
             "http://example.com/token".into(),
             "id".into(),
@@ -1292,7 +1557,7 @@ mod tests {
         );
         assert!(matches!(
             OAuthCredentialSource::start(config).await,
-            Err(AuthError::RefreshFailed)
+            Err(AuthError::Unavailable)
         ));
     }
 

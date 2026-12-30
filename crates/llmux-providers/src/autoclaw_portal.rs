@@ -34,6 +34,7 @@ use tokio::{
 
 pub const X_AUTHORIZATION: HeaderName = HeaderName::from_static("x-authorization");
 
+#[derive(Clone)]
 pub struct AutoClawPortalConfig {
     pub state_path: PathBuf,
     /// The app identifier and key the desktop client signs with; resolved
@@ -53,6 +54,18 @@ impl AutoClawPortalConfig {
             refresh_skew: Duration::from_millis(300_000),
             request_timeout: Duration::from_secs(30),
         }
+    }
+
+    /// The state file and the app id name the AutoClaw account; the access and
+    /// refresh tokens inside the file rotate. Both are known before any
+    /// sign-in, so a source that loads degraded still carries the account's
+    /// spend.
+    pub fn account_identity(&self) -> AccountIdentity {
+        AccountIdentity::from_coordinates([
+            "autoclaw".to_owned(),
+            self.state_path.display().to_string(),
+            self.app_id.clone(),
+        ])
     }
 }
 
@@ -120,9 +133,11 @@ pub fn signed_headers(app_id: &str, app_key: &str) -> (HeaderValue, HeaderValue)
 
 impl AutoClawPortalSource {
     pub async fn start(config: AutoClawPortalConfig) -> Result<Self, AuthError> {
+        // Local validation is `Unavailable`: an empty app id/key or a zero
+        // timeout cannot be fixed by retrying, so the load stays fail-closed.
         if config.request_timeout.is_zero() || config.app_id.is_empty() || config.app_key.is_empty()
         {
-            return Err(AuthError::RefreshFailed);
+            return Err(AuthError::Unavailable);
         }
         let state = AutoClawState::load(&config.state_path).map_err(|_| AuthError::Unavailable)?;
         let base = api_base(&state.api_base_url)?;
@@ -193,14 +208,8 @@ impl CredentialSource for AutoClawPortalSource {
         self.inner.refresh().await
     }
 
-    /// The state file and the app id name the AutoClaw account; the access and
-    /// refresh tokens inside the file rotate.
     fn account_identity(&self) -> Option<AccountIdentity> {
-        Some(AccountIdentity::from_coordinates([
-            "autoclaw".to_owned(),
-            self.inner.config.state_path.display().to_string(),
-            self.inner.config.app_id.clone(),
-        ]))
+        Some(self.inner.config.account_identity())
     }
 }
 
@@ -223,17 +232,18 @@ fn make_token(access: &str, lifetime_secs: u64, skew: Duration) -> Result<Token,
 }
 
 /// The state's `api_base_url` as a URI, restricted to HTTPS or loopback like
-/// every other upstream.
+/// every other upstream. A value the state file holds but no request can use
+/// is `Unavailable`: it is local and unfixable, not an upstream refusal.
 fn api_base(base: &str) -> Result<Uri, AuthError> {
     let uri: Uri = base
         .trim_end_matches('/')
         .parse()
-        .map_err(|_| AuthError::RefreshFailed)?;
+        .map_err(|_| AuthError::Unavailable)?;
     if uri.authority().is_none()
         || uri.authority().is_some_and(|a| a.as_str().contains('@'))
         || !is_https_or_loopback_http(&uri)
     {
-        return Err(AuthError::RefreshFailed);
+        return Err(AuthError::Unavailable);
     }
     Ok(uri)
 }
@@ -708,7 +718,7 @@ mod tests {
                 APP_KEY.into(),
             ))
             .await,
-            Err(AuthError::RefreshFailed)
+            Err(AuthError::Unavailable)
         ));
     }
 }

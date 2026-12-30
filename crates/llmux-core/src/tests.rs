@@ -18,6 +18,10 @@ struct Credential {
     stale: AtomicBool,
     /// `current()` fails even after a successful refresh (a dead credential).
     dead: AtomicBool,
+    /// The credential was held (config-disabled or not yet needed): it has
+    /// not signed in, so it has no material and its first refresh only
+    /// starts it, without spending the one rotation.
+    held: AtomicBool,
     /// Set by a test that wants the token to read like a key: the refresh
     /// count is appended to it instead of being the whole token.
     label: std::sync::OnceLock<&'static str>,
@@ -26,6 +30,9 @@ struct Credential {
 #[async_trait]
 impl CredentialSource for Credential {
     fn current(&self) -> Result<AuthMaterial, AuthError> {
+        if self.held.load(Ordering::Relaxed) {
+            return Err(AuthError::Unavailable);
+        }
         if self.dead.load(Ordering::Relaxed)
             || (self.stale.load(Ordering::Relaxed) && self.refreshes.load(Ordering::Relaxed) == 0)
         {
@@ -42,12 +49,21 @@ impl CredentialSource for Credential {
     }
 
     async fn refresh(&self) -> Result<(), AuthError> {
+        // A held credential's first refresh starts it: the saved key is
+        // loaded, nothing is re-read. Later refreshes rotate as usual.
+        if self.held.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
         self.refreshes.fetch_add(1, Ordering::Relaxed);
         if self.fail {
             Err(AuthError::RefreshFailed)
         } else {
             Ok(())
         }
+    }
+
+    fn awaiting_login(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
     }
 }
 
@@ -438,6 +454,7 @@ async fn fixture_full_billing_cooldown_configured(
         fail: refresh_fails,
         stale: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        held: AtomicBool::new(false),
         label: std::sync::OnceLock::new(),
     });
     let deployments = (0..3)
@@ -575,6 +592,7 @@ async fn fixture_full_billing_cooldown_configured(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 label: std::sync::OnceLock::new(),
             }),
         ),
@@ -905,6 +923,33 @@ async fn stale_auth_refreshes_and_recovers() {
     assert_eq!(
         *adapter.calls.lock().unwrap(),
         vec![("dep0".into(), "1".into())]
+    );
+}
+
+/// A credential the config held back spends its first request only starting:
+/// the saved key is loaded and the upstream refuses it. That refusal must
+/// still buy the one rotation, or an enabled key parks without ever being
+/// exchanged.
+#[tokio::test]
+async fn a_lazily_started_credential_still_rotates_once_after_a_refusal() {
+    let (executor, adapter, credential, _server) =
+        fixture(vec![UpstreamError::Auth { refreshable: true }], false).await;
+    credential.held.store(true, Ordering::Relaxed);
+    let response = executor.execute(request()).await.unwrap();
+    assert_eq!(response.deployment.as_ref(), "dep0");
+    // The refused send counts one attempt; the rotated resend counts the
+    // second.
+    assert_eq!(response.attempts, 2);
+    assert_eq!(
+        credential.refreshes.load(Ordering::Relaxed),
+        1,
+        "the start did not spend the rotation; the refusal did"
+    );
+    assert!(credential.current().is_ok());
+    assert_eq!(
+        *adapter.calls.lock().unwrap(),
+        vec![("dep0".into(), "0".into()), ("dep0".into(), "1".into())],
+        "the refused key is exchanged and the resend carries the rotated one"
     );
 }
 
@@ -2877,6 +2922,7 @@ async fn fixture_shared_group_credit(
         fail: false,
         stale: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        held: AtomicBool::new(false),
         label: std::sync::OnceLock::new(),
     });
     let deployments = (0..3)
@@ -3003,6 +3049,7 @@ async fn fixture_shared_group_credit(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 label: std::sync::OnceLock::new(),
             }),
         ),
@@ -6608,6 +6655,7 @@ fn credential() -> Arc<dyn CredentialSource> {
         fail: false,
         stale: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        held: AtomicBool::new(false),
         label: std::sync::OnceLock::new(),
     })
 }
@@ -8179,6 +8227,7 @@ async fn fixture_with_leg_state_billing(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
@@ -8189,6 +8238,7 @@ async fn fixture_with_leg_state_billing(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 label: std::sync::OnceLock::new(),
             }),
         ),
@@ -8295,6 +8345,7 @@ async fn fixture_with_leg_state_full_billing_recheck(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
@@ -8305,6 +8356,7 @@ async fn fixture_with_leg_state_full_billing_recheck(
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 label: std::sync::OnceLock::new(),
             }),
         ),
@@ -8619,6 +8671,7 @@ fn test_credentials() -> HashMap<Arc<str>, Arc<dyn CredentialSource>> {
             fail: false,
             stale: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            held: AtomicBool::new(false),
             label: std::sync::OnceLock::new(),
         }) as Arc<dyn CredentialSource>
     };
@@ -9106,6 +9159,7 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
@@ -9116,6 +9170,7 @@ async fn a_ledger_meters_a_leg_by_its_credential_or_its_shared_family() {
                 fail: false,
                 stale: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 label: std::sync::OnceLock::new(),
             }) as Arc<dyn CredentialSource>,
         ),
@@ -10027,6 +10082,7 @@ fn rebuild_executor_with_leg_state(
                     fail: false,
                     stale: AtomicBool::new(false),
                     dead: AtomicBool::new(false),
+                    held: AtomicBool::new(false),
                     label: std::sync::OnceLock::new(),
                 }) as Arc<dyn CredentialSource>,
             )

@@ -1146,6 +1146,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "libc",
  "llmux-testkit",
  "llmux-types",
  "md5",
