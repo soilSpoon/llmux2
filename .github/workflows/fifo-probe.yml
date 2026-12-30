@@ -24,7 +24,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Build the pre-fix crate once
+      - name: Build the pre-fix providers tests
         run: |
           git worktree add /tmp/red 053b74fb8b99e6c0fa30a36fe19ad0cef577fec8
           cd /tmp/red
@@ -38,22 +38,41 @@ jobs:
           rc=$?
           echo "RED_STALL_EXIT=$rc"
           test "$rc" -eq 124
-      - name: "RED pre-fix commit, read-only sidecar loses the chain (expect failure)"
+      - name: Build the read-write-open commit with both regression tests
         run: |
-          set -e
           git worktree add /tmp/red2 a6a24941414d83169bc0060479979d257cdee090
           cd /tmp/red2
           git apply "$GITHUB_WORKSPACE/probe/read-only-test.patch"
+          git apply "$GITHUB_WORKSPACE/probe/peer-readonly-test.patch"
+          cargo nextest run --locked -p llmux-providers --no-run
+          cargo nextest run --locked -p llmux-server --no-run
+      - name: "RED read-write open, readable sidecar loses the chain (expect failure)"
+        run: |
           set +e
+          cd /tmp/red2
           cargo nextest run --locked -p llmux-providers \
             -E 'test(/a_read_only_lineage_sidecar/)'
           rc=$?
           echo "RED_READ_ONLY_EXIT=$rc"
           test "$rc" -ne 0
+      - name: "RED read-write open, peer rotation refills the spent window (expect failure)"
+        run: |
+          set +e
+          cd /tmp/red2
+          cargo nextest run --locked -p llmux-server \
+            -E 'test(/a_refused_reload_exchange_keeps_the_spent_daily_window_after_recovery/)'
+          rc=$?
+          echo "RED_PEER_EXIT=$rc"
+          test "$rc" -ne 0
+      - name: Build the fixed head
+        run: |
+          git worktree add /tmp/green f4d3a66725300f52593c799be417fce3904a6139
+          cd /tmp/green
+          cargo nextest run --locked -p llmux-providers --no-run
+          cargo nextest run --locked -p llmux-server --no-run
       - name: "GREEN fixed commit, stalled fifo sidecar must not block"
         run: |
           set -euo pipefail
-          git worktree add /tmp/green 57a8776b9379c231a86f4338e173d21e308dd54b
           cd /tmp/green
           cargo nextest run --locked -p llmux-providers \
             -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)' 2>&1 | tee /tmp/green-stall.out
@@ -65,3 +84,10 @@ jobs:
           cargo nextest run --locked -p llmux-providers \
             -E 'test(/a_read_only_lineage_sidecar/)' 2>&1 | tee /tmp/green-readonly.out
           grep -q 'PASS' /tmp/green-readonly.out
+      - name: "GREEN fixed commit, peer rotation keeps the spent window"
+        run: |
+          set -euo pipefail
+          cd /tmp/green
+          cargo nextest run --locked -p llmux-server \
+            -E 'test(/a_refused_reload_exchange_keeps_the_spent_daily_window_after_recovery/)' 2>&1 | tee /tmp/green-peer.out
+          grep -q 'PASS' /tmp/green-peer.out
