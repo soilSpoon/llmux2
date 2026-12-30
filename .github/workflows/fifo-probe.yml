@@ -35,7 +35,7 @@ jobs:
           set -u
           cd /tmp/red
           timeout 90 cargo nextest run --locked -p llmux-providers \
-            -E 'test(=a_stalled_lineage_sidecar_does_not_block_a_build)'
+            -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)'
           rc=$?
           echo "RED_EXIT=$rc"
           test "$rc" -eq 124
@@ -45,5 +45,5 @@ jobs:
           git worktree add /tmp/green a6a24941414d83169bc0060479979d257cdee090
           cd /tmp/green
           cargo nextest run --locked -p llmux-providers \
-            -E 'test(=a_stalled_lineage_sidecar_does_not_block_a_build)' 2>&1 | tee /tmp/green.out
+            -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)' 2>&1 | tee /tmp/green.out
           grep -q '1 passed' /tmp/green.out
