@@ -30,9 +30,8 @@ jobs:
           cd /tmp/red
           cargo nextest run --locked -p llmux-providers --no-run
       - name: "RED pre-fix commit, stalled sidecar must block (expect exit 124)"
-        continue-on-error: true
         run: |
-          set -u
+          set +e
           cd /tmp/red
           timeout 90 cargo nextest run --locked -p llmux-providers \
             -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)'
@@ -41,9 +40,10 @@ jobs:
           test "$rc" -eq 124
       - name: "GREEN fixed commit, stalled sidecar must not block"
         run: |
-          set -u
+          set -uo pipefail
           git worktree add /tmp/green a6a24941414d83169bc0060479979d257cdee090
           cd /tmp/green
           cargo nextest run --locked -p llmux-providers \
             -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)' 2>&1 | tee /tmp/green.out
-          grep -q '1 passed' /tmp/green.out
+          grep -q 'PASS' /tmp/green.out
+          grep -q '1 test run: 1 passed' /tmp/green.out || grep -q '1 passed' /tmp/green.out
