@@ -1,0 +1,49 @@
+name: FIFO lineage probe
+
+on:
+  push:
+    branches: [probe/lineage-fifo-redgreen-20261230]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TARGET_DIR: /tmp/probe-target
+      RUSTC_WRAPPER: ""
+      RUSTC_WORKSPACE_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Build the target crate once
+        run: |
+          git worktree add /tmp/red 053b74fb8b99e6c0fa30a36fe19ad0cef577fec8
+          cd /tmp/red
+          cargo nextest run --locked -p llmux-providers --no-run
+      - name: RED: pre-fix commit, stalled sidecar must block (expect exit 124)
+        continue-on-error: true
+        run: |
+          set -u
+          cd /tmp/red
+          timeout 90 cargo nextest run --locked -p llmux-providers \
+            -E 'test(=a_stalled_lineage_sidecar_does_not_block_a_build)'
+          rc=$?
+          echo "RED_EXIT=$rc"
+          test "$rc" -eq 124
+      - name: GREEN: fixed commit, stalled sidecar must not block
+        run: |
+          set -u
+          git worktree add /tmp/green a6a24941414d83169bc0060479979d257cdee090
+          cd /tmp/green
+          cargo nextest run --locked -p llmux-providers \
+            -E 'test(=a_stalled_lineage_sidecar_does_not_block_a_build)' 2>&1 | tee /tmp/green.out
+          grep -q '1 passed' /tmp/green.out
