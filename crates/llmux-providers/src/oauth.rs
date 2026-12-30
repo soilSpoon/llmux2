@@ -631,20 +631,40 @@ enum Provenance {
 
 fn inspect_provenance(path: &Path) -> Provenance {
     let sidecar = provenance_path(path);
-    let mut raw = String::new();
-    match fs::File::open(&sidecar) {
+    // The sidecar is optional proof, and any file may sit at its path: a
+    // credential can point a secret beside the token. Only a regular file is
+    // proof. A fifo or a socket has no writer here, and a plain open waits for
+    // one with no deadline to rescue the build that reads the lineage on its
+    // own thread, so the type is checked before the open. The open is
+    // read-write so a path swapped for a fifo between the check and the open
+    // still returns at once, and the handle's own type is checked before a byte
+    // is read.
+    match fs::metadata(&sidecar) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Provenance::Absent,
         Err(_) => return Provenance::Foreign,
-        Ok(file) => {
-            if file
-                .take((MAX_PROVENANCE_EDGES * 160 + 1) as u64)
-                .read_to_string(&mut raw)
-                .is_err()
-                || raw.len() > MAX_PROVENANCE_EDGES * 160
-            {
-                return Provenance::Foreign;
-            }
-        }
+        Ok(metadata) if !metadata.is_file() => return Provenance::Foreign,
+        Ok(_) => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    let Ok(file) = options.open(&sidecar) else {
+        return Provenance::Foreign;
+    };
+    if !file
+        .metadata()
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Provenance::Foreign;
+    }
+    let mut raw = String::new();
+    if file
+        .take((MAX_PROVENANCE_EDGES * 160 + 1) as u64)
+        .read_to_string(&mut raw)
+        .is_err()
+        || raw.len() > MAX_PROVENANCE_EDGES * 160
+    {
+        return Provenance::Foreign;
     }
     let mut edges = Vec::new();
     for line in raw.lines() {

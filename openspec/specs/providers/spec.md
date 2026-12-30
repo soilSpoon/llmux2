@@ -1345,12 +1345,18 @@ the same advisory lock and holding a bounded window of token fingerprints only
 (never a token), mode 0600. A changed token joins the lineage only when those
 edges walk back to a token this source owns; a chain that ends outside the
 lineage, an absent, unreadable, over-long or unrecognized sidecar, or a build
-that predates it proves nothing and starts fresh. The sidecar is best effort:
+that predates it proves nothing and starts fresh. A sidecar that is not a
+regular file is never opened, so a build that reads the lineage cannot stall on
+a fifo or a socket at that path. The sidecar is best effort:
 a destination that cannot be replaced costs only the proof, never the rotated
 token, and an issuer that echoes the token it was given records no edge. A reload carries a leg's spent allowance
 only when the lineages share a token, so the gateway's own rotation and a
 peer's rotation of the shared login both keep their spent daily window, while a
-token the operator drops in from another sign-in starts fresh. Re-signing in as
+token the operator drops in from another sign-in starts fresh. A build whose
+config reads a token the gateway previously rotated — a reload refused the
+bearer right after the exchange saved that rotation — names the same lineage
+from those recorded edges, so it carries the spent window instead of refilling
+it. Re-signing in as
 the same account at the same path may start fresh (an over-start), and a
 provider whose tokens carry no account claim is still named by this lineage
 rather than by an unverified claim. Tokens are kept as fingerprints only,
