@@ -55,18 +55,18 @@ jobs:
           rc=$?
           echo "RED_READ_ONLY_EXIT=$rc"
           test "$rc" -ne 0
-      - name: "RED read-write open, peer rotation refills the spent window (expect failure)"
+      - name: "RED read-write open, read-only peer sidecar refills the spent window (expect failure)"
         run: |
           set +e
           cd /tmp/red2
           cargo nextest run --locked -p llmux-server \
-            -E 'test(/a_refused_reload_exchange_keeps_the_spent_daily_window_after_recovery/)'
+            -E 'test(/a_peer_rotation_at_the_shared_file_keeps_its_spent_daily_window/)'
           rc=$?
           echo "RED_PEER_EXIT=$rc"
           test "$rc" -ne 0
       - name: Build the fixed head
         run: |
-          git worktree add /tmp/green f4d3a66725300f52593c799be417fce3904a6139
+          git worktree add /tmp/green 248a7d1cbab7824bb47102e1a5db2b92e57dd978
           cd /tmp/green
           cargo nextest run --locked -p llmux-providers --no-run
           cargo nextest run --locked -p llmux-server --no-run
@@ -84,10 +84,10 @@ jobs:
           cargo nextest run --locked -p llmux-providers \
             -E 'test(/a_read_only_lineage_sidecar/)' 2>&1 | tee /tmp/green-readonly.out
           grep -q 'PASS' /tmp/green-readonly.out
-      - name: "GREEN fixed commit, peer rotation keeps the spent window"
+      - name: "GREEN fixed commit, read-only peer sidecar keeps the spent window"
         run: |
           set -euo pipefail
           cd /tmp/green
           cargo nextest run --locked -p llmux-server \
-            -E 'test(/a_refused_reload_exchange_keeps_the_spent_daily_window_after_recovery/)' 2>&1 | tee /tmp/green-peer.out
+            -E 'test(/a_peer_rotation_at_the_shared_file_keeps_its_spent_daily_window/)' 2>&1 | tee /tmp/green-peer.out
           grep -q 'PASS' /tmp/green-peer.out
