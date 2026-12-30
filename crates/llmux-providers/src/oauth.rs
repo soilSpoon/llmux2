@@ -1051,6 +1051,42 @@ mod tests {
         );
     }
 
+    /// The build that recovers reads the file the refused exchange wrote. A
+    /// reload compares against the *live* source when the sign-in lands, so this
+    /// one must name the login behind the rotated token too, or the previous
+    /// build's degraded identity and the recovered one share nothing and the
+    /// account is handed a fresh daily window.
+    #[tokio::test]
+    async fn a_source_started_from_a_rotated_file_still_names_the_login_behind_it() {
+        let (_server, endpoint, config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, config.refresh_token.as_str()).unwrap();
+        let before = {
+            let mut config = config.clone();
+            config.refresh_token_path = Some(path.clone());
+            config.account_identity()
+        };
+        endpoint.mode.store(6, Ordering::Relaxed);
+        let mut refused = config.clone();
+        refused.refresh_token_path = Some(path.clone());
+        assert!(matches!(
+            OAuthCredentialSource::start(refused).await,
+            Err(AuthError::RefreshFailed)
+        ));
+        // The endpoint recovers and the next build signs in with the token the
+        // refused exchange was handed.
+        endpoint.mode.store(0, Ordering::Relaxed);
+        let mut recovered = config.clone();
+        recovered.refresh_token = std::fs::read_to_string(&path).unwrap();
+        recovered.refresh_token_path = Some(path.clone());
+        let source = OAuthCredentialSource::start(recovered).await.unwrap();
+        assert!(
+            before.same_account(&source.account_identity().unwrap()),
+            "a recovered build must name the login the refused one named"
+        );
+    }
+
     #[tokio::test]
     async fn oauth_shared_file_rotation_during_rejected_grant_is_retried() {
         let dir = tempfile::tempdir().unwrap();
