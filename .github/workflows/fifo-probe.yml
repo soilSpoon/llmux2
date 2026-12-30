@@ -60,13 +60,13 @@ jobs:
           set +e
           cd /tmp/red2
           cargo nextest run --locked -p llmux-server \
-            -E 'test(/a_peer_rotation_at_the_shared_file_keeps_its_spent_daily_window/)'
+            -E 'test(/a_refused_reload_exchange_keeps_the_spent_daily_window_after_recovery/)'
           rc=$?
           echo "RED_PEER_EXIT=$rc"
           test "$rc" -ne 0
       - name: Build the fixed head
         run: |
-          git worktree add /tmp/green 248a7d1cbab7824bb47102e1a5db2b92e57dd978
+          git worktree add /tmp/green 19984ecbed01c960d54b558688cc341dc1f571f7
           cd /tmp/green
           cargo nextest run --locked -p llmux-providers --no-run
           cargo nextest run --locked -p llmux-server --no-run
@@ -89,5 +89,5 @@ jobs:
           set -euo pipefail
           cd /tmp/green
           cargo nextest run --locked -p llmux-server \
-            -E 'test(/a_peer_rotation_at_the_shared_file_keeps_its_spent_daily_window/)' 2>&1 | tee /tmp/green-peer.out
+            -E 'test(/a_refused_reload_exchange_keeps_the_spent_daily_window_after_recovery/)' 2>&1 | tee /tmp/green-peer.out
           grep -q 'PASS' /tmp/green-peer.out
