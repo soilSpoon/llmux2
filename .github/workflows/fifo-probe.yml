@@ -29,7 +29,7 @@ jobs:
           git worktree add /tmp/red 053b74fb8b99e6c0fa30a36fe19ad0cef577fec8
           cd /tmp/red
           cargo nextest run --locked -p llmux-providers --no-run
-      - name: RED: pre-fix commit, stalled sidecar must block (expect exit 124)
+      - name: "RED pre-fix commit, stalled sidecar must block (expect exit 124)"
         continue-on-error: true
         run: |
           set -u
@@ -39,7 +39,7 @@ jobs:
           rc=$?
           echo "RED_EXIT=$rc"
           test "$rc" -eq 124
-      - name: GREEN: fixed commit, stalled sidecar must not block
+      - name: "GREEN fixed commit, stalled sidecar must not block"
         run: |
           set -u
           git worktree add /tmp/green a6a24941414d83169bc0060479979d257cdee090
