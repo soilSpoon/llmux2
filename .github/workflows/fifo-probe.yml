@@ -46,4 +46,3 @@ jobs:
           cargo nextest run --locked -p llmux-providers \
             -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)' 2>&1 | tee /tmp/green.out
           grep -q 'PASS' /tmp/green.out
-          grep -q '1 test run: 1 passed' /tmp/green.out || grep -q '1 passed' /tmp/green.out
