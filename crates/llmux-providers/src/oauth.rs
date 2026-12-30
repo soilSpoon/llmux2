@@ -212,14 +212,16 @@ impl OAuthCredentialSource {
             return Err(AuthError::Unavailable);
         }
         let identity_parts = identity_coordinates(&config);
-        // A source owns the token its config named: for a file-backed login
-        // that is the token the file held when the config was read, the
-        // account's starting point. Every later token joins the lineage only
-        // when the endpoint issued it for a token this source already owned
-        // (see `refresh_once`), so a login another sign-in dropped into the
-        // same file is never claimed, however many times a running build reads
-        // it.
-        let lineage = ArcSwap::from_pointee(vec![token_fingerprint(&config.refresh_token)]);
+        // A source owns the token its config named and the rotations the
+        // gateway recorded on the way to it: for a file-backed login that is
+        // the account's starting point, including a rotation a refused
+        // exchange already wrote before it gave up. The chain is what names the
+        // login to the build that does recover, so its spent window carries
+        // instead of refilling. Every later token joins the lineage only when
+        // the endpoint issued it for a token this source already owned (see
+        // `refresh_once`), so a login another sign-in dropped into the same file
+        // is never claimed, however many times a running build reads it.
+        let lineage = ArcSwap::from_pointee(recorded_lineage(&config));
         let refresh_token = std::mem::take(&mut config.refresh_token);
         let last_disk_token = config
             .refresh_token_path
@@ -1237,6 +1239,38 @@ mod tests {
             "a read is still in flight, so another read must not start: {second:?}"
         );
         assert_eq!(endpoint.bodies.lock().await.len(), 1);
+    }
+
+    /// A build reads the lineage sidecar on the caller's thread, where no
+    /// deadline can reach it, so a fifo there must read as "no proof" instead of
+    /// blocking startup. The credential may also be one the config disables.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stalled_lineage_sidecar_does_not_block_a_build() {
+        let (_server, _endpoint, config) = fixture(3600).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        std::fs::write(&path, config.refresh_token.as_str()).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(path.with_extension("lineage"))
+            .status()
+            .unwrap()
+            .success());
+        let mut config = config;
+        config.refresh_token_path = Some(path);
+        let probe = config.clone();
+        // The read runs on a blocking worker only so a hang shows up as a
+        // timeout here instead of wedging the whole test process.
+        let blocked = tokio::task::spawn_blocking(move || probe.account_identity());
+        let hint = tokio::time::timeout(Duration::from_secs(2), blocked)
+            .await
+            .expect("reading a stalled lineage must not block")
+            .unwrap();
+        let source = OAuthCredentialSource::start(config).await.unwrap();
+        assert!(
+            hint.same_account(&source.account_identity().unwrap()),
+            "an unreadable sidecar leaves the login the token names"
+        );
     }
 
     #[tokio::test]
