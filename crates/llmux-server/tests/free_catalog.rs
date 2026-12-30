@@ -1687,6 +1687,56 @@ refresh_token = "file:{}"
         StatusCode::TOO_MANY_REQUESTS,
         "a degraded reload that recovers must not refill a spent daily window"
     );
+
+    // A peer sharing the login rotates it once more and leaves the sidecar
+    // readable but not writable to this gateway, as a file rewritten by
+    // another process is. The chain is proof this gateway can still read, so
+    // the reload must carry the spent window instead of refilling it.
+    let fingerprint = |token: &str| -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(token.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let mut side = token_path.as_os_str().to_owned();
+    side.push(".lineage");
+    let sidecar = std::path::PathBuf::from(side);
+    let recorded = std::fs::read_to_string(&sidecar).unwrap();
+    let ours = std::fs::read_to_string(&token_path).unwrap();
+    let newest = recorded
+        .lines()
+        .last()
+        .unwrap()
+        .split_once(' ')
+        .unwrap()
+        .1
+        .to_string();
+    assert_eq!(
+        newest,
+        fingerprint(&ours),
+        "the sidecar must name the token the recovered login holds"
+    );
+    let peer = "rotated-peer";
+    std::fs::write(&token_path, peer).unwrap();
+    std::fs::write(
+        &sidecar,
+        format!("{recorded}{newest} sha256:{}\n", fingerprint(peer)),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&sidecar).unwrap().permissions();
+        permissions.set_mode(0o400);
+        std::fs::set_permissions(&sidecar, permissions).unwrap();
+    }
+    fix4_reload(&http, &server).await;
+    assert_eq!(
+        chat_status(&http, &server, &name).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a sidecar this gateway can read but not write still proves the peer rotation"
+    );
 }
 
 /// FIX7: the operator signs in as ANOTHER account and replaces the sidecar
