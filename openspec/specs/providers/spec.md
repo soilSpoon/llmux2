@@ -1346,8 +1346,10 @@ the same advisory lock and holding a bounded window of token fingerprints only
 edges walk back to a token this source owns; a chain that ends outside the
 lineage, an absent, unreadable, over-long or unrecognized sidecar, or a build
 that predates it proves nothing and starts fresh. A sidecar that is not a
-regular file is never opened, so a build that reads the lineage cannot stall on
-a fifo or a socket at that path. The sidecar is best effort:
+regular file is never read, and its open is non-blocking and read-only, so a
+build that reads the lineage cannot stall on a fifo or a socket at that path
+and a sidecar a peer left readable but not writable still proves the chain.
+The sidecar is best effort:
 a destination that cannot be replaced costs only the proof, never the rotated
 token, and an issuer that echoes the token it was given records no edge. A reload carries a leg's spent allowance
 only when the lineages share a token, so the gateway's own rotation and a

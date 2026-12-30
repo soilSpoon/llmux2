@@ -635,10 +635,11 @@ fn inspect_provenance(path: &Path) -> Provenance {
     // credential can point a secret beside the token. Only a regular file is
     // proof. A fifo or a socket has no writer here, and a plain open waits for
     // one with no deadline to rescue the build that reads the lineage on its
-    // own thread, so the type is checked before the open. The open is
-    // read-write so a path swapped for a fifo between the check and the open
-    // still returns at once, and the handle's own type is checked before a byte
-    // is read.
+    // own thread, so the type is checked before the open and the open itself is
+    // non-blocking: a path swapped for a fifo after the check still returns at
+    // once, and the handle's own type is checked before a byte is read. The
+    // open is read-only because a peer may leave the sidecar readable but not
+    // writable, and that proof still has to carry the login's spent window.
     match fs::metadata(&sidecar) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Provenance::Absent,
         Err(_) => return Provenance::Foreign,
@@ -646,7 +647,12 @@ fn inspect_provenance(path: &Path) -> Provenance {
         Ok(_) => {}
     }
     let mut options = fs::OpenOptions::new();
-    options.read(true).write(true);
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
     let Ok(file) = options.open(&sidecar) else {
         return Provenance::Foreign;
     };
@@ -1291,6 +1297,46 @@ mod tests {
             hint.same_account(&source.account_identity().unwrap()),
             "an unreadable sidecar leaves the login the token names"
         );
+    }
+
+    /// A peer that rotates a shared login can leave the lineage sidecar
+    /// readable without write access. That proof must still name the login, or
+    /// a reload drops the connection to the previous token and the same
+    /// account is handed a fresh daily window.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_lineage_sidecar_keeps_the_chain_and_still_appends() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refresh");
+        fs::write(&path, "current").unwrap();
+        let old = token_fingerprint("old");
+        let current = token_fingerprint("current");
+        append_provenance(&path, &old, &current).unwrap();
+        let sidecar = provenance_path(&path);
+        let mut permissions = fs::metadata(&sidecar).unwrap().permissions();
+        permissions.set_mode(0o400);
+        fs::set_permissions(&sidecar, permissions).unwrap();
+
+        let mut config = OAuthConfig::new(
+            "https://example.test/token".into(),
+            "client".into(),
+            "current".into(),
+        );
+        config.refresh_token_path = Some(path.clone());
+        assert_eq!(
+            recorded_lineage(&config),
+            vec![old, current.clone()],
+            "a sidecar the gateway can read but not write must still prove the chain"
+        );
+
+        // The directory is still ours, so the next rotation atomically replaces
+        // the read-only sidecar instead of losing its proof.
+        append_provenance(&path, &current, &token_fingerprint("next")).unwrap();
+        let edges = read_provenance(&path);
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[1].0, current);
     }
 
     #[tokio::test]

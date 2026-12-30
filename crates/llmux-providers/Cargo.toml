@@ -18,6 +18,7 @@ httpdate.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
+libc.workspace = true
 llmux-types.workspace = true
 md5.workspace = true
 memchr.workspace = true
