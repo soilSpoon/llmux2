@@ -24,25 +24,44 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Build the target crate once
+      - name: Build the pre-fix crate once
         run: |
           git worktree add /tmp/red 053b74fb8b99e6c0fa30a36fe19ad0cef577fec8
           cd /tmp/red
           cargo nextest run --locked -p llmux-providers --no-run
-      - name: "RED pre-fix commit, stalled sidecar must block (expect exit 124)"
+      - name: "RED pre-fix commit, stalled fifo sidecar must block (expect exit 124)"
         run: |
           set +e
           cd /tmp/red
           timeout 90 cargo nextest run --locked -p llmux-providers \
             -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)'
           rc=$?
-          echo "RED_EXIT=$rc"
+          echo "RED_STALL_EXIT=$rc"
           test "$rc" -eq 124
-      - name: "GREEN fixed commit, stalled sidecar must not block"
+      - name: "RED pre-fix commit, read-only sidecar loses the chain (expect failure)"
         run: |
-          set -uo pipefail
-          git worktree add /tmp/green a6a24941414d83169bc0060479979d257cdee090
+          set -e
+          git worktree add /tmp/red2 a6a24941414d83169bc0060479979d257cdee090
+          cd /tmp/red2
+          git apply "$GITHUB_WORKSPACE/probe/read-only-test.patch"
+          set +e
+          cargo nextest run --locked -p llmux-providers \
+            -E 'test(/a_read_only_lineage_sidecar/)'
+          rc=$?
+          echo "RED_READ_ONLY_EXIT=$rc"
+          test "$rc" -ne 0
+      - name: "GREEN fixed commit, stalled fifo sidecar must not block"
+        run: |
+          set -euo pipefail
+          git worktree add /tmp/green 57a8776b9379c231a86f4338e173d21e308dd54b
           cd /tmp/green
           cargo nextest run --locked -p llmux-providers \
-            -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)' 2>&1 | tee /tmp/green.out
-          grep -q 'PASS' /tmp/green.out
+            -E 'test(/a_stalled_lineage_sidecar_does_not_block_a_build/)' 2>&1 | tee /tmp/green-stall.out
+          grep -q 'PASS' /tmp/green-stall.out
+      - name: "GREEN fixed commit, read-only sidecar keeps the chain"
+        run: |
+          set -euo pipefail
+          cd /tmp/green
+          cargo nextest run --locked -p llmux-providers \
+            -E 'test(/a_read_only_lineage_sidecar/)' 2>&1 | tee /tmp/green-readonly.out
+          grep -q 'PASS' /tmp/green-readonly.out

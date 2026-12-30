@@ -1,0 +1,51 @@
+diff --git a/crates/llmux-providers/src/oauth.rs b/crates/llmux-providers/src/oauth.rs
+index dfc445ac..678f8566 100644
+--- a/crates/llmux-providers/src/oauth.rs
++++ b/crates/llmux-providers/src/oauth.rs
+@@ -1293,6 +1299,46 @@ mod tests {
+         );
+     }
+ 
++    /// A peer that rotates a shared login can leave the lineage sidecar
++    /// readable without write access. That proof must still name the login, or
++    /// a reload drops the connection to the previous token and the same
++    /// account is handed a fresh daily window.
++    #[cfg(unix)]
++    #[test]
++    fn a_read_only_lineage_sidecar_keeps_the_chain_and_still_appends() {
++        use std::os::unix::fs::PermissionsExt;
++
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("refresh");
++        fs::write(&path, "current").unwrap();
++        let old = token_fingerprint("old");
++        let current = token_fingerprint("current");
++        append_provenance(&path, &old, &current).unwrap();
++        let sidecar = provenance_path(&path);
++        let mut permissions = fs::metadata(&sidecar).unwrap().permissions();
++        permissions.set_mode(0o400);
++        fs::set_permissions(&sidecar, permissions).unwrap();
++
++        let mut config = OAuthConfig::new(
++            "https://example.test/token".into(),
++            "client".into(),
++            "current".into(),
++        );
++        config.refresh_token_path = Some(path.clone());
++        assert_eq!(
++            recorded_lineage(&config),
++            vec![old, current.clone()],
++            "a sidecar the gateway can read but not write must still prove the chain"
++        );
++
++        // The directory is still ours, so the next rotation atomically replaces
++        // the read-only sidecar instead of losing its proof.
++        append_provenance(&path, &current, &token_fingerprint("next")).unwrap();
++        let edges = read_provenance(&path);
++        assert_eq!(edges.len(), 2);
++        assert_eq!(edges[1].0, current);
++    }
++
+     #[tokio::test]
+     async fn oversized_token_file_does_not_replace_in_memory_token() {
+         let (_server, endpoint, mut config) = fixture(3600).await;
